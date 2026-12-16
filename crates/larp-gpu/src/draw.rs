@@ -89,8 +89,24 @@ thread_local! {
 /// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
 /// frame listings print it. They draw into a 256x256 corner of 2048x2048
 /// targets and name no texture in a table.
-pub(crate) const BAKE_PIXEL_SHADERS: [&str; 4] =
-    ["c0a7fe77b1862e10", "0d1575a396dfe513", "b7cfd8dda91ebb6b", "280967ad158cee0b"];
+pub(crate) const BAKE_PIXEL_SHADERS: [&str; 12] = [
+    // PS_BakeDecorations_*
+    "c0a7fe77b1862e10",
+    "0d1575a396dfe513",
+    "b7cfd8dda91ebb6b",
+    "280967ad158cee0b",
+    // PS_DecorationBlend_* (one-time character decoration passes, larp #335)
+    "fcee612943c008e0",
+    "d126bcae5d5d8d26",
+    // One-time env BRDF / area light / hair phase LUT integration (larp #335):
+    // dropped once, these targets stay zeroed (black skin, crushed interiors).
+    "a467d848ace5810d",
+    "8992ac65c3b6b5eb",
+    "f9b6e2728e0628b0",
+    "1b86ffadd1d70850",
+    "8919e24c5ce2816a",
+    "2a0d503ba0532798",
+];
 
 // A buffer range a shader names through an unordered access view is given
 // to shaders as written (snapshot before the submission, compare and write
@@ -4881,6 +4897,7 @@ impl State {
         self.rect_indirect_cache = None;
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::log_permanent_drop(self.pipeline as This, "dispatch");
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return;
@@ -4889,6 +4906,7 @@ impl State {
         // calls not hooked.
         if crate::pipeline::is_builder(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::log_permanent_drop(self.pipeline as This, "dispatch");
             once!("ray-tracing structure builder: a stage of the console's is dispatched (its calls are not hooked), not run");
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_why_of(
@@ -4903,6 +4921,7 @@ impl State {
                 "dispatch: dropped, no host pipeline"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::log_permanent_drop(self.pipeline as This, "dispatch");
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -5788,6 +5807,7 @@ impl State {
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::log_permanent_drop(self.pipeline as This, "mesh");
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -7557,6 +7577,7 @@ impl State {
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::log_permanent_drop(self.pipeline as This, "draw");
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -7737,6 +7758,7 @@ impl State {
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::log_permanent_drop(self.pipeline as This, "indexed");
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -7779,6 +7801,7 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            crate::pipeline::log_permanent_drop(self.pipeline as This, "indirect");
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;

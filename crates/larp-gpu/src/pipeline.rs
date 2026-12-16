@@ -72,6 +72,8 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// First translation error message, if translation failed.
+    error: OnceLock<String>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -175,6 +177,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 translated: OnceLock::new(),
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
+                error: OnceLock::new(),
             })
         })
         .clone()
@@ -270,6 +273,11 @@ impl Shader {
         }
         shed_slot(&self.unreplaced, &self.container, false, reload)
     }
+    /// Returns the recorded translation error if this shader failed to translate.
+    pub(crate) fn translation_error(&self) -> Option<&str> {
+        self.error.get().map(String::as_str)
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     #[inline(always)]
@@ -377,12 +385,15 @@ impl Shader {
                         samplers = t.host.samplers.len(),
                         "shader: translated"
                     ),
-                    Err(e) => tracing::warn!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        error = %e,
-                        "shader: does not translate, its pipelines' draws are dropped"
-                    ),
+                    Err(e) => {
+                        let _ = self.error.set(e.clone());
+                        tracing::warn!(
+                            stage = self.stage,
+                            hash = %self.hash,
+                            error = %e,
+                            "shader: does not translate, its pipelines' draws are dropped"
+                        );
+                    }
                 }
                 if let Some(e) = larp_shader::emit::live_quads_fell_back() {
                     tracing::debug!(
@@ -612,6 +623,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        error: OnceLock::new(),
     }))
 }
 
@@ -886,6 +898,36 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
 
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+}
+
+/// Logs once per permanently-missing pipeline when a draw or dispatch is dropped
+/// without a host pipeline (and is not still queued/compiling). Lock-free on the
+/// hot path after the first drop for each pipeline.
+pub(crate) fn log_permanent_drop(this: This, kind: &'static str) {
+    if this.is_null() {
+        static NULL_LOGGED: AtomicBool = AtomicBool::new(false);
+        if !NULL_LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                kind,
+                pipeline = "null",
+                shaders = "[]",
+                reason = "no title pipeline bound",
+                "draw/dispatch permanently dropped: no host pipeline (logged once)"
+            );
+        }
+        return;
+    }
+    let p = pipeline(this);
+    if let Some(hash) = skipped_shader(&p.shaders) {
+        let reason = format!("skipped by LARP_SKIP_PIPELINES ({hash})");
+        make::log_permanent_drop(&p.host, kind, Some(&reason));
+        return;
+    }
+    if p.builder {
+        make::log_permanent_drop(&p.host, kind, Some("console ray-tracing builder pipeline"));
+        return;
+    }
+    make::log_permanent_drop(&p.host, kind, None);
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -1326,7 +1368,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, unreplaced: OnceLock::new(), quad: quad_lock, error: OnceLock::new() }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {

@@ -5845,6 +5845,7 @@ public:
         Allocation** pAllocations);
 
     void Free(Allocation* hAllocation);
+    void TrimEmptyBlocks(UINT64 maxBlocks, UINT64& outBlocks, UINT64& outBytes);
 
     HRESULT CreateResource(
         UINT64 size,
@@ -8774,6 +8775,44 @@ void BlockVector::Free(Allocation* hAllocation)
     }
 }
 
+void BlockVector::TrimEmptyBlocks(UINT64 maxBlocks, UINT64& outBlocks, UINT64& outBytes)
+{
+    if (maxBlocks == 0)
+    {
+        return;
+    }
+    Vector<NormalBlock*> toDelete(m_hAllocator->GetAllocs());
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        for (size_t i = m_Blocks.size(); i > 0 && outBlocks < maxBlocks && m_Blocks.size() > m_MinBlockCount; --i)
+        {
+            NormalBlock* pBlock = m_Blocks[i - 1];
+            if (pBlock->m_pMetadata->IsEmpty())
+            {
+                const UINT64 bytes = pBlock->m_pMetadata->GetSize();
+                m_Blocks.remove(i - 1);
+                toDelete.push_back(pBlock);
+                ++outBlocks;
+                outBytes += bytes;
+            }
+        }
+        bool stillHasEmpty = false;
+        for (size_t i = 0; i < m_Blocks.size(); ++i)
+        {
+            if (m_Blocks[i]->m_pMetadata->IsEmpty())
+            {
+                stillHasEmpty = true;
+                break;
+            }
+        }
+        m_HasEmptyBlock = stillHasEmpty;
+    }
+    for (size_t i = 0; i < toDelete.size(); ++i)
+    {
+        D3D12MA_DELETE(m_hAllocator->GetAllocs(), toDelete[i]);
+    }
+}
+
 HRESULT BlockVector::CreateResource(
     UINT64 size,
     UINT64 alignment,
@@ -10175,6 +10214,19 @@ void Pool::GetStatistics(Statistics* pStats)
     D3D12MA_ASSERT(pStats);
     D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
     m_Pimpl->GetStatistics(*pStats);
+}
+
+void Pool::TrimEmptyBlocks(UINT64 maxBlocks, UINT64* freedBlocks, UINT64* freedBytes)
+{
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    UINT64 blocks = 0;
+    UINT64 bytes = 0;
+    if (BlockVector* bv = m_Pimpl->GetBlockVector())
+    {
+        bv->TrimEmptyBlocks(maxBlocks, blocks, bytes);
+    }
+    if (freedBlocks) *freedBlocks = blocks;
+    if (freedBytes) *freedBytes = bytes;
 }
 
 void Pool::CalculateStatistics(DetailedStatistics* pStats)

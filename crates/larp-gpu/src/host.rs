@@ -1810,6 +1810,7 @@ fn create() -> windows::core::Result<Host> {
                 heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
                 no_live_quads = larp_shader::emit::no_live_quads_key().as_deref().unwrap_or("none"),
                 join_edges = larp_shader::emit::join_edges(),
+                defer_discards = larp_shader::emit::defer_pixel_discards(),
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 coherent_views = larp_shader::emit::coherent_views_enabled(),
                 shader_opt = format_args!("{:#x}", larp_shader::emit::shader_opt()),
@@ -1879,6 +1880,9 @@ fn create() -> windows::core::Result<Host> {
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
         tracing::info!("host device: D3D12 device made");
+        if crate::rt::no_rt() {
+            tracing::info!("host device: ray tracing disabled via LARP_NO_RT=1");
+        }
         // Before anything else has a static sampler (larpcity/larp #1858 + #3431).
         crate::pipeline::samplers::prime(&device);
         Ok(Host {

@@ -57,6 +57,7 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_trim_empty(heaps: *mut c_void, max_blocks: u64, freed_blocks: *mut u64, freed_bytes: *mut u64);
     // LarpCity PR #5691: heap compaction.
     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
     fn larp_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
@@ -328,6 +329,51 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
     block_usage().map(|[count, pooled, all, _]| [count, pooled, all])
 }
 
+/// Threshold above which stranded free bytes in layer heaps trigger safe trimming.
+pub(crate) const HEAP_TRIM_FREE_BYTES: u64 = 256 << 20;
+/// Headroom margin below `target_mb` that also activates empty-heap trimming.
+pub(crate) const HEAP_TRIM_MARGIN_BYTES: u64 = 256 << 20;
+
+fn parse_heap_trim(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether periodic empty-block heap trimming is active (`LARP_HEAP_TRIM`, default on;
+/// `LARP_HEAP_TRIM=0` disables).
+pub(crate) fn heap_trim_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_heap_trim(std::env::var("LARP_HEAP_TRIM").ok().as_deref());
+        tracing::info!(on, "heaps: periodic empty-block VRAM trim (LARP_HEAP_TRIM)");
+        on
+    })
+}
+
+/// Whether the current VRAM state warrants trimming completely empty layer heaps.
+pub(crate) fn should_trim_heaps(free_card_bytes: u64, card_used: u64, card_target: u64) -> bool {
+    free_card_bytes > HEAP_TRIM_FREE_BYTES
+        || (card_target > 0 && card_used > card_target.saturating_sub(HEAP_TRIM_MARGIN_BYTES))
+}
+
+/// Releases up to `max_blocks` completely empty D3D12MA pool blocks back to D3D12/WDDM.
+/// Safe by construction: every placed texture's `Piece` is only released after its
+/// GPU retirement fence has signaled, so an empty D3D12MA block has zero live or
+/// in-flight GPU allocations.
+pub(crate) fn trim_empty(max_blocks: usize) -> (u64, u64) {
+    if max_blocks == 0 {
+        return (0, 0);
+    }
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else {
+        return (0, 0);
+    };
+    let (mut freed_blocks, mut freed_bytes) = (0u64, 0u64);
+    // SAFETY: `allocator.raw` is live for the process; out pointers are valid.
+    unsafe {
+        larp_d3d12ma_trim_empty(allocator.raw, max_blocks as u64, &mut freed_blocks, &mut freed_bytes);
+    }
+    (freed_blocks, freed_bytes)
+}
+
 /// Same pass, including allocated bytes for compaction.
 pub(crate) fn block_usage() -> Option<[u64; 4]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
@@ -510,5 +556,98 @@ mod tests {
         assert_eq!(select_block_size(Some("256"), small), 256 << 20);
         assert_eq!(select_block_size(Some("7"), small), BLOCK_COMPACT);
         assert_eq!(select_block_size(Some("257"), roomy), BLOCK_STREAMING);
+    }
+
+    #[test]
+    fn heap_trim_setting_and_thresholds() {
+        assert!(parse_heap_trim(None));
+        assert!(parse_heap_trim(Some("")));
+        assert!(parse_heap_trim(Some("1")));
+        assert!(parse_heap_trim(Some("on")));
+        assert!(!parse_heap_trim(Some("0")));
+        assert!(!parse_heap_trim(Some("off")));
+        assert!(!parse_heap_trim(Some("false")));
+        assert!(!parse_heap_trim(Some("no")));
+
+        let target = 6200 << 20;
+        assert!(!should_trim_heaps(128 << 20, 5000 << 20, target));
+        assert!(should_trim_heaps(300 << 20, 5000 << 20, target));
+        assert!(should_trim_heaps(64 << 20, 6000 << 20, target));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn d3d12ma_trim_empty_reclaims_only_empty_blocks() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+
+        // SAFETY: live device/adapter and allocator created solely for this test.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                return;
+            }
+            let Some(device) = device else { return };
+            let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else { return };
+            let Ok(adapter): windows::core::Result<IDXGIAdapter> = factory.EnumAdapterByLuid(device.GetAdapterLuid()) else {
+                return;
+            };
+            let mut heaps = std::ptr::null_mut();
+            if larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, 0, &mut heaps).is_err() {
+                return;
+            }
+            let make_desc = |w, h| D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Alignment: 0,
+                Width: w,
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+            };
+            let place = |desc: &D3D12_RESOURCE_DESC| -> ID3D12Resource {
+                let (mut tex, mut bytes, mut how, mut saved) = (std::ptr::null_mut(), 0, 0, 0);
+                larp_d3d12ma_texture(heaps, device.as_raw(), desc, D3D12_RESOURCE_STATE_COMMON.0, 1, &mut tex, &mut bytes, &mut how, &mut saved)
+                    .ok()
+                    .expect("placed texture");
+                ID3D12Resource::from_raw(tex)
+            };
+            let block_count = || {
+                let (mut count, mut bytes) = (0, 0);
+                larp_d3d12ma_blocks(heaps, &mut count, &mut bytes);
+                (count, bytes)
+            };
+
+            // Place one 512x512 texture (~1 MiB, pool 0) and one 1024x1024 texture (~4 MiB, pool 3).
+            let live_a = place(&make_desc(512, 512));
+            let live_b = place(&make_desc(1024, 1024));
+            let (before_blocks, _) = block_count();
+            assert!(before_blocks >= 2);
+
+            // While both blocks hold live textures, trimming must free 0 blocks.
+            let (mut fb, mut fbytes) = (99, 99);
+            larp_d3d12ma_trim_empty(heaps, 4, &mut fb, &mut fbytes);
+            assert_eq!((fb, fbytes), (0, 0), "in-use blocks must never be trimmed");
+
+            // Drop live_b so its pool block becomes completely empty; live_a remains in use.
+            drop(live_b);
+            larp_d3d12ma_trim_empty(heaps, 1, &mut fb, &mut fbytes);
+            assert_eq!(fb, 1, "empty pool block should be reclaimed");
+            assert!(fbytes > 0);
+            let (mid_blocks, _) = block_count();
+            assert_eq!(mid_blocks, before_blocks - 1, "in-use block for live_a must remain intact");
+
+            // Drop live_a and trim the remaining empty block.
+            drop(live_a);
+            larp_d3d12ma_trim_empty(heaps, 2, &mut fb, &mut fbytes);
+            assert_eq!(fb, 1);
+            let (end_blocks, _) = block_count();
+            assert_eq!(end_blocks, 0);
+        }
     }
 }

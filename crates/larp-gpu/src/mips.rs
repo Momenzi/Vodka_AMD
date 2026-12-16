@@ -2233,9 +2233,11 @@ fn check_compaction() {
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("always"))
     });
     let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
-    let Some(card_over) = compaction_pressure(figures, always) else { return };
     let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
     let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
+    let excess_free = crate::texheap::heap_trim_enabled()
+        && pooled.saturating_sub(taken) > crate::texheap::HEAP_TRIM_FREE_BYTES;
+    let Some(card_over) = compaction_pressure(figures, always || excess_free) else { return };
     if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over) {
         return;
     }

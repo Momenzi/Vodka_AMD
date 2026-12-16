@@ -198,6 +198,7 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::bvh_fences_enabled()),
             u8::from(larp_shader::emit::coherent_views_enabled()),
             u8::from(larp_shader::emit::join_edges()),
+            u8::from(larp_shader::emit::defer_pixel_discards()),
             u8::from(larp_shader::emit::f16_native_live()),
             larp_shader::emit::mesh_exact() as u8,
             larp_shader::emit::interp_high_half() as u8,

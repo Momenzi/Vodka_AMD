@@ -369,22 +369,38 @@ counted!(dispatch(this, a: u32, b: u32, c: u32) -> (), l0().Dispatch, {
     end(this, DISPATCH);
     *counters().groups.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().entry((a, b, c)).or_default() += 1;
 });
-counted!(dispatch_rays(this, desc: *const D3D12_DISPATCH_RAYS_DESC) -> (), l4().DispatchRays, { end(this, RAYS) });
-counted!(
-    execute_indirect(this, signature: *mut c_void, count: u32, arguments: *mut c_void, at: u64, counts: *mut c_void, counts_at: u64) -> (),
-    l0().ExecuteIndirect,
-    {
-        let kind = signature_kind(signature as usize);
-        match kind {
-            Some(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) => end(this, DISPATCH_INDIRECT),
-            Some(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS) => end(this, RAYS),
-            Some(_) => draw(this),
-            None => {
-                counters().unknown_signatures.fetch_add(1, Relaxed);
-            }
+unsafe extern "system" fn dispatch_rays(this: *mut c_void, desc: *const D3D12_DISPATCH_RAYS_DESC) {
+    if crate::rt::no_rt() {
+        return;
+    }
+    end(this, RAYS);
+    // SAFETY: the call as it was made, to the method it was made for.
+    unsafe { (l4().DispatchRays)(this, desc) }
+}
+unsafe extern "system" fn execute_indirect(
+    this: *mut c_void,
+    signature: *mut c_void,
+    count: u32,
+    arguments: *mut c_void,
+    at: u64,
+    counts: *mut c_void,
+    counts_at: u64,
+) {
+    let kind = signature_kind(signature as usize);
+    if crate::rt::no_rt() && kind == Some(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS) {
+        return;
+    }
+    match kind {
+        Some(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) => end(this, DISPATCH_INDIRECT),
+        Some(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS) => end(this, RAYS),
+        Some(_) => draw(this),
+        None => {
+            counters().unknown_signatures.fetch_add(1, Relaxed);
         }
     }
-);
+    // SAFETY: the call as it was made, to the method it was made for.
+    unsafe { (l0().ExecuteIndirect)(this, signature, count, arguments, at, counts, counts_at) }
+}
 counted!(
     copy_buffer(this, to: *mut c_void, to_at: u64, from: *mut c_void, from_at: u64, bytes: u64) -> (),
     l0().CopyBufferRegion,
@@ -508,11 +524,19 @@ counted!(
     l2().WriteBufferImmediate,
     { suspend(this, WRITE_IMMEDIATE) }
 );
-counted!(
-    build(this, desc: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, infos: u32, info: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC) -> (),
-    l4().BuildRaytracingAccelerationStructure,
-    { suspend(this, BUILD) }
-);
+unsafe extern "system" fn build(
+    this: *mut c_void,
+    desc: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
+    infos: u32,
+    info: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
+) {
+    if crate::rt::no_rt() {
+        return;
+    }
+    suspend(this, BUILD);
+    // SAFETY: the call as it was made, to the method it was made for.
+    unsafe { (l4().BuildRaytracingAccelerationStructure)(this, desc, infos, info) }
+}
 
 /// A clear through the descriptor at `view`: of a bound target, it ends the
 /// pass; of another, it is held until that target is drawn to.

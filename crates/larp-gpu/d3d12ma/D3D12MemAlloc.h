@@ -1013,6 +1013,9 @@ public:
     */
     void GetStatistics(Statistics* pStats);
 
+    /** \brief Releases up to `maxBlocks` completely empty heap blocks back to D3D12. */
+    void TrimEmptyBlocks(UINT64 maxBlocks, UINT64* freedBlocks, UINT64* freedBytes);
+
     /** \brief Retrieves detailed statistics of the custom pool that are slower to calculate.
 
     \param[out] pStats %Statistics of the current pool.

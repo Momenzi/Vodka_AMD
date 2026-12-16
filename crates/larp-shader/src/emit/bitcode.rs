@@ -1553,6 +1553,152 @@ impl Module {
         w.exit();
         w.finish()
     }
+
+    /// Moves active pixel-shader discard calls from eligible return blocks
+    /// into one exit block. This keeps killed lanes participating in
+    /// derivative/quad work until the shader has finished, avoiding an AMD
+    /// RDNA 2 driver miscompile triggered by early discard-and-return exits.
+    ///
+    /// Blocks with observable side effects after a discard are left unchanged.
+    /// Returns the number of discard calls moved.
+    pub fn unify_pixel_discards(&mut self) -> usize {
+        let Some(&discard_fn) = self.func_ids.get("dx.op.discard") else {
+            return 0;
+        };
+        let (rpo, _, _) = self.analyze();
+        let returns: Vec<usize> = rpo
+            .into_iter()
+            .filter(|&block| matches!(self.blocks[block].term, Some(Term::Ret)))
+            .collect();
+        if returns.len() < 2 {
+            return 0;
+        }
+
+        struct Deferred {
+            block: usize,
+            always_true: bool,
+            conditions: Vec<V>,
+            discards: usize,
+        }
+
+        let mut plan = Vec::with_capacity(returns.len());
+        let mut moved = 0usize;
+        let mut active_moved = 0usize;
+
+        for block in returns {
+            let mut saw_active_discard = false;
+            let mut blocked = false;
+            let mut always_true = false;
+            let mut conditions = Vec::new();
+            let mut discards = 0usize;
+            let mut active_discards = 0usize;
+
+            for &id in &self.blocks[block].body {
+                match &self.insts[id as usize].op {
+                    Op::Call(function, args) if *function == discard_fn && args.len() >= 2 => {
+                        discards += 1;
+                        match self.int_value(args[1]) {
+                            Some(0) => {}
+                            Some(_) => {
+                                saw_active_discard = true;
+                                active_discards += 1;
+                                always_true = true;
+                            }
+                            None => {
+                                saw_active_discard = true;
+                                active_discards += 1;
+                                if !always_true && !conditions.contains(&args[1]) {
+                                    conditions.push(args[1]);
+                                }
+                            }
+                        }
+                    }
+                    op if saw_active_discard => {
+                        let has_effect = match op {
+                            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+                            Op::Call(function, _) => {
+                                let function = &self.funcs[*function as usize];
+                                let name = function
+                                    .name
+                                    .strip_prefix("dx.op.")
+                                    .unwrap_or(&function.name);
+                                let lane_sensitive = name.starts_with("wave")
+                                    || name.starts_with("quad")
+                                    || name.starts_with("isHelperLane");
+                                // Pixel outputs are suppressed by the unified discard at exit.
+                                // Wave/quad operations remain blocked even when marked ReadNone:
+                                // their result depends on which lanes are live.
+                                !name.starts_with("storeOutput")
+                                    && (lane_sensitive
+                                        || matches!(
+                                            opt::effect(function),
+                                            opt::Effect::Lanes | opt::Effect::Writes
+                                        ))
+                            }
+                            _ => false,
+                        };
+                        if has_effect {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if blocked {
+                continue;
+            }
+            moved += discards;
+            active_moved += active_discards;
+            plan.push(Deferred {
+                block,
+                always_true,
+                conditions,
+                discards,
+            });
+        }
+
+        if active_moved == 0 || plan.len() < 2 {
+            return 0;
+        }
+
+        let exit = self.new_block();
+        let i1 = self.int(1);
+        let killed = self.phi(exit, i1);
+        let mut incoming = Vec::with_capacity(plan.len());
+
+        for deferred in plan {
+            if deferred.discards > 0 {
+                self.blocks[deferred.block].body.retain(|&id| {
+                    !matches!(
+                        &self.insts[id as usize].op,
+                        Op::Call(function, _) if *function == discard_fn
+                    )
+                });
+            }
+
+            let condition = if deferred.always_true {
+                self.bool(true)
+            } else if deferred.conditions.is_empty() {
+                self.bool(false)
+            } else {
+                let mut combined = deferred.conditions[0];
+                for &condition in &deferred.conditions[1..] {
+                    combined = self.bin(deferred.block, Bin::Or, combined, condition);
+                }
+                combined
+            };
+            incoming.push((condition, deferred.block));
+            self.terminate(deferred.block, Term::Br(exit));
+        }
+
+        self.set_phi(killed, incoming);
+        let opcode = self.i32(82);
+        self.call(exit, V::Func(discard_fn), vec![opcode, killed]);
+        self.terminate(exit, Term::Ret);
+        moved
+    }
 }
 
 const MODULE_BLOCK: u64 = 8;
@@ -1755,6 +1901,56 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unify_pixel_discards_defers_clean_returns_and_skips_side_effects() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32_ty = m.int(32);
+        let i1_ty = m.int(1);
+        let entry_ty = m.func_ty(void, vec![]);
+        let _ = m.ptr(entry_ty);
+        m.function("main", entry_ty, None, true);
+        let discard_ty = m.func_ty(void, vec![i32_ty, i1_ty]);
+        let _ = m.ptr(discard_ty);
+        let discard = m.function("dx.op.discard", discard_ty, Some(Attr::NoUnwind), false);
+        let wave_ty = m.func_ty(i1_ty, vec![]);
+        let _ = m.ptr(wave_ty);
+        let wave = m.function("dx.op.waveActiveAnyTrue", wave_ty, Some(Attr::ReadNone), false);
+        let store_ty = m.func_ty(void, vec![]);
+        let _ = m.ptr(store_ty);
+        let store_out = m.function("dx.op.storeOutput.f32", store_ty, Some(Attr::NoUnwind), false);
+
+        let entry = m.new_block();
+        let early = m.new_block();
+        let blocked = m.new_block();
+        let normal = m.new_block();
+        let one = m.i32(1);
+        let cond = m.cmp(entry, pred::EQ, one, one);
+        let mid = m.new_block();
+        m.terminate(entry, Term::CondBr(cond, early, mid));
+        m.terminate(mid, Term::CondBr(cond, blocked, normal));
+
+        let opcode = m.i32(82);
+        let always = m.bool(true);
+        // Clean early-discard block (followed only by storeOutput) -> unified.
+        m.call(early, discard, vec![opcode, always]);
+        m.call(early, store_out, vec![]);
+        m.terminate(early, Term::Ret);
+        // Blocked return (wave op after discard) -> left untouched.
+        m.call(blocked, discard, vec![opcode, always]);
+        m.call(blocked, wave, vec![]);
+        m.terminate(blocked, Term::Ret);
+        // Normal return -> unified with early.
+        m.call(normal, store_out, vec![]);
+        m.terminate(normal, Term::Ret);
+
+        assert_eq!(m.unify_pixel_discards(), 1);
+        assert!(matches!(m.blocks[early].term, Some(Term::Br(_))));
+        assert!(matches!(m.blocks[normal].term, Some(Term::Br(_))));
+        assert!(matches!(m.blocks[blocked].term, Some(Term::Ret)));
+        assert_eq!(m.blocks[blocked].body.len(), 2);
+    }
 
     #[test]
     fn writer_record_bytes_and_finish_match_reference() {

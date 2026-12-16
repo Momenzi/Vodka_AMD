@@ -268,6 +268,21 @@ extern "system" fn check_feature_support(
     const FEATURE_LEVELS: u32 = 2;
     const FORMAT_SUPPORT: u32 = 3;
     const MULTISAMPLE: u32 = 4;
+    const OPTIONS5: u32 = 27; // D3D12_FEATURE_D3D12_OPTIONS5
+    if feature == OPTIONS5 && crate::rt::no_rt() {
+        // D3D12_FEATURE_DATA_D3D12_OPTIONS5: { BOOL SRVOnlyTiledResourceTier3;
+        // D3D12_RENDER_PASS_TIER RenderPassesTier; D3D12_RAYTRACING_TIER RaytracingTier; }
+        if data.is_null() || size as usize != 12 {
+            return E_INVALIDARG;
+        }
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!("device: reporting D3D12_RAYTRACING_TIER_NOT_SUPPORTED for OPTIONS5 (LARP_NO_RT=1)");
+        });
+        // SAFETY: checked size (12 bytes) and non-null; RaytracingTier = 0 (NOT_SUPPORTED).
+        unsafe { data.cast::<[u32; 3]>().write_unaligned([0, 0, 0]) };
+        return S_OK;
+    }
     let expected = match feature {
         OPTIONS_QUERY => size_of_val(&OPTIONS),
         ARCHITECTURE => 16,

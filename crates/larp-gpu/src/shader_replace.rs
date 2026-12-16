@@ -326,9 +326,29 @@ fn retired(name: &str) -> bool {
     RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
 }
 
+/// Space-separated shader hashes listed in `LARP_NATIVE_SHADERS`, normalized and sorted.
+fn parse_native_overrides(raw: &str) -> Vec<String> {
+    let mut hashes: Vec<String> = raw
+        .split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';')
+        .map(|s| s.trim().trim_start_matches("0x").trim_start_matches("0X").to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    hashes
+}
+
+fn native_override_matches(name: &str, native: &[String]) -> bool {
+    !native.is_empty()
+        && name
+            .split_once('.')
+            .is_some_and(|(hash, _)| native.binary_search_by(|entry| entry.as_str().cmp(hash)).is_ok())
+}
+
 fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
+    let native = parse_native_overrides(&std::env::var("LARP_NATIVE_SHADERS").unwrap_or_default());
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
@@ -338,9 +358,18 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
     for path in paths {
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()).filter(|n| retired(n)) {
-            tracing::info!(file = %path.display(), "shader replacement {name} is retired; the translation is used");
-            continue;
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if retired(name) {
+                tracing::info!(file = %path.display(), "shader replacement {name} is retired; the translation is used");
+                continue;
+            }
+            if native_override_matches(name, &native) {
+                tracing::info!(
+                    file = %path.display(),
+                    "shader replacement {name} skipped by LARP_NATIVE_SHADERS; the translation is used"
+                );
+                continue;
+            }
         }
         match load(&path) {
             Ok((key, file)) => {
@@ -354,6 +383,9 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
     }
     for path in declarations {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if retired(name) || native_override_matches(name, &native) {
+            continue;
+        }
         let declared = key(name, ".views").ok_or_else(|| {
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.views".to_owned()
         });
@@ -387,6 +419,9 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
     }
     for path in interfaces {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if retired(name) || native_override_matches(name, &native) {
+            continue;
+        }
         let declared = key(name, ".interface")
             .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.interface".to_owned())
             .and_then(|(hash, stage, _)| {
@@ -950,7 +985,16 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReplacementHash, key, retired};
+    use super::{ReplacementHash, key, native_override_matches, parse_native_overrides, retired};
+
+    #[test]
+    fn native_overrides_parse_and_match_hashes() {
+        let native = parse_native_overrides("2dc364df5d3278b8, 0x34FB51B8A0312E82  136986812880cead");
+        assert_eq!(native, vec!["136986812880cead", "2dc364df5d3278b8", "34fb51b8a0312e82"]);
+        assert!(native_override_matches("2dc364df5d3278b8.compute.dxil", &native));
+        assert!(native_override_matches("34fb51b8a0312e82.compute.views", &native));
+        assert!(!native_override_matches("191ecaed66eea3b1.compute.dxil", &native));
+    }
 
     #[test]
     fn retired_replacements_match_whole_names_only() {

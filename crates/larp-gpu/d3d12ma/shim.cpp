@@ -577,3 +577,30 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         *bytes += s.BlockBytes;
     }
 }
+
+// Releases up to `max_blocks` completely empty blocks across all custom pools back to D3D12.
+// Only blocks with zero live allocations (`IsEmpty()`) are released; in-use blocks are untouched.
+extern "C" void larp_d3d12ma_trim_empty(Heaps* heaps, UINT64 max_blocks, UINT64* freed_blocks, UINT64* freed_bytes) {
+    *freed_blocks = 0;
+    *freed_bytes = 0;
+    if (!heaps || max_blocks == 0) return;
+    guarded([&]() -> HRESULT {
+        UINT64 total_blocks = 0;
+        UINT64 total_bytes = 0;
+        // Trim largest-block pools first (xlarge/RT -> medium/large -> tiny).
+        const int order[5] = { 4, 1, 3, 0, 2 };
+        for (int idx : order) {
+            if (total_blocks >= max_blocks) break;
+            D3D12MA::Pool* pool = heaps->pools[idx];
+            if (!pool) continue;
+            UINT64 fb = 0;
+            UINT64 fbytes = 0;
+            pool->TrimEmptyBlocks(max_blocks - total_blocks, &fb, &fbytes);
+            total_blocks += fb;
+            total_bytes += fbytes;
+        }
+        *freed_blocks = total_blocks;
+        *freed_bytes = total_bytes;
+        return S_OK;
+    });
+}

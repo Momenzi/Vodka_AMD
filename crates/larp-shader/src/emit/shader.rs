@@ -933,6 +933,9 @@ impl Shader {
                 self.flags |= flags::WAVE_OPS;
             }
         }
+        if self.pixel && super::defer_pixel_discards() {
+            let _ = self.m.unify_pixel_discards();
+        }
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {

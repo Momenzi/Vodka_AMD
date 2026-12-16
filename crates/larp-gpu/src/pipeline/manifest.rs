@@ -63,6 +63,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ASYNC_RESIDENT",
     "LARP_RESIDENCY_PRIORITY",
     "LARP_D3D12_DRED",
+    "LARP_HEAP_TRIM",
     "LARP_MIPS_READ_POOL",
     "LARP_TEXTURE_ALLOC_INFO_CACHE",
     "LARP_TEXHEAP_FAST_SEARCH",
@@ -121,6 +122,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DSTORAGE_CACHE_GB",
     "LARP_SUBRENDER_WORKERS",
     "LARP_ASYNC_COMPUTE",
+    "LARP_ONE_QUEUE",
+    "LARP_ARENA_KEEP",
+    "LARP_PACK_COPIES",
+    "LARP_DEFER_LISTS",
+    "LARP_SEND_AS_PREPARED",
+    "LARP_SEND_AS_PREPARED_PARTS",
+    "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
     "LARP_HEAP_DIRECT",
     "LARP_OBJECT_DIRECT",
     "LARP_BARRIER_MERGE",
@@ -132,6 +140,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_MMCSS_RELAY",
     "LARP_ALIAS_TILED",
     "LARP_LATEWARP_PATH",
+    "LARP_FSR_AUTO_EXPOSURE",
+    "LARP_FSR_PRE_EXPOSURE",
+    "LARP_RT_GLOBAL_BARRIERS",
+    "LARP_NO_RT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -552,6 +564,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
         u8::from(larp_shader::emit::bvh_fences_enabled()),
         u8::from(larp_shader::emit::coherent_views_enabled()),
         u8::from(larp_shader::emit::join_edges()),
+        u8::from(larp_shader::emit::defer_pixel_discards()),
         u8::from(larp_shader::emit::f16_native_live()),
         larp_shader::emit::mesh_exact() as u8,
         larp_shader::emit::interp_high_half() as u8,
@@ -741,7 +754,9 @@ mod tests {
             "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_SUBRENDER_WORKERS",
-            "LARP_ASYNC_COMPUTE",
+            "LARP_ASYNC_COMPUTE", "LARP_ONE_QUEUE", "LARP_BARRIER_MERGE", "LARP_FOLD_BARRIERS",
+            "LARP_ARENA_KEEP", "LARP_HEAP_TRIM", "LARP_PACK_COPIES", "LARP_DEFER_LISTS", "LARP_SEND_AS_PREPARED",
+            "LARP_NO_RT", "LARP_RT_GLOBAL_BARRIERS",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));

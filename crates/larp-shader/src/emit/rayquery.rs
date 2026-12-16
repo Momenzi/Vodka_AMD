@@ -5,7 +5,7 @@
 //! The query of a site without a candidate body, under the instruction's lane guard:
 //!
 //! ```text
-//! ray valid (no NaN among t min, t max, origin, direction; t min <= t max):
+//! ray valid (no NaN among t min, t max, origin, direction; max(t min, 0) <= t max):
 //!     q = AllocateRayQuery(flags); TraceRayInline(q, structure, flags, mask, ray)
 //!     while Proceed(q) {}      (triangles only, all opaque: no candidate to look at)
 //!     hit = CommittedStatus(q) == triangle
@@ -38,6 +38,30 @@ use crate::native::RootType;
 /// triangle-only traversal fast path.
 const RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
 
+/// Resolves `LARP_NO_RT` (`1`/`on`/`true`/`yes`): when enabled, `RayQuery`
+/// synthetic instructions emit no DXR intrinsics or RTAS bindings and always
+/// report no-hit (`CommittedStatus() == 0`, `Proceed() == false`).
+fn no_rt_setting(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_NO_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn no_rt() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = TEST_NO_RT.with(std::cell::Cell::get) {
+        return forced;
+    }
+    static NO_RT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NO_RT.get_or_init(|| no_rt_setting(std::env::var("LARP_NO_RT").ok().as_deref()))
+}
+
 /// What [`Lower::ray_query`] gives.
 struct Traced {
     /// Whether it hit (false in lanes it does not run).
@@ -53,6 +77,7 @@ struct Ray {
     origin: [V; 3],
     direction: [V; 3],
     tmin: V,
+    clamp_tmin: bool,
     /// As dwords: origin, direction, t min, t max.
     ray: [V; 8],
 }
@@ -117,25 +142,26 @@ impl<'a> Lower<'a> {
     /// The query of site `s` in the lanes `guard` lets through ([`Traced`]). Ends in a block
     /// of its own (`self.cur`).
     fn ray_query(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site, guard: Option<V>) -> Result<Traced, Why> {
-        let Ray { handle, tmax, origin, direction, tmin, ray: _ } = self.site_ray(inst, s, site)?;
-        let (i1, i32t, f32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.f32, self.s.t.void);
+        if no_rt() {
+            return Ok(Traced {
+                hit: self.s.m.bool(false),
+                t: site.needs_t().then(|| self.s.m.f32(0)),
+            });
+        }
+        let Ray { handle, tmax, origin, direction, tmin, clamp_tmin, ray: _ } = self.site_ray(inst, s, site)?;
+        let (i1, i32t, f32t) = (self.s.t.i1, self.s.t.i32, self.s.t.f32);
         let fls = self.s.m.bool(false);
         let no_t = self.s.m.f32(0);
         let gate = self.begin_guarded(guard);
         let c = self.cur;
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let (valid, tmin) = self.ray_valid(tmin, clamp_tmin, tmax, origin, direction);
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let mask = self.s.m.i32(site.mask);
-        let mut args = vec![rq, handle, flags, mask];
-        args.extend(origin);
-        args.push(tmin);
-        args.extend(direction);
-        args.push(tmax);
-        self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
+        emit_trace_ray_inline(&mut self.s, trace, rq, handle, flags, mask, origin, tmin, direction, tmax);
         self.s.m.terminate(trace, Term::Br(walk));
         // Every candidate is an opaque triangle: nothing to decide between the steps.
         let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
@@ -183,6 +209,7 @@ impl<'a> Lower<'a> {
                 self.i32_of(v)?
             }
         };
+        let clamp_tmin = !matches!(site.tmin, Tmin::Const(f) if !f.is_nan() && f >= 0.0 && !f.is_sign_negative());
         bits.push(tmin_bits);
         let x: Vec<V> = bits.iter().map(|&b| self.as_float(b)).collect();
         Ok(Ray {
@@ -191,20 +218,16 @@ impl<'a> Lower<'a> {
             origin: [x[1], x[2], x[3]],
             direction: [x[4], x[5], x[6]],
             tmin: x[7],
+            clamp_tmin,
             // (as samples keep it: origin, direction, t min, t max)
             ray: [bits[1], bits[2], bits[3], bits[4], bits[5], bits[6], bits[7], bits[0]],
         })
     }
 
-    /// Whether the ray is valid: every input ordered, t min <= t max (in `self.cur`).
-    fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
-        let c = self.cur;
-        let mut valid = self.s.m.cmp(c, pred::OLE, tmin, tmax);
-        for &v in origin.iter().chain(&direction) {
-            let ordered = self.s.m.cmp(c, pred::ORD, v, v);
-            valid = self.s.m.bin(c, Bin::And, valid, ordered);
-        }
-        valid
+    /// Whether the ray is valid (every input ordered, `max(tmin, 0.0) <= tmax`), along with
+    /// non-negative `tmin` so `0.0 <= TMin <= TMax` holds unconditionally (in `self.cur`).
+    fn ray_valid(&mut self, tmin: V, clamp_tmin: bool, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V) {
+        emit_ray_valid(&mut self.s, self.cur, tmin, clamp_tmin, tmax, origin, direction)
     }
 
     /// The root parameter slot and table dword of the structure view the scalar load at
@@ -229,13 +252,20 @@ impl<'a> Lower<'a> {
     /// A site with a candidate body, at E: allocates its query and traces the ray in the
     /// lanes of the guard whose ray is valid; diagnostics builds count them.
     fn ray_trace(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
+        if no_rt() {
+            let zero = self.s.m.i32(0);
+            let fls = self.s.m.bool(false);
+            self.ray_queries.insert(s.site, OpenQuery { rq: zero, traced: fls, ray: [zero; 8] });
+            return Ok(());
+        }
         let guard = self.guard(b, i)?;
-        let Ray { handle, tmax, origin, direction, tmin, ray } = self.site_ray(inst, s, site)?;
-        let (i32t, void) = (self.s.t.i32, self.s.t.void);
+        let Ray { handle, tmax, origin, direction, tmin, clamp_tmin, mut ray } = self.site_ray(inst, s, site)?;
+        let i32t = self.s.t.i32;
         let c = self.cur;
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let (valid, tmin) = self.ray_valid(tmin, clamp_tmin, tmax, origin, direction);
+        ray[6] = self.as_int(tmin);
         let traced = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, valid),
             None => valid,
@@ -243,12 +273,7 @@ impl<'a> Lower<'a> {
         let (trace, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(traced, trace, join));
         let mask = self.s.m.i32(site.mask);
-        let mut args = vec![rq, handle, flags, mask];
-        args.extend(origin);
-        args.push(tmin);
-        args.extend(direction);
-        args.push(tmax);
-        self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
+        emit_trace_ray_inline(&mut self.s, trace, rq, handle, flags, mask, origin, tmin, direction, tmax);
         if sites::counted() {
             self.body_count(trace, s, 0);
         }
@@ -268,6 +293,12 @@ impl<'a> Lower<'a> {
     /// At the loop head: the proceed flag, 1 where the query has a candidate (in the lanes
     /// that traced), else 0, in every lane; diagnostics builds count the candidates.
     fn ray_proceed(&mut self, inst: &Inst, s: Synthetic) -> Result<(), Why> {
+        if no_rt() {
+            let _ = self.open_query(s)?;
+            let zero = self.s.m.i32(0);
+            self.write_placed(inst, s.proceed(), zero, None);
+            return Ok(());
+        }
         let (rq, traced, _) = self.open_query(s)?;
         let (i1, i32t) = (self.s.t.i1, self.s.t.i32);
         let c = self.cur;
@@ -333,6 +364,18 @@ impl<'a> Lower<'a> {
     /// At P', under the guard: the candidate registers and the candidate's field registers.
     fn ray_candidate(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let body = site.body.as_ref().ok_or("a candidate at a site without a body")?;
+        if no_rt() {
+            let _ = self.open_query(s)?;
+            let guard = self.guard(b, i)?;
+            let zero = self.s.m.i32(0);
+            for &(reg, _) in body.candidates {
+                self.write_placed(inst, Reg::V(reg), zero, guard);
+            }
+            for reg in s.candidate_fields() {
+                self.write_placed(inst, reg, zero, guard);
+            }
+            return Ok(());
+        }
         let (rq, _, _) = self.open_query(s)?;
         let (i1, f32t) = (self.s.t.i1, self.s.t.f32);
         let guard = self.guard(b, i)?;
@@ -378,6 +421,10 @@ impl<'a> Lower<'a> {
     /// value, under J's guard; diagnostics builds count the commits.
     fn ray_commit(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let body = site.body.as_ref().ok_or("a commit at a site without a body")?;
+        if no_rt() {
+            let _ = self.open_query(s)?;
+            return Ok(());
+        }
         let (rq, _, _) = self.open_query(s)?;
         let void = self.s.t.void;
         let guard = self.guard(b, i)?;
@@ -409,6 +456,33 @@ impl<'a> Lower<'a> {
     /// committed hit, in lanes that traced; a miss elsewhere. Diagnostics builds count the
     /// hits and keep samples of them.
     fn ray_committed(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
+        if no_rt() {
+            let _ = self.open_query(s)?;
+            let guard = self.guard(b, i)?;
+            let zero = self.s.m.i32(0);
+            let mut regs = Vec::new();
+            let mut vals = Vec::new();
+            for &(reg, meaning) in site.outputs {
+                let v = match meaning {
+                    Meaning::Hit | Meaning::Instance | Meaning::Zero => zero,
+                    Meaning::CommittedTOrEntry | Meaning::HitKind | Meaning::BaryI | Meaning::BaryJ => {
+                        let e = inst.read(Reg::V(reg)).ok_or("an unread output register")?;
+                        self.i32_of(e)?
+                    }
+                    Meaning::T => return Err("an output the committed hit cannot give"),
+                };
+                regs.push(Reg::V(reg));
+                vals.push(v);
+            }
+            for reg in s.committed_fields() {
+                regs.push(reg);
+                vals.push(zero);
+            }
+            for (reg, v) in regs.into_iter().zip(vals) {
+                self.write_placed(inst, reg, v, guard);
+            }
+            return Ok(());
+        }
         let (rq, traced, ray) = self.open_query(s)?;
         let (i1, i32t, f32t) = (self.s.t.i1, self.s.t.i32, self.s.t.f32);
         let guard = self.guard(b, i)?;
@@ -533,5 +607,115 @@ impl<'a> Lower<'a> {
         }
         self.s.m.terminate(store, Term::Br(join));
         self.cur = join;
+    }
+}
+
+/// Emits `dx.op.rayQuery_TraceRayInline` (op 179) in `block` with `(rq, handle, flags, mask,
+/// origin, clamped_tmin, direction, tmax)`.
+#[allow(clippy::too_many_arguments)]
+fn emit_trace_ray_inline(
+    s: &mut crate::emit::shader::Shader,
+    block: usize,
+    rq: V,
+    handle: V,
+    flags: V,
+    mask: V,
+    origin: [V; 3],
+    clamped_tmin: V,
+    direction: [V; 3],
+    tmax: V,
+) {
+    let mut args = vec![rq, handle, flags, mask];
+    args.extend(origin);
+    args.push(clamped_tmin);
+    args.extend(direction);
+    args.push(tmax);
+    s.op(block, "rayQuery_TraceRayInline", Attr::NoUnwind, s.t.void, 179, &args);
+}
+
+/// Checks that the ray is ordered and its non-negative lower bound fits inside TMax.
+/// Compares the endpoint bits so the guard agrees with the range passed to TraceRayInline
+/// even when floating-point comparisons flush subnormals.
+fn emit_ray_valid(
+    s: &mut crate::emit::shader::Shader,
+    c: usize,
+    tmin: V,
+    clamp_tmin: bool,
+    tmax: V,
+    origin: [V; 3],
+    direction: [V; 3],
+) -> (V, V) {
+    let inf = s.m.i32(f32::INFINITY.to_bits());
+    let max_bits = s.m.cast(c, Cast::Bitcast, tmax, s.t.i32);
+    let neg_zero = s.m.i32((-0.0_f32).to_bits());
+    let max_is_neg_zero = s.m.cmp(c, pred::EQ, max_bits, neg_zero);
+    let (mut valid, clamped_tmin) = if !clamp_tmin && s.m.float_k(tmin).is_some_and(|v| v.to_bits() == 0) {
+        // Most sites start at literal +0. The allowed TMax encodings are +0 through +inf, plus -0.
+        let non_negative = s.m.cmp(c, pred::IULE, max_bits, inf);
+        (s.m.bin(c, Bin::Or, non_negative, max_is_neg_zero), tmin)
+    } else {
+        let zero = s.m.i32(0);
+        let min_bits = s.m.cast(c, Cast::Bitcast, tmin, s.t.i32);
+        let (bits, clamped) = if clamp_tmin {
+            let non_negative = s.m.cmp(c, pred::IULE, min_bits, inf);
+            let bits = s.m.select(c, non_negative, min_bits, zero);
+            (bits, s.m.cast(c, Cast::Bitcast, bits, s.t.f32))
+        } else {
+            (min_bits, tmin)
+        };
+        // A signed comparison rejects negative TMax, except that -0 is the same endpoint as +0.
+        let max_key = s.m.select(c, max_is_neg_zero, zero, max_bits);
+        let in_order = s.m.cmp(c, pred::SLE, bits, max_key);
+        let ordered = s.m.cmp(c, pred::ORD, tmin, tmax);
+        (s.m.bin(c, Bin::And, ordered, in_order), clamped)
+    };
+    for &v in origin.iter().chain(&direction) {
+        let ordered = s.m.cmp(c, pred::ORD, v, v);
+        valid = s.m.bin(c, Bin::And, valid, ordered);
+    }
+    (valid, clamped_tmin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::shader::Shader;
+
+    #[test]
+    fn emit_ray_valid_clamps_dynamic_tmin_and_preserves_const_zero() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let zero = s.m.f32(0);
+        let one = s.m.f32(1.0_f32.to_bits());
+        let neg = s.m.f32((-0.5_f32).to_bits());
+        let origin = [zero, zero, zero];
+        let dir = [zero, zero, one];
+
+        let (_v_const, t_const) = emit_ray_valid(&mut s, b, zero, false, one, origin, dir);
+        assert_eq!(t_const, zero, "constant +0.0 tmin stays untouched");
+
+        let (_v_dyn, t_dyn) = emit_ray_valid(&mut s, b, neg, true, one, origin, dir);
+        assert_ne!(t_dyn, neg, "clamped dynamic tmin produces a bitcast of the non-negative select");
+    }
+
+    #[test]
+    fn no_rt_setting_parses_boolean_values() {
+        assert!(!no_rt_setting(None));
+        assert!(!no_rt_setting(Some("")));
+        assert!(!no_rt_setting(Some("0")));
+        assert!(!no_rt_setting(Some("off")));
+        assert!(!no_rt_setting(Some("false")));
+        for on in ["1", " 1 ", "on", "ON", "true", "yes"] {
+            assert!(no_rt_setting(Some(on)), "LARP_NO_RT={on:?} must enable no_rt");
+        }
+    }
+
+    #[test]
+    fn no_rt_override_toggles_cleanly_in_tests() {
+        TEST_NO_RT.with(|c| c.set(Some(true)));
+        assert!(no_rt());
+        TEST_NO_RT.with(|c| c.set(Some(false)));
+        assert!(!no_rt());
+        TEST_NO_RT.with(|c| c.set(None));
     }
 }

@@ -241,6 +241,18 @@ pub fn join_edges() -> bool {
     asked.unwrap_or_else(|| lower::host_is_amd() && !on_wine())
 }
 
+/// Whether pixel-shader `dx.op.discard` calls in multiple return blocks are
+/// deferred to a single unified exit block (`bitcode::Module::unify_pixel_discards`),
+/// avoiding an AMD RDNA 2 DXIL compiler miscompile triggered by early
+/// discard-and-return exits. Default ON on native Windows AMD GPUs
+/// (`host_is_amd() && !on_wine()`), off elsewhere, overrideable via
+/// `LARP_DEFER_DISCARDS=0|1`.
+pub fn defer_pixel_discards() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| switch_asked("LARP_DEFER_DISCARDS"));
+    asked.unwrap_or_else(|| lower::host_is_amd() && !on_wine())
+}
+
 /// Use the host's float multiply for the legacy multiply family.
 const FAST_MUL_LEGACY: u32 = 256;
 
@@ -580,16 +592,20 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// leaving at the kill instead ([`structure::without_live_quads`]).
 ///
 /// On AMD cards under Windows (RX 6800 XT, RX 6950 XT, RX 6600 / RX 6600 XT and RX 9070 XT)
-/// a pixel program in the first form removes the device seconds into the world (`0x887A0006`,
-/// a page fault at an address inside no allocation): its kill reads the live bit of the four
-/// lanes of the quad (`isHelperLane`, four `QuadReadLaneAt`), and the lanes of a quad without
-/// a live lane leave there (`discard`, `ret`). Translating those pixel programs with killed
-/// lanes leaving at the kill eliminates the `amdxc64.dll` page fault (`larp` #353, #430).
+/// pixel programs that combine live-quad kills (`isHelperLane` + quad reduction + `discard`)
+/// with cross-lane quad/wave ops (`ds_swizzle`, DPP, `v_permlane`, `v_readfirstlane_b32`) or
+/// per-lane buffer/UAV/global/flat/BVH memory accesses can trigger an `amdxc64.dll` GPU page
+/// fault (`0x887A0006`, `larp` #353, #430). By default on native Windows AMD hosts, only those
+/// hazardous pixel programs are rewritten via [`structure::without_live_quads`], while opaque
+/// and simple alpha-tested/foliage pixel shaders keep live quads for clean derivatives and mip
+/// selection. `LARP_NO_LIVE_QUADS=all` forces the global rewrite as an explicit fallback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NoLiveQuads {
-    /// Not set, or not readable: every such program on a native Windows AMD host
+    /// Not set, or not readable: targeted hazard detection on a native Windows AMD host
     /// ([`live_quads_host`]), none on other vendors or under Wine.
     ByHost,
+    /// `targeted` or `auto`: targeted hazard detection on any host.
+    Targeted,
     /// `0`, `off`, `none`, `false`, `no`.
     None,
     /// `1`, `on`, `all`, `true`, `yes`, also as one entry of a list (`all,<hash>`).
@@ -602,6 +618,13 @@ fn names_all_quads(word: &str) -> bool {
     matches!(
         word.trim().to_ascii_lowercase().as_str(),
         "all" | "1" | "on" | "true" | "yes"
+    )
+}
+
+fn names_targeted_quads(word: &str) -> bool {
+    matches!(
+        word.trim().to_ascii_lowercase().as_str(),
+        "targeted" | "auto"
     )
 }
 
@@ -627,6 +650,9 @@ fn read_no_live_quads(value: Option<&str>) -> (NoLiveQuads, Vec<String>) {
     }
     if names_all_quads(v) {
         return (NoLiveQuads::All, Vec::new());
+    }
+    if names_targeted_quads(v) {
+        return (NoLiveQuads::Targeted, Vec::new());
     }
     let hash = |h: &str| {
         let digits = h.strip_prefix("0x").or_else(|| h.strip_prefix("0X")).unwrap_or(h);
@@ -654,10 +680,80 @@ fn read_no_live_quads(value: Option<&str>) -> (NoLiveQuads, Vec<String>) {
     (asked, unread)
 }
 
+/// Whether `p` has at least one kill whose SCC drives an `s_cbranch_scc*` and whose written
+/// SGPR mask is widened by an `s_wqm_b*` (`sources`).
+fn has_live_quad_kill(p: &ir::Program, sources: &std::collections::HashSet<ir::Value>) -> bool {
+    if sources.is_empty() {
+        return false;
+    }
+    let read_scc: std::collections::HashSet<_> = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| i.name().starts_with("s_cbranch_scc"))
+        .filter_map(|i| i.read(ir::Reg::Scc))
+        .collect();
+    if read_scc.is_empty() {
+        return false;
+    }
+    p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        i.write(ir::Reg::Scc).is_some_and(|s| read_scc.contains(&s))
+            && i.writes
+                .iter()
+                .any(|&(r, v)| matches!(r, ir::Reg::S(_)) && sources.contains(&v))
+    })
+}
+
+/// Whether `inst` is a cross-lane quad/wave op or per-lane buffer/UAV/global/flat/BVH memory op
+/// that can trigger `amdxc64.dll` page faults or hangs when combined with live-quad kills.
+fn inst_is_live_quad_hazard(inst: &ir::Inst) -> bool {
+    if matches!(inst.fields, crate::gfx10::Fields::Valu(ref v) if v.dpp.is_some()) {
+        return true;
+    }
+    let n = inst.name();
+    n == "v_readfirstlane_b32"
+        || n == "v_readlane_b32"
+        || n == "v_writelane_b32"
+        || n.starts_with("ds_swizzle")
+        || n.starts_with("ds_bpermute")
+        || n.starts_with("ds_permute")
+        || n.starts_with("v_permlane")
+        || n.starts_with("buffer_load")
+        || n.starts_with("buffer_store")
+        || n.starts_with("buffer_atomic")
+        || n.starts_with("global_")
+        || n.starts_with("flat_")
+        || n.starts_with("scratch_")
+        || n.starts_with("image_store")
+        || n.starts_with("image_atomic")
+        || n.contains("bvh")
+}
+
+/// Whether pixel program `p` matches the targeted AMD `no_live_quads` hazard pattern:
+/// it has an actual live-quad kill (`s_wqm` + `s_cbranch_scc*`) AND contains a cross-lane
+/// quad/wave op or per-lane buffer/UAV/global/flat/BVH memory op.
+fn needs_targeted_no_live_quads(p: &ir::Program, sources: &std::collections::HashSet<ir::Value>) -> bool {
+    has_live_quad_kill(p, sources)
+        && p.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(inst_is_live_quad_hazard)
+}
+
 impl NoLiveQuads {
-    fn takes(&self, host_amd: bool, hash: u64) -> bool {
+    fn should_rewrite(
+        &self,
+        host_amd: bool,
+        hash: u64,
+        p: &ir::Program,
+        sources: &std::collections::HashSet<ir::Value>,
+    ) -> bool {
+        if sources.is_empty() {
+            return false;
+        }
         match self {
-            NoLiveQuads::ByHost => host_amd,
+            NoLiveQuads::ByHost => host_amd && needs_targeted_no_live_quads(p, sources),
+            NoLiveQuads::Targeted => needs_targeted_no_live_quads(p, sources),
             NoLiveQuads::None => false,
             NoLiveQuads::All => true,
             NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
@@ -666,7 +762,8 @@ impl NoLiveQuads {
 
     fn key(&self, host_amd: bool) -> Option<String> {
         match self {
-            NoLiveQuads::ByHost => host_amd.then(|| "all".to_owned()),
+            NoLiveQuads::ByHost => host_amd.then(|| "targeted".to_owned()),
+            NoLiveQuads::Targeted => Some("targeted".to_owned()),
             NoLiveQuads::None => None,
             NoLiveQuads::All => Some("all".to_owned()),
             NoLiveQuads::Named(named) => {
@@ -674,6 +771,27 @@ impl NoLiveQuads {
             }
         }
     }
+}
+
+/// Counts of pixel shaders translated in this process under `no_live_quads`:
+/// `[0]` matched (rewritten via `without_live_quads`),
+/// `[1]` skipped with live-quad kills (kept live quads, e.g. simple alpha-tested foliage),
+/// `[2]` skipped without live-quad kills (opaque / no live-quad kill).
+static NO_LIVE_QUADS_STATS: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// Pixel shader translation counts `(matched, skipped_with_kills, skipped_without_kills)` for
+/// startup summary logging.
+pub fn no_live_quads_stats() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        NO_LIVE_QUADS_STATS[0].load(Relaxed),
+        NO_LIVE_QUADS_STATS[1].load(Relaxed),
+        NO_LIVE_QUADS_STATS[2].load(Relaxed),
+    )
 }
 
 fn no_live_quads_read() -> &'static (NoLiveQuads, Vec<String>) {
@@ -690,62 +808,237 @@ pub fn no_live_quads_unread() -> &'static [String] {
     &no_live_quads_read().1
 }
 
-/// `LARP_NO_LIVE_QUADS` as resolved on this host (`Some("all")`, `Some("<hashes>")`, or `None`),
-/// for the shader cache identity and startup log.
+/// `LARP_NO_LIVE_QUADS` as resolved on this host (`Some("targeted")`, `Some("all")`,
+/// `Some("<hashes>")`, or `None`), for the shader cache identity and startup log.
 pub fn no_live_quads_key() -> Option<String> {
     no_live_quads().key(live_quads_host())
 }
 
-/// Native Windows AMD GPUs enable `NoLiveQuads::ByHost` by default (`amdxc64.dll` page-fault fix).
+/// Native Windows AMD GPUs enable `NoLiveQuads::ByHost` (targeted hazard mode) by default.
 /// Under Wine/Proton (`vkd3d-proton` + RADV/ACO), live quads stay on by default.
 fn live_quads_host() -> bool {
     lower::host_is_amd() && !on_wine()
 }
 
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
-/// quad ([`structure::live_quad_sources`]) and either is selected by [`no_live_quads`] (all
-/// such pixel programs on native Windows AMD GPUs) or does not translate so is translated
-/// with them leaving at the kill ([`structure::without_live_quads`]).
+/// quad ([`structure::live_quad_sources`]) and either is selected by [`no_live_quads`] (targeted
+/// hazard programs by default on native Windows AMD GPUs, or all such programs when
+/// `LARP_NO_LIVE_QUADS=all`) or does not translate so is translated with them leaving at the
+/// kill ([`structure::without_live_quads`]).
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+    use std::sync::atomic::Ordering::Relaxed;
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     let hash = by_hash::hash(c);
-    if no_live_quads().takes(live_quads_host(), hash) && !structure::live_quad_sources(p).is_empty() {
+    let sources = structure::live_quad_sources(p);
+    if no_live_quads().should_rewrite(live_quads_host(), hash, p, &sources) {
+        NO_LIVE_QUADS_STATS[0].fetch_add(1, Relaxed);
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {
-        Err(e) if !structure::live_quad_sources(p).is_empty() => {
+        Err(e) if !sources.is_empty() => {
             FELL_BACK.with(|f| f.set(Some(e)));
+            NO_LIVE_QUADS_STATS[0].fetch_add(1, Relaxed);
             structure::without_live_quads(|| translate_structured(c, native, p))
         }
-        r => r,
+        r => {
+            if r.is_ok() {
+                let slot = if has_live_quad_kill(p, &sources) { 1 } else { 2 };
+                NO_LIVE_QUADS_STATS[slot].fetch_add(1, Relaxed);
+            }
+            r
+        }
     }
 }
 
 #[cfg(test)]
-#[test]
-fn no_live_quads_defaults_to_all_on_windows_amd_and_parses_overrides() {
+mod no_live_quads_tests {
+    use super::*;
+
     const A: u64 = 0xc10e_7d95_d826_6d2a;
     const B: u64 = 0x43fc_2af1_f709_20f1;
-    let by_host = parse_no_live_quads(None);
-    assert_eq!(by_host, NoLiveQuads::ByHost);
-    assert!(by_host.takes(true, A));
-    assert!(!by_host.takes(false, A));
-    assert_eq!(by_host.key(true).as_deref(), Some("all"));
-    assert_eq!(by_host.key(false), None);
 
-    let off = parse_no_live_quads(Some("0"));
-    assert_eq!(off, NoLiveQuads::None);
-    assert!(!off.takes(true, A));
-    assert_eq!(off.key(true), None);
+    // GFX10 wave64 encodings used to build synthetic pixel programs.
+    const S_MOV_B64_S0_EXEC: u32 = 0xbe80_047e; // s_mov_b64 s[0:1], exec
+    const V_CMP_GT_F32_VCC_V0_V1: u32 = 0x7c08_0300; // v_cmp_gt_f32 vcc, v0, v1
+    const S_ANDN2_B64_S0_S0_VCC: u32 = 0x8a80_6a00; // s_andn2_b64 s[0:1], s[0:1], vcc
+    const S_WQM_B64_EXEC_S0: u32 = 0xbefe_0a00; // s_wqm_b64 exec, s[0:1]
+    const V_MOV_B32_V0_V0: u32 = 0x7e00_0300; // v_mov_b32 v0, v0
+    const V_READFIRSTLANE_S4_V0: u32 = 0x7e08_0500; // v_readfirstlane_b32 s4, v0
+    const DS_SWIZZLE_W0: u32 = 0xd8d4_8000; // ds_swizzle_b32 v2, v0 offset:0x8000
+    const DS_SWIZZLE_W1: u32 = 0x0200_0000;
+    const BUFFER_LOAD_DWORD_W0: u32 = 0xe030_0000; // buffer_load_dword v2, v0, s[0:3], 0
+    const BUFFER_LOAD_DWORD_W1: u32 = 0x8000_0200;
+    const S_ENDPGM: u32 = 0xbf81_0000;
 
-    let named = parse_no_live_quads(Some("0xc10e7d95d8266d2a, 43fc2af1f70920f1"));
-    assert!(named.takes(false, A));
-    assert!(named.takes(false, B));
-    assert!(!named.takes(true, 0x1111_2222_3333_4444));
+    fn s_cbranch_scc0(rel_dwords: u16) -> u32 {
+        0xbf84_0000 | u32::from(rel_dwords)
+    }
+
+    fn build_ps(words: &[u32]) -> ir::Program {
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: true,
+            vgprs: 16,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: Default::default(),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        crate::spill::build(&native).expect("synthetic PS IR build")
+    }
+
+    fn ps_opaque() -> ir::Program {
+        build_ps(&[V_MOV_B32_V0_V0, S_ENDPGM])
+    }
+
+    fn ps_foliage_simple_kill() -> ir::Program {
+        build_ps(&[
+            S_MOV_B64_S0_EXEC,
+            V_CMP_GT_F32_VCC_V0_V1,
+            S_ANDN2_B64_S0_S0_VCC,
+            s_cbranch_scc0(2), // skip s_wqm + v_mov -> s_endpgm
+            S_WQM_B64_EXEC_S0,
+            V_MOV_B32_V0_V0,
+            S_ENDPGM,
+        ])
+    }
+
+    fn ps_kill_with_ds_swizzle() -> ir::Program {
+        build_ps(&[
+            S_MOV_B64_S0_EXEC,
+            V_CMP_GT_F32_VCC_V0_V1,
+            S_ANDN2_B64_S0_S0_VCC,
+            s_cbranch_scc0(3), // skip s_wqm + 2-dword ds_swizzle -> s_endpgm
+            S_WQM_B64_EXEC_S0,
+            DS_SWIZZLE_W0,
+            DS_SWIZZLE_W1,
+            S_ENDPGM,
+        ])
+    }
+
+    fn ps_kill_with_readfirstlane() -> ir::Program {
+        build_ps(&[
+            S_MOV_B64_S0_EXEC,
+            V_CMP_GT_F32_VCC_V0_V1,
+            S_ANDN2_B64_S0_S0_VCC,
+            s_cbranch_scc0(2),
+            S_WQM_B64_EXEC_S0,
+            V_READFIRSTLANE_S4_V0,
+            S_ENDPGM,
+        ])
+    }
+
+    fn ps_kill_with_buffer_load() -> ir::Program {
+        build_ps(&[
+            S_MOV_B64_S0_EXEC,
+            V_CMP_GT_F32_VCC_V0_V1,
+            S_ANDN2_B64_S0_S0_VCC,
+            s_cbranch_scc0(3),
+            S_WQM_B64_EXEC_S0,
+            BUFFER_LOAD_DWORD_W0,
+            BUFFER_LOAD_DWORD_W1,
+            S_ENDPGM,
+        ])
+    }
+
+    fn has_quad_live_atom(st: &structure::Structured) -> bool {
+        st.exits.iter().any(|e| match *e {
+            structure::LaneExit::Branch { when, .. } => st
+                .bools
+                .support(when)
+                .iter()
+                .any(|a| matches!(a, structure::Atom::QuadLive(_))),
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn no_live_quads_defaults_to_targeted_on_windows_amd_and_parses_overrides() {
+        let by_host = parse_no_live_quads(None);
+        assert_eq!(by_host, NoLiveQuads::ByHost);
+        assert_eq!(by_host.key(true).as_deref(), Some("targeted"));
+        assert_eq!(by_host.key(false), None);
+
+        for word in ["targeted", "auto", " TARGETED ", "Auto"] {
+            let targeted = parse_no_live_quads(Some(word));
+            assert_eq!(targeted, NoLiveQuads::Targeted);
+            assert_eq!(targeted.key(true).as_deref(), Some("targeted"));
+            assert_eq!(targeted.key(false).as_deref(), Some("targeted"));
+        }
+
+        for word in ["all", "1", "on", "true", "yes"] {
+            let all = parse_no_live_quads(Some(word));
+            assert_eq!(all, NoLiveQuads::All);
+            assert_eq!(all.key(true).as_deref(), Some("all"));
+            assert_eq!(all.key(false).as_deref(), Some("all"));
+        }
+
+        let off = parse_no_live_quads(Some("0"));
+        assert_eq!(off, NoLiveQuads::None);
+        assert_eq!(off.key(true), None);
+
+        let named = parse_no_live_quads(Some("0xc10e7d95d8266d2a, 43fc2af1f70920f1"));
+        assert_eq!(named, NoLiveQuads::Named(vec![B, A]));
+    }
+
+    #[test]
+    fn targeted_mode_rewrites_hazard_shaders_and_preserves_opaque_and_foliage_shaders() {
+        let opaque = ps_opaque();
+        let foliage = ps_foliage_simple_kill();
+        let swizzle = ps_kill_with_ds_swizzle();
+        let rfl = ps_kill_with_readfirstlane();
+        let bload = ps_kill_with_buffer_load();
+
+        let opaque_src = structure::live_quad_sources(&opaque);
+        let foliage_src = structure::live_quad_sources(&foliage);
+        let swizzle_src = structure::live_quad_sources(&swizzle);
+        let rfl_src = structure::live_quad_sources(&rfl);
+        let bload_src = structure::live_quad_sources(&bload);
+
+        assert!(opaque_src.is_empty());
+        assert!(!foliage_src.is_empty());
+        assert!(has_live_quad_kill(&foliage, &foliage_src));
+        assert!(has_live_quad_kill(&swizzle, &swizzle_src));
+        assert!(has_live_quad_kill(&rfl, &rfl_src));
+        assert!(has_live_quad_kill(&bload, &bload_src));
+
+        let by_host = parse_no_live_quads(None);
+        // On AMD Windows (default targeted): opaque & simple foliage are NOT rewritten.
+        assert!(!by_host.should_rewrite(true, A, &opaque, &opaque_src));
+        assert!(!by_host.should_rewrite(true, A, &foliage, &foliage_src));
+        // Hazard pixel shaders (ds_swizzle / v_readfirstlane / buffer_load + kill) ARE rewritten.
+        assert!(by_host.should_rewrite(true, A, &swizzle, &swizzle_src));
+        assert!(by_host.should_rewrite(true, A, &rfl, &rfl_src));
+        assert!(by_host.should_rewrite(true, A, &bload, &bload_src));
+
+        // On non-AMD / Wine: ByHost rewrites nothing.
+        assert!(!by_host.should_rewrite(false, A, &swizzle, &swizzle_src));
+
+        // Explicit fallback `LARP_NO_LIVE_QUADS=all` still rewrites foliage too.
+        let all = parse_no_live_quads(Some("all"));
+        assert!(!all.should_rewrite(true, A, &opaque, &opaque_src));
+        assert!(all.should_rewrite(true, A, &foliage, &foliage_src));
+        assert!(all.should_rewrite(true, A, &swizzle, &swizzle_src));
+
+        // Verify actual structurisation: foliage keeps Atom::QuadLive when not rewritten,
+        // while hazard shader loses Atom::QuadLive under `without_live_quads`.
+        let st_foliage = structure::structure(&foliage).unwrap();
+        assert!(
+            has_quad_live_atom(&st_foliage),
+            "simple foliage shader should retain Atom::QuadLive under targeted mode"
+        );
+        let st_swizzle_live = structure::structure(&swizzle).unwrap();
+        assert!(has_quad_live_atom(&st_swizzle_live));
+        let st_swizzle_rewritten = structure::without_live_quads(|| structure::structure(&swizzle)).unwrap();
+        assert!(
+            !has_quad_live_atom(&st_swizzle_rewritten),
+            "hazard shader rewritten with without_live_quads must not emit Atom::QuadLive"
+        );
+    }
 }
 
 thread_local! {

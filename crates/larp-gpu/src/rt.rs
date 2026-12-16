@@ -197,6 +197,32 @@ unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
+/// `LARP_NO_RT=1` completely disables ray tracing: reports
+/// `D3D12_RAYTRACING_TIER_NOT_SUPPORTED`, allocates 0 MB of RT memory (no
+/// positions pool, no empty TLAS, no acceleration-structure blocks/slabs),
+/// records 0 BVH builds/copies, and guards `DispatchRays`.
+fn no_rt_setting(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+pub(crate) fn no_rt() -> bool {
+    static NO_RT: OnceLock<bool> = OnceLock::new();
+    *NO_RT.get_or_init(|| {
+        let raw = std::env::var("LARP_NO_RT").ok();
+        let on = no_rt_setting(raw.as_deref());
+        if on {
+            tracing::info!(
+                "host ray tracing: LARP_NO_RT=1 enabled (D3D12_RAYTRACING_TIER_NOT_SUPPORTED; 0 MB RT memory, 0 BVH \
+                 builds, 0 DispatchRays)"
+            );
+        }
+        on
+    })
+}
+
 /// `LARP_RT=off` keeps the DXR bindings valid with an empty TLAS.
 fn off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
@@ -222,7 +248,7 @@ static OFF_SLOTS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
 /// memory's detour: no lock of the layer is held there, and making it runs a list of ours);
-/// `None` without the builder's hooks or below ray-tracing tier 1.1.
+/// `None` without the builder's hooks, when `LARP_NO_RT=1`, or below ray-tracing tier 1.1.
 fn ready() -> Option<&'static Ready> {
     if !crate::bvh::hooked() {
         return None;
@@ -230,7 +256,7 @@ fn ready() -> Option<&'static Ready> {
     READY
         .get_or_init(|| {
             let r = make_ready();
-            if r.is_none() {
+            if r.is_none() && !no_rt() {
                 tracing::warn!(
                     "host ray tracing: off, the title's build, rehydrate and copy calls make no structures, and the \
                      dispatches of the programs translated with host queries are dropped"
@@ -248,6 +274,14 @@ fn made() -> Option<&'static Ready> {
 
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
+    if no_rt() {
+        TIER.store(D3D12_RAYTRACING_TIER_NOT_SUPPORTED.0 as u64, Ordering::Relaxed);
+        tracing::info!(
+            tier = "0.0",
+            "host ray tracing: reporting D3D12_RAYTRACING_TIER_NOT_SUPPORTED (LARP_NO_RT=1); skipping RT initialization"
+        );
+        return None;
+    }
     let host = host()?;
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: a plain query into a struct of its size.
@@ -963,7 +997,7 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
     if len != 8 {
         return false;
     }
-    if off() && OFF_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(from as u64)) {
+    if (off() || no_rt()) && OFF_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(from as u64)) {
         l.defer_write(to as *mut u8, crate::queue::Written::Value(OFF_SIZE), 8);
         C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         return true;
@@ -1381,10 +1415,16 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         count(hash, P_DROPPED);
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            tracing::warn!(
-                "host ray tracing: a program translated with ray queries is dispatched before the host side is ready \
-                 (no builder call yet, the builder not hooked, or the tier refused): its dispatches are dropped until it is"
-            );
+            if no_rt() {
+                tracing::info!(
+                    "host ray tracing: skipping RT-bound shader dispatches while LARP_NO_RT=1 is active"
+                );
+            } else {
+                tracing::warn!(
+                    "host ray tracing: a program translated with ray queries is dispatched before the host side is ready \
+                     (no builder call yet, the builder not hooked, or the tier refused): its dispatches are dropped until it is"
+                );
+            }
         });
         return None;
     };
@@ -1913,6 +1953,9 @@ static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// one. What the slot keeps; `None` before [`Ready`] is made (the slot is made null, and made
 /// again at the first bind of a program that reads it).
 pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    if no_rt() {
+        return None;
+    }
     let mut s = heap_slots();
     let s = s.get_or_insert_with(Slots::default);
     let shown = s.built.get(&title).cloned().or_else(|| {
@@ -2254,6 +2297,11 @@ struct Job {
 /// the scratch the title gave it ([`title_scratch`]).
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let count = u64::from(count.min(4096));
+    if no_rt() {
+        let _ = ready();
+        answer_off(list, count, descs as u64);
+        return;
+    }
     if off() {
         ready();
         answer_off(list, count, descs as u64);
@@ -2423,6 +2471,10 @@ fn answer_off(list: usize, count: u64, descs: u64) {
 /// cpu)`: full builds from the descriptions' inputs. Diagnostics builds also count the opaque
 /// bits of the dehydrated leaves against the geometries' flags ([`leaf_flags`]).
 pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const u64) {
+    if no_rt() {
+        let _ = ready();
+        return;
+    }
     if off() {
         ready();
         return;
@@ -2463,6 +2515,10 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
 /// copy is a clone, counted by why. The copy is made at its destination, in its block, when
 /// its size fits the range the title gave it ([`placed`]).
 pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
+    if no_rt() {
+        let _ = ready();
+        return;
+    }
     if off() {
         ready();
         return;
@@ -2619,9 +2675,13 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             state.host_compute_lost();
             POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
         }
-        // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
+        // SAFETY: an open list; flush written AS (and positions pool if copied).
+        // On AMD (`rt_global_barriers`), use a global UAV barrier so RDNA 2
+        // WGP caches are flushed cleanly before RTGI/RT-shadow shaders read them.
         unsafe {
-            if copy_positions {
+            if rt_global_barriers() {
+                l4.ResourceBarrier(&[uav_barrier()]);
+            } else if copy_positions {
                 l4.ResourceBarrier(&[pool_uav_barrier(&resource), pool_uav_barrier(&ready.copies._pool)]);
             } else {
                 l4.ResourceBarrier(&[pool_uav_barrier(&resource)]);
@@ -3019,6 +3079,13 @@ fn host_inputs(
 /// description (the console's, of a dehydrated structure) is null at every call the title
 /// makes; one that is not is said once, counted and not read.
 pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
+    if no_rt() {
+        // Record TIER=0 and the one-time LARP_NO_RT=1 log without allocating any RT memory,
+        // and return minimal 256-byte bookkeeping sizes so the title never falls back to the
+        // console BVH builder or allocates large RT buffers.
+        let _ = ready();
+        return Some(if inputs == 0 { [0; 3] } else { [OFF_SIZE; 3] });
+    }
     if off() {
         // Make the empty TLAS before the title creates views. The guest still
         // needs a nonzero size for its result and both scratch allocations.
@@ -3401,11 +3468,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if decoded > 0
         && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
     {
-        // The decoders can read title shader writes, just like the builds.
+        // The decoders can read title shader writes (e.g. skinned vertices
+        // written earlier on this list), whose resources are raw GPU addresses
+        // here; emit a global UAV barrier so those writes are visible before
+        // `DECODE`/`POSITIONS` read `source`.
         // SAFETY: an open list and a live buffer.
         let base = unsafe {
-            // Scoped to the decoded-inputs buffer the passes below write.
-            l.list.ResourceBarrier(&[resource_uav_barrier(&out)]);
+            l.list.ResourceBarrier(&[uav_barrier()]);
             out.GetGPUVirtualAddress()
         };
         let mut at = 0u64;
@@ -3515,11 +3584,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             match synchronize {
                 InstanceWait::None => {}
-                // Scoped to this dispatch's writes: the pool instance array, the
-                // instances buffer, and (bound on the first dispatch) the counts.
-                InstanceWait::PriorWork => {
-                    l.list.ResourceBarrier(&scoped_uav_barriers([&ready.copies._pool, &out, &ready.counts]))
-                }
+                // `INSTANCES` reads the title's instance descriptor buffer (`source`),
+                // which may have been written by compute shaders earlier on this list,
+                // and writes the shared positions/instance pool.
+                InstanceWait::PriorWork => l.list.ResourceBarrier(&[uav_barrier()]),
                 InstanceWait::SameArray => l.list.ResourceBarrier(&[pool_uav_barrier(&ready.copies._pool)]),
             }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
@@ -3853,13 +3921,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     };
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
-    // If a preparation pass started this batch, it already ordered prior
-    // title work. The output transitions above order the decoded build inputs.
+    // One barrier for the builds and the copies of the positions when no
+    // preparation pass already ordered prior title work: both read what
+    // shaders wrote earlier on this list (skinned vertices), and a copy
+    // written again in place may have been read by a dispatch before it.
     let mut before = Vec::new();
     if !passes {
-        // Scoped to the destination resources the builds write (and to the
-        // layer's scratch, when it is ours); global only if none is known.
-        before.extend(uav_barriers_or_global(build_resources.iter().chain(scratch.iter())));
+        before.push(uav_barrier());
     }
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
@@ -3907,9 +3975,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        // Scoped to the built structures (and the layer's scratch, when ours):
-        // their writes are what later ray tracing and copies read.
-        let mut after = uav_barriers_or_global(build_resources.iter().chain(scratch.iter()));
+        // Order all built structures, scratch, and any `INSTANCES` / `TRIANGLES`
+        // writes to `ready.copies._pool` and `ready.counts` before subsequent
+        // ray-tracing shaders (`ScreenProbes_TraceRays_*`, `IrradianceCache_*`,
+        // RT shadows) read the TLAS, instance arrays, or triangle positions.
+        let pool_written = !instances_prepared.arrays.is_empty() || !writes.is_empty();
+        let counts_written = !instances_prepared.arrays.is_empty();
+        let mut after = post_build_uav_barriers(
+            &build_resources,
+            scratch.as_ref(),
+            pool_written.then_some(&ready.copies._pool),
+            counts_written.then_some(&ready.counts),
+            title_scratch,
+            rt_global_barriers(),
+        );
         if let Some(p) = &post {
             after.push(transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
         }
@@ -3994,7 +4073,10 @@ impl BuildBatch {
 
 #[cfg(test)]
 mod uav_barrier_tests {
-    use super::{build_barriers, scoped_uav_barriers, uav_barrier, uav_barriers_or_global};
+    use super::{
+        build_barriers, post_build_uav_barriers, rt_global_barriers_setting, scoped_uav_barriers, uav_barrier,
+        uav_barriers_or_global,
+    };
     use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV, ID3D12Resource};
 
     /// Whether `barrier` is the global UAV barrier (`pResource` null).
@@ -4021,6 +4103,40 @@ mod uav_barrier_tests {
         let no_scratch = build_barriers(&[], None, false);
         assert_eq!(no_scratch.len(), 1);
         assert!(is_global(&no_scratch[0]));
+    }
+
+    #[test]
+    fn post_build_barriers_respect_global_flag_and_title_scratch() {
+        // Global mode (default on AMD) always emits one global UAV barrier.
+        let global_after = post_build_uav_barriers(&[], None, None, None, false, true);
+        assert_eq!(global_after.len(), 1);
+        assert!(is_global(&global_after[0]));
+
+        // Title scratch also stays global even when `global == false`.
+        let scratch_after = post_build_uav_barriers(&[], None, None, None, true, false);
+        assert_eq!(scratch_after.len(), 1);
+        assert!(is_global(&scratch_after[0]));
+
+        // Env setting defaults to AMD-only and honors explicit overrides.
+        assert!(rt_global_barriers_setting(None, true));
+        assert!(!rt_global_barriers_setting(None, false));
+        assert!(rt_global_barriers_setting(Some("1"), false));
+        assert!(rt_global_barriers_setting(Some("on"), false));
+        assert!(!rt_global_barriers_setting(Some("0"), true));
+        assert!(!rt_global_barriers_setting(Some("off"), true));
+    }
+
+    #[test]
+    fn no_rt_setting_parses_boolean_values() {
+        use super::no_rt_setting;
+        assert!(!no_rt_setting(None));
+        assert!(!no_rt_setting(Some("")));
+        assert!(!no_rt_setting(Some("0")));
+        assert!(!no_rt_setting(Some("off")));
+        assert!(!no_rt_setting(Some("false")));
+        for on in ["1", " 1 ", "on", "ON", "true", "yes"] {
+            assert!(no_rt_setting(Some(on)), "LARP_NO_RT={on:?} must enable no_rt");
+        }
     }
 }
 
@@ -4405,6 +4521,50 @@ fn scoped_uav_barriers<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resourc
 fn uav_barriers_or_global<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> Vec<D3D12_RESOURCE_BARRIER> {
     let barriers = scoped_uav_barriers(resources);
     if barriers.is_empty() { vec![uav_barrier()] } else { barriers }
+}
+
+/// Resolves `LARP_RT_GLOBAL_BARRIERS`: defaults to `true` on AMD GPUs so
+/// post-build/post-copy RT UAV barriers flush RDNA 2 WGP L0/L1/L2 caches
+/// cleanly across TLAS, BLAS, instance arrays, and the positions pool.
+fn rt_global_barriers_setting(raw: Option<&str>, is_amd: bool) -> bool {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => is_amd,
+    }
+}
+
+fn rt_global_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let is_amd = crate::host::host().is_some_and(|h| h.is_amd());
+        let raw = std::env::var("LARP_RT_GLOBAL_BARRIERS").ok();
+        let on = rt_global_barriers_setting(raw.as_deref(), is_amd);
+        tracing::info!(
+            on,
+            is_amd,
+            "host ray tracing: post-build global UAV barrier (LARP_RT_GLOBAL_BARRIERS)"
+        );
+        on
+    })
+}
+
+/// The UAV barriers emitted after a batch of ray-tracing structure builds
+/// (and any accompanying `INSTANCES` / `TRIANGLES` writes into `pool` / `counts`):
+/// global when `global` or `title_scratch` is set, otherwise scoped to every
+/// written destination, scratch, pool, and counts resource.
+fn post_build_uav_barriers(
+    resources: &[ID3D12Resource],
+    scratch: Option<&ID3D12Resource>,
+    pool: Option<&ID3D12Resource>,
+    counts: Option<&ID3D12Resource>,
+    title_scratch: bool,
+    global: bool,
+) -> Vec<D3D12_RESOURCE_BARRIER> {
+    if global || title_scratch {
+        return vec![uav_barrier()];
+    }
+    uav_barriers_or_global(resources.iter().chain(scratch).chain(pool).chain(counts))
 }
 
 /// The UAV barriers that must precede a build whose batch cannot overlap

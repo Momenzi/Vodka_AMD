@@ -54,7 +54,7 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 /// records after it, then a dword per triangle (the second header dword
 /// counts them), then 16-bit indices, which a block record places at up
 /// to 2 × 0x1FFFF bytes and a triangle's dword up to 254 bytes further.
-/// The end is taken from the block records (at most 4096 read); 0 if the
+/// The end is taken from the block records (all of them read); 0 if the
 /// header cannot be read. The bytes are read from the system copy of a
 /// piece's address.
 pub(crate) fn packed_indices(ib: u64) -> u64 {
@@ -65,17 +65,33 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
         return 0;
     };
     let blocks = u64::from(d0 & 0x1FFFF);
+    let mut records = vec![0u8; (blocks * 16) as usize];
+    if records.is_empty() || crate::host::read_into((ib + 12) as *const u8, &mut records) {
+        packed_indices_len(d0, d1, &records)
+    } else {
+        // The records could not be read: the furthest placement falls back
+        // to the format's maximum.
+        packed_indices_len(d0, d1, &[])
+    }
+}
+
+/// The header and block-record arithmetic of [`packed_indices`], pure: the
+/// length of a packed index buffer with header dwords `d0`, `d1` and its
+/// block records read (empty where they could not be read, in which case —
+/// with blocks or triangle dwords present — the furthest placement is the
+/// format's maximum, keeping the old bound `DECODE` reads within; with
+/// neither there are no records and nothing is placed furthest).
+fn packed_indices_len(d0: u32, d1: u32, records: &[u8]) -> u64 {
+    let blocks = u64::from(d0 & 0x1FFFF);
     let triangles = 12 + 16 * blocks;
     let indices = triangles + 4 * u64::from(d1);
     let mut furthest = 0u64;
-    let mut records = vec![0u8; (blocks.min(4096) * 16) as usize];
-    if !records.is_empty() && crate::host::read_into((ib + 12) as *const u8, &mut records) {
-        for r in records.chunks_exact(16) {
-            let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
-            let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
-            furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
-        }
-    } else {
+    for r in records.chunks_exact(16) {
+        let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+        let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
+        furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
+    }
+    if records.is_empty() && (blocks > 0 || d1 > 0) {
         furthest = 0x1FFFF;
     }
     indices + 2 * furthest + 256 + 4
@@ -88,7 +104,7 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
 /// in the description's dwords 4 and 5. Only with the builder's calls hooked: without them no
 /// structure is built, and a program is given 0.
 pub(crate) fn structure_view(view: &crate::descriptor::View) -> Option<u64> {
-    if !hooked() {
+    if !hooked() || crate::rt::no_rt() {
         return None;
     }
     crate::descriptor::structure_address(view).filter(|&at| at != 0)
@@ -335,4 +351,31 @@ pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
         ms(walks.iter().map(|w| w.2).sum()),
         if walk_text.is_empty() { "none".to_owned() } else { walk_text.join(", ") },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::packed_indices_len;
+
+    #[test]
+    fn packed_indices_scans_past_4096_blocks() {
+        let blocks = 5000u32;
+        let triangles = 100u32;
+        let mut records = vec![0u8; blocks as usize * 16];
+        // Place a high index base in block #4500 (past the old 4096 cap): bit 14 of x = 1, y = 0x1234 -> 0x11234.
+        let off = 4500 * 16;
+        records[off..off + 4].copy_from_slice(&(1u32 << 14).to_le_bytes());
+        records[off + 4..off + 8].copy_from_slice(&0x1234u32.to_le_bytes());
+        let expected_indices = 12 + 16 * u64::from(blocks) + 4 * u64::from(triangles);
+        assert_eq!(packed_indices_len(blocks, triangles, &records), expected_indices + 2 * 0x1_1234 + 260);
+    }
+
+    #[test]
+    fn packed_indices_falls_back_to_max_when_records_unreadable() {
+        let blocks = 10u32;
+        let triangles = 5u32;
+        let expected_indices = 12 + 16 * u64::from(blocks) + 4 * u64::from(triangles);
+        assert_eq!(packed_indices_len(blocks, triangles, &[]), expected_indices + 2 * 0x1FFFF + 260);
+        assert_eq!(packed_indices_len(0, 0, &[]), 12 + 260);
+    }
 }

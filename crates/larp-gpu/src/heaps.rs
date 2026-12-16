@@ -159,6 +159,9 @@ struct Heap {
     free_bytes: u64,
     /// When a DEFAULT or upload heap became completely free, cleared on reuse.
     empty_since: Option<u64>,
+    /// Host submission fence started at the moment the heap emptied, so trimming
+    /// strictly waits for GPU fence completion before releasing the heap.
+    empty_fence: Option<u64>,
 }
 
 impl Heap {
@@ -345,6 +348,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             }
             h.free_bytes -= len;
             h.empty_since = None;
+            h.empty_fence = None;
             let result = (h.heap.clone(), i, at);
             let ahead = one && kind == Kind::Upload && len >= MOST / 2 && needs_room(pool);
             drop(pools);
@@ -429,7 +433,14 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if size > len {
         free.insert(len, size - len);
     }
-    let made = Heap { heap: heap.clone(), size, free, free_bytes: size - len, empty_since: (len == 0).then(crate::host::now_ms) };
+    let made = Heap {
+        heap: heap.clone(),
+        size,
+        free,
+        free_bytes: size - len,
+        empty_since: (len == 0).then(crate::host::now_ms),
+        empty_fence: (len == 0).then(crate::host::started),
+    };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     if len != 0 && matches!(pool.growth, Growth::RetryAfter(_)) {
@@ -479,8 +490,9 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
         if !h.empty() {
             return;
         }
-        if kind == Kind::Card || retain {
+        if kind.on_card() || retain {
             h.empty_since = Some(crate::host::now_ms());
+            h.empty_fence = Some(crate::host::started());
         }
         if retain && pool.heaps.iter().flatten().filter(|h| h.empty()).count() <= UPLOAD_LIMIT {
             return;
@@ -503,25 +515,113 @@ fn release(kind: Kind, released: Option<Heap>) {
     }
 }
 
+/// Minimum interval between periodic empty-heap trim sweeps (ms).
+const TRIM_INTERVAL_MS: u64 = 2_000;
+/// Maximum empty blocks released per trim tick in normal pressure.
+const MAX_TRIM_BLOCKS: usize = 2;
+/// Maximum empty blocks released per trim tick under urgent VRAM pressure
+/// (over DXGI target or >= 400 MiB stranded free in layer heaps).
+const MAX_TRIM_BLOCKS_URGENT: usize = 4;
+/// Shorter idle grace (ms) when reclaiming empty, GPU-retired heaps under urgent VRAM pressure.
+const SPARE_IDLE_URGENT_MS: u64 = 1_000;
+/// Stranded free VRAM threshold (bytes) that triggers urgent reclamation.
+const URGENT_FREE_BYTES: u64 = 400 << 20;
+
+fn urgent_vram_pressure(free_card: u64, card_used: u64, card_target: u64) -> bool {
+    (card_target > 0 && card_used > card_target) || free_card >= URGENT_FREE_BYTES
+}
+
+#[cfg(test)]
 fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
     empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
 }
 
-/// Releases a cold, fully empty DEFAULT heap under local memory pressure.
-/// The pool lock covers the age check and removal, so a racing allocation
-/// either gets the heap and clears its age or searches for another one.
+#[cfg(test)]
+fn spare_ready(empty_since: Option<u64>, empty_fence: Option<u64>, now: u64, finished_fence: u64) -> bool {
+    spare_ready_for(empty_since, empty_fence, now, finished_fence, SPARE_IDLE_MS)
+}
+
+fn spare_ready_for(
+    empty_since: Option<u64>,
+    empty_fence: Option<u64>,
+    now: u64,
+    finished_fence: u64,
+    idle_ms: u64,
+) -> bool {
+    empty_since.is_some_and(|since| now.saturating_sub(since) >= idle_ms)
+        && empty_fence.is_none_or(|f| finished_fence >= f)
+}
+
+/// Throttled, fence-safe VRAM trim pass: when `LARP_HEAP_TRIM` is enabled and either
+/// stranded free space in layer heaps exceeds 256 MiB or card VRAM is within 256 MiB
+/// of target, releases up to [`MAX_TRIM_BLOCKS`] (or [`MAX_TRIM_BLOCKS_URGENT`] under
+/// urgent pressure: over target or >= 400 MiB stranded free) completely empty, idle,
+/// GPU-retired `Card` / `CardTilesFixed` heaps and D3D12MA texture pool blocks back
+/// to D3D12/WDDM.
 pub(crate) fn trim_idle_card_spare() {
-    if !crate::cardmem::tight_budget() || !crate::cardmem::figures().is_some_and(|f| f.used >= f.target()) {
+    if !crate::texheap::heap_trim_enabled() {
         return;
     }
     let now = crate::host::now_ms();
-    let released = {
+    static LAST_TRIM: AtomicU64 = AtomicU64::new(0);
+    let last = LAST_TRIM.load(Ordering::Relaxed);
+    if now < last.saturating_add(TRIM_INTERVAL_MS) {
+        return;
+    }
+    let free_card = crate::hostmem::now().free[crate::hostmem::Place::Card as usize];
+    let (card_used, card_target) = crate::cardmem::figures().map_or((0, 0), |f| (f.used, f.target()));
+    if !crate::texheap::should_trim_heaps(free_card, card_used, card_target) {
+        return;
+    }
+    if LAST_TRIM
+        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let urgent = urgent_vram_pressure(free_card, card_used, card_target);
+    let max_blocks = if urgent { MAX_TRIM_BLOCKS_URGENT } else { MAX_TRIM_BLOCKS };
+    let idle_ms = if urgent { SPARE_IDLE_URGENT_MS } else { SPARE_IDLE_MS };
+    let finished = crate::host::finished();
+    let mut released_card: Vec<(Kind, Heap)> = Vec::with_capacity(max_blocks);
+    {
         let mut pools = pools();
-        pools[Kind::Card as usize].heaps.iter_mut()
-            .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
-            .and_then(Option::take)
-    };
-    release(Kind::Card, released);
+        for kind in [Kind::Card, Kind::CardTilesFixed] {
+            if released_card.len() >= max_blocks {
+                break;
+            }
+            for slot in &mut pools[kind as usize].heaps {
+                if released_card.len() >= max_blocks {
+                    break;
+                }
+                let take = slot.as_ref().is_some_and(|h| {
+                    h.empty() && spare_ready_for(h.empty_since, h.empty_fence, now, finished, idle_ms)
+                });
+                if take && let Some(h) = slot.take() {
+                    released_card.push((kind, h));
+                }
+            }
+        }
+    }
+    let mut card_blocks = 0u64;
+    let mut card_bytes = 0u64;
+    for (kind, h) in released_card {
+        card_blocks += 1;
+        card_bytes += h.size;
+        release(kind, Some(h));
+    }
+    let (tex_blocks, tex_bytes) = crate::texheap::trim_empty(max_blocks);
+    if card_blocks > 0 || tex_blocks > 0 {
+        tracing::debug!(
+            urgent,
+            card_blocks,
+            card_mb = card_bytes >> 20,
+            tex_blocks,
+            tex_mb = tex_bytes >> 20,
+            free_before_mb = free_card >> 20,
+            "heaps: trimmed empty retired VRAM blocks"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -554,6 +654,26 @@ mod tests {
         assert!(!spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS - 1));
         assert!(spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS));
         assert!(!spare_idle(Some(6_001), 6_001));
+    }
+
+    #[test]
+    fn trim_respects_gpu_fence_completion_and_in_use_state() {
+        let ready_time = 1_000 + SPARE_IDLE_MS;
+        // In-use heap (empty_since = None) is never trimmed.
+        assert!(!spare_ready(None, Some(10), ready_time, 100));
+        // Empty heap whose GPU fence has not yet signaled is never trimmed.
+        assert!(!spare_ready(Some(1_000), Some(42), ready_time, 41));
+        // Empty heap whose idle age is too young is not trimmed yet.
+        assert!(!spare_ready(Some(1_000), Some(42), ready_time - 1, 42));
+        // Empty heap past idle age with retired GPU fence is reclaimed.
+        assert!(spare_ready(Some(1_000), Some(42), ready_time, 42));
+        assert!(spare_ready(Some(1_000), Some(42), ready_time, 99));
+        // Urgent pressure shortens idle age to 1s while still strictly waiting for GPU fence.
+        assert!(urgent_vram_pressure(URGENT_FREE_BYTES, 5_000, 6_000));
+        assert!(urgent_vram_pressure(100 << 20, 6_400, 6_300));
+        assert!(!urgent_vram_pressure(200 << 20, 5_800, 6_300));
+        assert!(!spare_ready_for(Some(1_000), Some(42), 1_000 + SPARE_IDLE_URGENT_MS, 41, SPARE_IDLE_URGENT_MS));
+        assert!(spare_ready_for(Some(1_000), Some(42), 1_000 + SPARE_IDLE_URGENT_MS, 42, SPARE_IDLE_URGENT_MS));
     }
 
     #[test]

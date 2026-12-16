@@ -233,6 +233,10 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
+    /// Exact reason this pipeline permanently has no host pipeline, if any.
+    fail_reason: OnceLock<String>,
+    /// Ensures permanent draw/dispatch drops are logged at most once per pipeline.
+    drop_logged: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -279,6 +283,8 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
+            fail_reason: OnceLock::new(),
+            drop_logged: AtomicBool::new(false),
             base: None,
         }
     }
@@ -298,6 +304,8 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
+            fail_reason: OnceLock::new(),
+            drop_logged: AtomicBool::new(false),
             base: Some(base.clone()),
         }
     }
@@ -346,6 +354,9 @@ impl Pending {
                 shaders = ?self.shaders,
                 "pipeline: not made, the driver's compiler crashed on it before (LARP_WARM_BAD=0: the list is unread)"
             );
+            let _ = self
+                .fail_reason
+                .set("compiler guard crash in previous run (warm-bad.txt)".to_owned());
             let _ = self.made.set(None);
             std::sync::atomic::fence(Ordering::SeqCst);
             notify_done();
@@ -353,6 +364,7 @@ impl Pending {
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
+            let _ = self.fail_reason.set(why.to_owned());
             let _ = self.made.set(None);
             std::sync::atomic::fence(Ordering::SeqCst);
             notify_done();
@@ -451,6 +463,9 @@ impl Pending {
                 &KEPT_FOR_DRAWS
             };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            if made.is_none() {
+                let _ = self.fail_reason.set(diagnose_failure(&self.shaders));
+            }
             let _ = self.made.set(made);
             // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
             // that increments `DONE_WAITERS` before re-checking `self.made.get()`
@@ -617,6 +632,46 @@ pub(crate) fn note_dropped(p: &Pending) {
         lasting = p.lasting(),
         shaders = %p.named(),
         "pipeline: a draw or dispatch dropped while it is being made (the first with this pipeline)"
+    );
+}
+
+/// Diagnoses why `HostPipeline::new` returned `None` for `shaders`.
+fn diagnose_failure(shaders: &[Arc<Shader>]) -> String {
+    let failed: Vec<String> = shaders
+        .iter()
+        .filter(|s| matches!(s.translated.get(), Some(None)))
+        .map(|s| match s.translation_error() {
+            Some(err) => format!("{} {} ({err})", s.stage, s.hash),
+            None => format!("{} {}", s.stage, s.hash),
+        })
+        .collect();
+    if failed.is_empty() {
+        "host PSO or root-signature creation failed/refused".to_owned()
+    } else {
+        format!("shader translation failed: {}", failed.join(" + "))
+    }
+}
+
+/// Logs once per permanently-failed/skipped pipeline when a draw or dispatch is
+/// dropped without a host pipeline. Does nothing if the pipeline is still being
+/// made (`p.made.get().is_none()`) and `extra_reason` is `None`.
+pub(crate) fn log_permanent_drop(p: &Pending, kind: &'static str, extra_reason: Option<&str>) {
+    if extra_reason.is_none() && !matches!(p.made.get(), Some(None)) {
+        return;
+    }
+    if p.drop_logged.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let reason = extra_reason
+        .map(str::to_owned)
+        .or_else(|| p.fail_reason.get().cloned())
+        .unwrap_or_else(|| diagnose_failure(&p.shaders));
+    tracing::warn!(
+        kind,
+        pipeline = %p.key,
+        shaders = ?p.shaders,
+        reason = %reason,
+        "draw/dispatch permanently dropped: no host pipeline (logged once per pipeline)"
     );
 }
 
@@ -1519,6 +1574,21 @@ fn progress() {
                         preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
                         "pipelines: startup queue drained, switching to steady workers"
                     );
+                    let (nlq_matched, nlq_skipped_kills, nlq_skipped_no_kills) =
+                        larp_shader::emit::no_live_quads_stats();
+                    let nlq_mode = larp_shader::emit::no_live_quads_key();
+                    if nlq_matched + nlq_skipped_kills + nlq_skipped_no_kills > 0 || nlq_mode.is_some() {
+                        let (cache_hits, _) = crate::shader_cache::counts();
+                        tracing::info!(
+                            mode = nlq_mode.as_deref().unwrap_or("none"),
+                            matched = nlq_matched,
+                            skipped = nlq_skipped_kills + nlq_skipped_no_kills,
+                            skipped_with_kills = nlq_skipped_kills,
+                            skipped_without_kills = nlq_skipped_no_kills,
+                            shader_cache_hits = cache_hits,
+                            "no_live_quads: pixel shader startup summary"
+                        );
+                    }
                     super::shed_dxil();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
@@ -2876,6 +2946,9 @@ fn lost(slot: usize) {
             tracing::warn!(error = %e, path = %path.display(), "pipelines: the crash could not be noted for later runs");
         }
     }
+    let _ = p
+        .fail_reason
+        .set("driver compiler crash caught by LARP_COMPILER_GUARD".to_owned());
     let _ = p.made.set(None);
     std::sync::atomic::fence(Ordering::SeqCst);
     notify_done();
