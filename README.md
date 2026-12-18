@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/screenshots/vodka-amd-banner.jpg" alt="VODKA_AMD — RDNA 2 · DirectX 12 · FSR 3.1" width="100%" />
+</p>
+
 # Vodka_AMD — Experimental AMD RDNA 2 Fork of VODKA (`v0.7.7-amd.1`)
 
 > **⚠️ Experimental / Single-Rig Tested Notice**
