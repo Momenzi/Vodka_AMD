@@ -28,7 +28,17 @@
   - **Heaviest dense scenes (8,200–9,243 draws/frame):** **`27.9–30 FPS` native** (`4.3–5.0 ms` CPU prep)
   - **Optional FSR 3.1.6 Frame Generation `2x`:** scales native `30–40 FPS` to `60+ FPS` smoothly
 
-### Screenshots (RX 6600 XT 8 GB, 1080p FSR 3.1.6 Quality)
+### Present Performance — `v0.7.7-amd.1` (RX 6600 XT 8 GB, 1080p FSR 3.1.6 Quality, Native / Frame Gen OFF)
+
+| Dusk Shoreline (`45 FPS` native · `1% low: 27 FPS` · `5.4 GB VRAM`) | Night Bridge (`42 FPS` native · `1% low: 27 FPS` · `5.6 GB VRAM`) |
+|---|---|
+| ![Dusk shoreline 45 FPS native](docs/screenshots/v077-dusk-shoreline-45fps.jpg) | ![Night bridge 42 FPS native](docs/screenshots/v077-night-bridge-42fps.jpg) |
+
+| Night City Skyline (`37 FPS` native · `1% low: 28 FPS` · `5.6 GB VRAM`) |
+|---|
+| ![Night city skyline 37 FPS native](docs/screenshots/v077-night-skyline-37fps.jpg) |
+
+### Earlier Reference Screenshots (`v0.6.3-amd.1`)
 
 | Open Water (`31 / 62 FPS`, `5.9 GB VRAM`) | Binoculars (`26 / 52 FPS`, `5.9 GB VRAM`) |
 |---|---|
