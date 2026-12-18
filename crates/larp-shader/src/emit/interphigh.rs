@@ -44,12 +44,11 @@ impl InterpHigh {
     }
 }
 
-/// The mode of a switch value (`None`: unset -> `Live` on non-AMD, `Off` on AMD
-/// to match proven `larp-main` pixel-shader lowering unless explicitly opted in);
-/// the second is the value when unknown (then off).
-fn parse_for(v: Option<&str>, is_amd: bool) -> (InterpHigh, Option<String>) {
+/// The mode of a switch value (`None`: unset -> ON by default); the second is
+/// the value when it is none of the known ones (then off).
+fn parse(v: Option<&str>) -> (InterpHigh, Option<String>) {
     let Some(v) = v else {
-        return (if is_amd { InterpHigh::Off } else { InterpHigh::Live }, None);
+        return (InterpHigh::Live, None);
     };
     let v = v.trim().to_ascii_lowercase();
     match v.as_str() {
@@ -60,21 +59,15 @@ fn parse_for(v: Option<&str>, is_amd: bool) -> (InterpHigh, Option<String>) {
     }
 }
 
-#[cfg(test)]
-fn parse(v: Option<&str>) -> (InterpHigh, Option<String>) {
-    parse_for(v, false)
-}
-
-/// The switch as set (ON by default on non-AMD, OFF by default on AMD unless
-/// explicitly overridden via `LARP_INTERP_HIGH_HALF`), and any unknown value.
+/// The switch as set (read once), and the value it was set to when that is
+/// none of the known ones (then off).
 pub fn interp_high_half_setting() -> (InterpHigh, Option<&'static str>) {
-    static RAW: std::sync::OnceLock<Option<(InterpHigh, Option<&'static str>)>> = std::sync::OnceLock::new();
-    let explicit = *RAW.get_or_init(|| {
-        let v = std::env::var_os("LARP_INTERP_HIGH_HALF")?;
-        let (mode, unknown) = parse_for(Some(&v.to_string_lossy()), false);
-        Some((mode, unknown.map(|u| &*Box::leak(u.into_boxed_str()))))
-    });
-    explicit.unwrap_or_else(|| (parse_for(None, super::lower::host_is_amd()).0, None))
+    static SET: std::sync::OnceLock<(InterpHigh, Option<&'static str>)> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        let v = std::env::var_os("LARP_INTERP_HIGH_HALF");
+        let (mode, unknown) = parse(v.as_ref().map(|v| v.to_string_lossy()).as_deref());
+        (mode, unknown.map(|u| &*Box::leak(u.into_boxed_str())))
+    })
 }
 
 /// The mode translations run in (`LARP_INTERP_HIGH_HALF`, part of the

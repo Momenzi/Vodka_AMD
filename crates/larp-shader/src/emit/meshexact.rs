@@ -55,13 +55,11 @@ impl MeshExact {
     }
 }
 
-/// The mode of a switch value (`None`: unset -> `Live` on non-AMD, `Off` on AMD
-/// because dynamic non-entry `setMeshOutputCounts` is a VODKA/Gimzzy pass that
-/// risks DXIL validation / `amdxc64.dll` mesh lowering crashes on AMD unless
-/// explicitly opted in); the second is the value when unknown (then off).
-fn parse_for(v: Option<&str>, is_amd: bool) -> (MeshExact, Option<String>) {
+/// The mode of a switch value (`None`: unset -> ON by default); the second is
+/// the value when it is none of the known ones (then off).
+fn parse(v: Option<&str>) -> (MeshExact, Option<String>) {
     let Some(v) = v else {
-        return (if is_amd { MeshExact::Off } else { MeshExact::Live }, None);
+        return (MeshExact::Live, None);
     };
     let v = v.trim().to_ascii_lowercase();
     match v.as_str() {
@@ -73,21 +71,15 @@ fn parse_for(v: Option<&str>, is_amd: bool) -> (MeshExact, Option<String>) {
     }
 }
 
-#[cfg(test)]
-fn parse(v: Option<&str>) -> (MeshExact, Option<String>) {
-    parse_for(v, false)
-}
-
-/// The switch as set (ON by default on non-AMD, OFF by default on AMD unless
-/// explicitly overridden via `LARP_MESH_EXACT`), and any unknown value.
+/// The switch as set (ON by default unless `=0`/`=off`), and the value it was
+/// set to when that is none of the known ones (then off).
 pub fn mesh_exact_setting() -> (MeshExact, Option<&'static str>) {
-    static RAW: std::sync::OnceLock<Option<(MeshExact, Option<&'static str>)>> = std::sync::OnceLock::new();
-    let explicit = *RAW.get_or_init(|| {
-        let v = std::env::var_os("LARP_MESH_EXACT")?;
-        let (mode, unknown) = parse_for(Some(&v.to_string_lossy()), false);
-        Some((mode, unknown.map(|u| &*Box::leak(u.into_boxed_str()))))
-    });
-    explicit.unwrap_or_else(|| (parse_for(None, super::lower::host_is_amd()).0, None))
+    static SET: std::sync::OnceLock<(MeshExact, Option<&'static str>)> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        let v = std::env::var_os("LARP_MESH_EXACT");
+        let (mode, unknown) = parse(v.as_ref().map(|v| v.to_string_lossy()).as_deref());
+        (mode, unknown.map(|u| &*Box::leak(u.into_boxed_str())))
+    })
 }
 
 thread_local! {
@@ -109,10 +101,7 @@ pub(super) fn forced() -> bool {
 /// Runs `f` with lowerings on this thread in mode `m` (verify's second,
 /// exact lowering).
 pub(super) fn with_mode<R>(m: MeshExact, f: impl FnOnce() -> R) -> R {
-    let was = FORCE.replace(Some(m));
-    let r = f();
-    FORCE.set(was);
-    r
+    crate::with_translation_setting(&FORCE, Some(m), f)
 }
 
 /// Where the counts are and where the call goes.

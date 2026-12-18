@@ -45,12 +45,11 @@ impl F16Native {
     }
 }
 
-/// The mode of a switch value (`None`: unset -> `Live` on non-AMD, `Off` on AMD
-/// to avoid `amdxc64.dll` DXIL edge cases unless explicitly opted in); the second
-/// is the value when it is none of the known ones (then off).
-fn parse_for(v: Option<&str>, is_amd: bool) -> (F16Native, Option<String>) {
+/// The mode of a switch value (`None`: unset -> ON by default); the second is
+/// the value when it is none of the known ones (then off).
+fn parse(v: Option<&str>) -> (F16Native, Option<String>) {
     let Some(v) = v else {
-        return (if is_amd { F16Native::Off } else { F16Native::Live }, None);
+        return (F16Native::Live, None);
     };
     let v = v.trim().to_ascii_lowercase();
     match v.as_str() {
@@ -61,22 +60,15 @@ fn parse_for(v: Option<&str>, is_amd: bool) -> (F16Native, Option<String>) {
     }
 }
 
-#[cfg(test)]
-fn parse(v: Option<&str>) -> (F16Native, Option<String>) {
-    parse_for(v, false)
-}
-
-/// The switch as set (read once from env; default resolves dynamically against
-/// `host_is_amd()` so AMD GPUs bypass `f16native` unless explicitly enabled),
-/// and the value it was set to when that is none of the known ones (then off).
+/// The switch as set (read once), and the value it was set to when that is
+/// none of the known ones (then off).
 pub fn f16_native_setting() -> (F16Native, Option<&'static str>) {
-    static RAW: std::sync::OnceLock<Option<(F16Native, Option<&'static str>)>> = std::sync::OnceLock::new();
-    let explicit = *RAW.get_or_init(|| {
-        let v = std::env::var_os("LARP_F16_NATIVE")?;
-        let (mode, unknown) = parse_for(Some(&v.to_string_lossy()), false);
-        Some((mode, unknown.map(|u| &*Box::leak(u.into_boxed_str()))))
-    });
-    explicit.unwrap_or_else(|| (parse_for(None, super::lower::host_is_amd()).0, None))
+    static SET: std::sync::OnceLock<(F16Native, Option<&'static str>)> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        let v = std::env::var_os("LARP_F16_NATIVE");
+        let (mode, unknown) = parse(v.as_ref().map(|v| v.to_string_lossy()).as_deref());
+        (mode, unknown.map(|u| &*Box::leak(u.into_boxed_str())))
+    })
 }
 
 /// The mode translations run in (`LARP_F16_NATIVE`).

@@ -97,30 +97,6 @@ const REQUIRED: [usize; 3] = [0, 1, 2];
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
-/// FSR's optional automatic exposure adjustment (`FFX_UPSCALE_ENABLE_AUTO_EXPOSURE`, 0x20).
-const AUTO_EXPOSURE: u32 = 1 << 5;
-
-static WITHOUT_AUTO_EXPOSURE: OnceLock<bool> = OnceLock::new();
-static PRE_EXPOSURE: OnceLock<Option<f32>> = OnceLock::new();
-
-fn parse_without_auto_exposure(value: Option<&str>) -> bool {
-    value.is_some_and(|value| {
-        matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-    })
-}
-
-fn without_auto_exposure() -> bool {
-    *WITHOUT_AUTO_EXPOSURE
-        .get_or_init(|| parse_without_auto_exposure(std::env::var("LARP_FSR_AUTO_EXPOSURE").ok().as_deref()))
-}
-
-fn parse_pre_exposure(value: Option<&str>) -> Option<f32> {
-    value?.trim().parse::<f32>().ok().filter(|value| value.is_finite() && *value > 0.0)
-}
-
-fn pre_exposure_override() -> Option<f32> {
-    *PRE_EXPOSURE.get_or_init(|| parse_pre_exposure(std::env::var("LARP_FSR_PRE_EXPOSURE").ok().as_deref()))
-}
 
 /// The runtime's answer, at the first ask.
 static PREPARED: OnceLock<Result<String, String>> = OnceLock::new();
@@ -161,7 +137,29 @@ pub fn version() -> Option<String> {
 /// releases its resources at once.
 struct Runtime {
     /// One caller at a time (`crate::ffx::Api`).
-    context: Mutex<ffx::Context>,
+    context: Mutex<Upscaler>,
+}
+
+// Only a successful dispatch can consume a pending reset. Keep it per
+// context and order it with dispatch under the existing runtime lock.
+struct Upscaler {
+    handle: ffx::Context,
+    gap: bool,
+}
+
+impl Upscaler {
+    fn record(&mut self, requested: bool, dispatch: impl FnOnce(&mut ffx::Context, bool) -> u32) -> (u32, bool) {
+        let reset = requested || self.gap;
+        let result = dispatch(&mut self.handle, reset);
+        self.gap = result != ffx::OK;
+        (result, reset)
+    }
+}
+
+impl Runtime {
+    fn missed(&self) {
+        self.context.lock().unwrap_or_else(|e| e.into_inner()).gap = true;
+    }
 }
 
 // SAFETY: the runtime's handle, used under its lock.
@@ -174,7 +172,7 @@ impl Drop for Runtime {
         let Some(api) = ffx::api() else { return };
         let context = self.context.get_mut().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a context the runtime made, used by nothing still to run.
-        let result = unsafe { (api.destroy)(context, std::ptr::null()) };
+        let result = unsafe { (api.destroy)(&mut context.handle, std::ptr::null()) };
         if result != ffx::OK {
             tracing::warn!(result, "FSR: a context could not be destroyed");
         }
@@ -254,55 +252,18 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         (Context { runtime: None }, if result == ffx::OK { ffx::ERROR } else { result })
     };
     let Some(api) = ffx::api() else { return refused("no FidelityFX runtime", ffx::ERROR) };
+    if ffx::device_removed() {
+        return refused("the host device is removed", ffx::ERROR);
+    }
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
-    let mut override_desc = std::env::var("LARP_FSR_VERSION")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .and_then(|want| {
-            let offered = ffx::versions(ffx::CREATE_UPSCALE);
-            let found = offered.iter().find(|(_, name)| name == &want || name.starts_with(&format!("{want}.")));
-            if found.is_none() {
-                static SAID: std::sync::Once = std::sync::Once::new();
-                let names: Vec<&str> = offered.iter().map(|(_, name)| name.as_str()).collect();
-                SAID.call_once(|| {
-                    tracing::warn!(
-                        requested = %want,
-                        ?names,
-                        "FSR: LARP_FSR_VERSION names no version the runtime offers; its own pick is made (said once)"
-                    );
-                });
-            }
-            found.cloned().map(|(id, name)| {
-                tracing::info!(
-                    requested = %want,
-                    selected = %name,
-                    id = format_args!("{id:#x}"),
-                    "FSR: overriding upscaler version (LARP_FSR_VERSION)"
-                );
-                ffx::OverrideVersion {
-                    header: Header::new(ffx::OVERRIDE_VERSION),
-                    version: id,
-                }
-            })
-        });
     if version.is_some() {
-        if let Some(ref mut ov) = override_desc {
-            version_desc.header.next = &mut ov.header;
-        }
         backend.header.next = &mut version_desc.header;
-    } else if let Some(ref mut ov) = override_desc {
-        backend.header.next = &mut ov.header;
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
-        flags: if without_auto_exposure() {
-            title.flags & !AUTO_EXPOSURE
-        } else {
-            title.flags
-        },
+        flags: title.flags,
         max_render: title.max_render,
         max_upscale: title.max_upscale,
         message: Some(message as Message),
@@ -326,10 +287,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     CREATED.fetch_add(1, Relaxed);
     let running = ffx::provider(&mut context);
     tracing::info!(
-        flags = format_args!("{:#x}", create.flags),
-        title_flags = format_args!("{:#x}", title.flags),
-        auto_exposure = create.flags & AUTO_EXPOSURE != 0,
-        pre_exposure = pre_exposure_override(),
+        flags = format_args!("{:#x}", title.flags),
         max_render = format_args!("{}x{}", title.max_render[0], title.max_render[1]),
         max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
         headers = version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),
@@ -337,7 +295,8 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         "FSR: the title's upscaler context made"
     );
     *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(context) })) }, ffx::OK)
+    let upscaler = Upscaler { handle: context, gap: false };
+    (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(upscaler) })) }, ffx::OK)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -362,24 +321,7 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
     copy[1] = 0;
     let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: the runtime's context and a description of the type it names.
-    Some(unsafe { (api.query)(&mut *context, copy.as_mut_ptr().cast()) })
-}
-
-/// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
-/// barriers give them (`ffxGetDX12StateFromResourceState`).
-fn legacy_state(state: u32) -> u32 {
-    const MAP: [(u32, u32); 9] = [
-        (ffx::STATE_UNORDERED_ACCESS, 0x8),
-        (ffx::STATE_COMPUTE_READ, 0x40),
-        (1 << 3, 0x80),   // pixel read
-        (1 << 4, 0x800),  // copy source
-        (1 << 5, 0x400),  // copy destination
-        (1 << 6, 0x200),  // indirect argument
-        (1 << 8, 0x4),    // render target
-        (1 << 9, 0x10),   // depth attachment
-        (1 << 0, 0),      // common
-    ];
-    MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
+    Some(unsafe { (api.query)(&mut context.handle, copy.as_mut_ptr().cast()) })
 }
 
 fn once_failed(what: &str, result: u32) {
@@ -403,15 +345,23 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
-    let Some(api) = ffx::api() else { return ffx::ERROR };
-    let Some(runtime) = ctx.runtime.clone() else {
-        SKIPPED.fetch_add(1, Relaxed);
-        return ffx::ERROR;
-    };
     let mut code = ffx::ERROR;
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
+        // A refused context can still receive dispatches. Resolve the list
+        // first so its miss is attached to the correct deferred recording.
+        // Match frame generation's device-loss guard. Keep the miss on this
+        // list and skip resource transitions as well as the SDK dispatch.
+        let api = ffx::api().filter(|_| !ffx::device_removed());
+        let (Some(api), Some(runtime)) = (api, ctx.runtime.as_ref()) else {
+            if let Some(runtime) = &ctx.runtime {
+                runtime.missed();
+            }
+            SKIPPED.fetch_add(1, Relaxed);
+            crate::dlssfg::missed_upscale(Some(title_list));
+            return;
+        };
         let named = title.resources.map(|r| r.resource as This);
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
@@ -419,7 +369,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let moved: Vec<(usize, u32, u32)> = (0..7)
             .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
             .filter(|&i| title.resources[i].state & needs(i) == 0)
-            .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
+            .map(|i| (i, ffx::legacy_state(title.resources[i].state), ffx::legacy_state(needs(i))))
             .collect();
         for &(i, from, to) in &moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
@@ -446,15 +396,14 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
-            if let Some(pre_exposure) = pre_exposure_override() {
-                d.pre_exposure = pre_exposure;
-            }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
-            list.note_gpu_work();
-            // SAFETY: the runtime's context, an open host list and live
-            // host resources.
-            result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            result = Some(context.record(title.reset != 0, |handle, reset| {
+                d.reset = u8::from(reset);
+                // SAFETY: the runtime's context, an open host list and live host resources.
+                unsafe { (api.dispatch)(handle, &d.header) }
+            }));
         } else {
+            runtime.missed();
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -468,12 +417,16 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         for &(i, from, to) in &moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
         }
-        let Some(result) = result else { return };
+        let Some((result, reset)) = result else {
+            crate::dlssfg::missed_upscale(Some(title_list));
+            return;
+        };
         // The runtime left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the context: destroyed only after it.
         list.hold(Box::new(runtime.clone()));
         if result != ffx::OK {
+            crate::dlssfg::missed_upscale(Some(title_list));
             once_failed("dispatching", result);
             return;
         }
@@ -491,7 +444,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 upscale: title.upscale,
                 vectors_scale: title.vectors_scale,
                 jitter: title.jitter,
-                reset: title.reset != 0,
+                reset,
                 planes: title.planes,
                 fov: title.fov,
                 depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
@@ -501,6 +454,10 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         );
     });
     if !ran {
+        if let Some(runtime) = &ctx.runtime {
+            runtime.missed();
+        }
+        crate::dlssfg::missed_upscale(None);
         SKIPPED.fetch_add(1, Relaxed);
     }
     code
@@ -523,30 +480,4 @@ pub(crate) fn report(frames: f64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{parse_pre_exposure, parse_without_auto_exposure};
-
-    #[test]
-    fn auto_exposure_override_only_disables_explicitly() {
-        assert!(!parse_without_auto_exposure(None));
-        assert!(!parse_without_auto_exposure(Some("1")));
-        assert!(!parse_without_auto_exposure(Some("on")));
-        assert!(!parse_without_auto_exposure(Some(" true ")));
-        assert!(parse_without_auto_exposure(Some("0")));
-        assert!(parse_without_auto_exposure(Some(" off ")));
-        assert!(parse_without_auto_exposure(Some("FALSE")));
-        assert!(parse_without_auto_exposure(Some("no")));
-    }
-
-    #[test]
-    fn pre_exposure_override_accepts_only_positive_finite_floats() {
-        assert_eq!(parse_pre_exposure(None), None);
-        assert_eq!(parse_pre_exposure(Some("0.25")), Some(0.25));
-        assert_eq!(parse_pre_exposure(Some(" 1.0 ")), Some(1.0));
-        assert_eq!(parse_pre_exposure(Some("0")), None);
-        assert_eq!(parse_pre_exposure(Some("-0.25")), None);
-        assert_eq!(parse_pre_exposure(Some("NaN")), None);
-        assert_eq!(parse_pre_exposure(Some("inf")), None);
-        assert_eq!(parse_pre_exposure(Some("invalid")), None);
-    }
-}
+mod history_tests;
