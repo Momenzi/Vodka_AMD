@@ -43,6 +43,14 @@
 |---|
 | ![Night city skyline 37 FPS native](docs/screenshots/v077-night-skyline-37fps.jpg) |
 
+### 2-Hour Gameplay Telemetry (`v0.7.7-amd.1`, RX 6600 XT 8 GB, Native / Frame Gen OFF)
+
+<p align="center">
+  <img src="docs/screenshots/v077-telemetry-rx6600xt.png" alt="Vodka_AMD v0.7.7-amd.1 — RX 6600 XT 8 GB 2-Hour Gameplay Telemetry" width="100%" />
+</p>
+
+*(Generated directly from a real 116-minute continuous gameplay log via [`scripts/telemetry-chart.ps1`](scripts/telemetry-chart.ps1): `1,203` 5-second windows, `29.6 / 30.2 FPS` avg/median, `51.4% ≥ 30 FPS`, `5.95 GB` avg VRAM, `4.73 ms` avg CPU prep, `0` crashes.)*
+
 ### Earlier Reference Screenshots (`v0.6.3-amd.1`)
 
 | Open Water (`31 / 62 FPS`, `5.9 GB VRAM`) | Binoculars (`26 / 52 FPS`, `5.9 GB VRAM`) |
