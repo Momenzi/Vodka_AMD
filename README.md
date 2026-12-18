@@ -21,6 +21,7 @@
 
 ## Current Results (`v0.7.7-amd.1`, RX 6600 XT 8 GB @ 1080p FSR Quality, Native / Frame Gen OFF)
 
+- **Shadows & Lighting Fixed:** Eliminated the dark outdoor shadow veil and broken lighting artifacts on AMD RDNA 2 (cross-vendor sun-tile compute guard `#2571`, split-lighting / Phase 11 RT flag fix `#2784`, expanded `BAKE_PIXEL_SHADERS` for env BRDF / area light / decoration LUTs, cubemap `image_sample_d_cl` min-LOD clamp, and RT post-build UAV barriers).
 - **Stability:** Long gameplay sessions with **zero crashes**, **zero `0x887A0006` GPU hangs**, and **`0` dropped host pipelines**.
 - **VRAM Usage:** Stays at **`5.3–5.9 GB`** under the **`6.2–6.7 GB`** Windows DXGI budget — **64 KiB tiled `AliasPool`** shrinks `alias pool, shared` from **`~1.4 GB` → `492 MB`** (`~900 MB` saved), eliminating mid-session WDDM PCIe eviction stalls.
 - **Measured Native Performance (Frame Generation OFF):**
