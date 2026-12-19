@@ -305,30 +305,51 @@ enum Refusal {
 }
 
 impl Refusal {
-    fn retry_after(self) -> u64 {
+    /// Escalates `NoFit` retry windows (`16 -> 64 -> 240` frames) when repeated
+    /// attempts on the same texture fail against an unchanged pool revision,
+    /// curbing `no_room` churn without delaying recovery once pool space frees.
+    fn retry_after(self, prior_strikes: u8) -> u64 {
         match self {
-            Self::NoFit => 16,
+            Self::NoFit => match prior_strikes {
+                0 => 16,
+                1 => 64,
+                _ => 240,
+            },
             Self::Rejected => 8,
             Self::Driver => 0,
         }
     }
 }
 
+/// Frames after expiry to retain a `NoFit` strike count so immediate repeat
+/// failures escalate cleanly while stale entries are pruned.
+const REFUSAL_STRIKE_MEMORY_FRAMES: u64 = 300;
+
+fn pressure_escalated(prev: Pressure, next: Pressure) -> bool {
+    next.level > prev.level
+        || (next.over_target && !prev.over_target)
+        || (next.at_budget && !prev.at_budget)
+}
+
 #[derive(Default)]
 struct Refusals {
     pressure: Pressure,
-    // (heap, hosted identity) -> (pool revision, retry frame). At most
-    // four additions per frame, retained for at most sixteen frames.
-    seen: HashMap<(u64, usize), (u64, u64)>,
+    // (heap, hosted identity) -> (pool revision, retry frame, consecutive NoFit strikes).
+    seen: HashMap<(u64, usize), (u64, u64, u8)>,
     // A visit to another allocator page must not erase the continuation
     // for this one. Each cursor holds only numeric identities.
     resume_after: Vec<Option<(u64, usize)>>,
 }
 
-/// Per-pass compaction work slice. When VRAM is healthy (`!over_target` and
-/// `level == 0`), keep slices smaller so `Host::mips_send` does not absorb a
-/// 48-texture / 32 MiB copy & descriptor-remake burst in a single frame.
-/// Synchronous submission-thread passes also carry a tight wall-clock deadline.
+/// Per-pass compaction work slice.
+/// - Calm (`!over_target && !at_budget && level == 0`): smaller background tidy
+///   (`COMPACT_CALM_TEXTURES` / `COMPACT_CALM_BYTES`).
+/// - Pressure (`over_target || level > 0`, under budget): bounded pressure slice
+///   (`COMPACT_MOST_TEXTURES` / `COMPACT_MOST_BYTES`) so fragmented heaps pack
+///   without multi-GB GPU copy storms.
+/// - At/over DXGI budget (`at_budget`): throttle back down to the smaller calm
+///   slice so relocation does not double transient VRAM or flood copy bandwidth
+///   while WDDM is already spilling over PCIe.
 const COMPACT_SYNC_CALM_US: u64 = 1_000;
 const COMPACT_SYNC_PRESSURE_US: u64 = 3_000;
 
@@ -351,10 +372,10 @@ impl Limits {
 
     fn for_pass(caller: Caller, pressure: Pressure) -> Self {
         let under_pressure = pressure.over_target || pressure.at_budget || pressure.level > 0;
-        let (max_textures, max_bytes) = if under_pressure {
-            (COMPACT_MOST_TEXTURES, COMPACT_MOST_BYTES)
-        } else {
+        let (max_textures, max_bytes) = if pressure.at_budget || !under_pressure {
             (COMPACT_CALM_TEXTURES, COMPACT_CALM_BYTES)
+        } else {
+            (COMPACT_MOST_TEXTURES, COMPACT_MOST_BYTES)
         };
         let deadline = matches!(caller, Caller::Submission).then(|| {
             let budget_us = if under_pressure {
@@ -393,11 +414,18 @@ impl Refusals {
         mut relocate: impl FnMut(&Hosted) -> Result<Attempt, Refusal>,
     ) -> Vec<Placement> {
         if self.pressure != sparse.pressure {
-            self.seen.clear();
-            self.resume_after.clear();
+            // Only clear refusal backoff when VRAM pressure actually escalates.
+            // Downward flicker (e.g. at_budget true -> false) must not re-trigger
+            // immediate NoFit storms against unchanged pools.
+            if pressure_escalated(self.pressure, sparse.pressure) {
+                self.seen.clear();
+                self.resume_after.clear();
+            }
             self.pressure = sparse.pressure;
         }
-        self.seen.retain(|_, &mut (_, retry)| retry > frame);
+        self.seen.retain(|_, &mut (_, retry, strikes)| {
+            retry > frame || (strikes > 0 && frame < retry.saturating_add(REFUSAL_STRIKE_MEMORY_FRAMES))
+        });
         let identity = |group: &Group| (group.hosted.heap(), Arc::as_ptr(&group.hosted) as usize);
         // If the prefix is larger than the retry window (or mutates
         // every frame), expiring the oldest refusals could starve the tail.
@@ -415,20 +443,34 @@ impl Refusals {
         let placed = place_limited(order, limits, |group| {
             let key = identity(group);
             let revision = sparse.revisions[group.rank];
-            if self.seen.get(&key).is_some_and(|&(old, _)| old == revision) {
-                return Attempt::Skip;
-            }
+            let prior_strikes = match self.seen.get(&key).copied() {
+                Some((old_rev, retry, strikes)) if old_rev == revision => {
+                    if retry > frame {
+                        return Attempt::Skip;
+                    }
+                    strikes
+                }
+                _ => 0,
+            };
             match relocate(&group.hosted) {
-                Ok(attempt) => attempt,
+                Ok(attempt) => {
+                    self.seen.remove(&key);
+                    attempt
+                }
                 Err(reason) => {
                     failures += 1;
                     last_refused = Some(key);
                     if failures == COMPACT_MOST_REFUSED {
                         *cursor = Some(key);
                     }
-                    let delay = reason.retry_after();
+                    let delay = reason.retry_after(prior_strikes);
                     if delay != 0 {
-                        self.seen.insert(key, (revision, frame.saturating_add(delay)));
+                        let next_strikes = if matches!(reason, Refusal::NoFit) {
+                            prior_strikes.saturating_add(1)
+                        } else {
+                            0
+                        };
+                        self.seen.insert(key, (revision, frame.saturating_add(delay), next_strikes));
                     }
                     Attempt::Refused
                 }
@@ -741,6 +783,45 @@ mod refusal_tests {
         assert_eq!(probe(&sparse, 6), [1, 2]);
         sparse.pressure.at_budget = true;
         assert_eq!(probe(&sparse, 7), [1, 2]);
+        // Pressure de-escalation must NOT wipe active NoFit backoff.
+        sparse.pressure.at_budget = false;
+        assert!(probe(&sparse, 8).is_empty());
+    }
+
+    #[test]
+    fn repeated_no_fit_escalates_backoff_until_pool_revision_changes() {
+        let mut history = Refusals::default();
+        let mut sparse = snapshot(&[1]);
+        let sources = [Hosted::for_compaction_test(1)];
+        let mut visits = Vec::new();
+        for frame in 0..=320 {
+            history.place(groups(&sources), &sparse, frame, |_| {
+                visits.push(frame);
+                Err(Refusal::NoFit)
+            });
+        }
+        // Strike 0 -> 16 frames (0 -> 16), strike 1 -> 64 frames (16 -> 80), strike 2 -> 240 frames (80 -> 320).
+        assert_eq!(visits, [0, 16, 80, 320]);
+        // Once the pool revision advances, backoff resets immediately.
+        sparse.revisions[0] += 1;
+        let mut reset_visits = Vec::new();
+        for frame in 321..=340 {
+            history.place(groups(&sources), &sparse, frame, |_| {
+                reset_visits.push(frame);
+                Err(Refusal::NoFit)
+            });
+        }
+        assert_eq!(reset_visits, [321, 337]);
+    }
+
+    #[test]
+    fn at_budget_throttles_compaction_slice_below_under_budget_pressure() {
+        let calm = Limits::for_pass(Caller::Worker, Pressure::default());
+        let over = Limits::for_pass(Caller::Worker, Pressure { level: 2, over_target: true, at_budget: false });
+        let at_bud = Limits::for_pass(Caller::Worker, Pressure { level: 4, over_target: true, at_budget: true });
+        assert!(calm.max_bytes <= over.max_bytes);
+        assert!(at_bud.max_bytes < over.max_bytes);
+        assert!(at_bud.max_textures < over.max_textures);
     }
 }
 
