@@ -727,12 +727,14 @@ async fn install_update(
 /// Community links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("sdk-license", "https://learn.microsoft.com/legal/windows-sdk/license"),
-    ("releases", "https://github.com/skuza-oss/vodka/releases"),
+    ("releases", "https://github.com/Momenzi/Vodka_AMD/releases"),
     ("report-issue", diagnostics::ISSUE_URL),
-    ("fluxer", "https://fluxer.gg/KWtkSeP9"),
-    ("kofi", "https://ko-fi.com/skuza"),
+    ("github", "https://github.com/Momenzi/Vodka_AMD"),
+    ("fluxer", "https://github.com/Momenzi/Vodka_AMD"),
+    ("kofi", "https://github.com/Momenzi/Vodka_AMD/releases"),
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
+    ("amd-driver", "https://www.amd.com/en/support/download/drivers.html"),
 ];
 
 /// The folder `vodka.exe` runs from (its runtimes, the MFG ini), or the

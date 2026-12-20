@@ -406,17 +406,67 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// settings menu left reach it ([`hotkeys_and_menu`]).
 const ALERT_KEY: u8 = 0x7A;
 
-/// The layer's keys, then the settings menu, then the advisor's key: F10's
-/// key rebinding hears F11 first (the advisor shows nothing over the menu
-/// anyway), and the advisor only gets it with the menu closed.
+/// The layer's keys, then the settings menu, then the F1 cash menu, then the
+/// advisor's key: F10's key rebinding hears F11 first (the advisor shows
+/// nothing over the menu anyway), and the advisor only gets it with the menu closed.
 fn hotkeys_and_menu(
     pad: PadState,
     keys: Vec<KeyState>,
     back: crate::settings::BackPads,
     chord: bool,
 ) -> (Option<PadState>, Vec<KeyState>) {
-    let (pad, keys) = menu_input(pad, perf_key(keys), back, chord);
+    let keys = perf_key(keys);
+    if crate::cash::is_open() {
+        let (pad, keys) = cash_input(pad, keys);
+        return (pad, alert_key(keys));
+    }
+    let (pad, keys) = menu_input(pad, keys, back, chord);
+    let (pad, keys) = match pad {
+        Some(pad) => cash_input(pad, keys),
+        None => (None, keys),
+    };
     (pad, alert_key(keys))
+}
+
+fn cash_input(mut pad: PadState, mut keys: Vec<KeyState>) -> (Option<PadState>, Vec<KeyState>) {
+    use crate::cash::{PAD_BACK, PAD_CONFIRM, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_UP};
+    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    let mut pad_bits = 0u8;
+    if pad.buttons & UP != 0 || pad.left_y > 0.5 {
+        pad_bits |= PAD_UP;
+    }
+    if pad.buttons & DOWN != 0 || pad.left_y < -0.5 {
+        pad_bits |= PAD_DOWN;
+    }
+    if pad.buttons & LEFT != 0 || pad.left_x < -0.5 {
+        pad_bits |= PAD_LEFT;
+    }
+    if pad.buttons & RIGHT != 0 || pad.left_x > 0.5 {
+        pad_bits |= PAD_RIGHT;
+    }
+    if pad.buttons & A != 0 {
+        pad_bits |= PAD_CONFIRM;
+    }
+    if pad.buttons & B != 0 {
+        pad_bits |= PAD_BACK;
+    }
+
+    let out = crate::cash::poll_input(&raw_vks, pad_bits);
+    if out.open {
+        mnk::set_menu_open(true);
+        larp_gpu::framewarp::set_menu_locked(true);
+        return (None, Vec::new());
+    }
+    if let Some(vk) = out.suppress_vk {
+        keys.retain(|k| k.virtual_key != vk);
+    }
+    if out.suppress_pad_back {
+        pad.buttons &= !B;
+    }
+    mnk::set_menu_open(false);
+    let holding = larp_gpu::pipeline::holding_input();
+    larp_gpu::framewarp::set_menu_locked(holding);
+    ((!holding).then_some(pad), keys)
 }
 
 fn alert_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {

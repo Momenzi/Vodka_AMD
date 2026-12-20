@@ -11,7 +11,7 @@ pub mod perf;
 mod places;
 
 pub use perf::settings_stats;
-pub use places::{SettingsTransform, hide, settings_point, settings_point_is_current, settings_transform, show_settings};
+pub use places::{SettingsTransform, hide, settings_point, settings_point_is_current, settings_transform, show_cash, show_settings};
 pub(crate) use copy::record;
 pub(crate) use places::{hide_alert, hide_corner, hide_top, menu_shown, show_notice, show_perf, show_progress, shown, top_shown};
 

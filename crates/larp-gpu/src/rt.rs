@@ -4055,11 +4055,16 @@ fn worthwhile(size: u64, len: u64) -> bool {
     size != 0 && size.checked_next_multiple_of(256).is_some_and(|n| n <= len - len.div_ceil(10))
 }
 
+/// Frames to wait before auto-compacting a title-built (`!rehydrate`) BLAS so
+/// short-lived or periodically rebuilt BLASes keep reusing their uncompacted
+/// slab in place instead of churning through segregated compacted slabs.
+const TITLE_BUILD_COMPACT_DELAY: u64 = 60;
+
 fn candidate<'a>(v: &'a Versions, active: Option<&CopyAccess>, frame: u64) -> Option<(&'a Arc<Lease>, u64)> {
     let g = v.standing()?;
     let lease = g.lease.as_ref()?;
     if !uncompacted(g) || active.is_some_and(|a| !a.can_compact())
-        || g.title_build_frame.is_some_and(|built| frame.saturating_sub(built) < 8)
+        || g.title_build_frame.is_some_and(|built| frame.saturating_sub(built) < TITLE_BUILD_COMPACT_DELAY)
     {
         return None;
     }
@@ -4143,10 +4148,16 @@ impl Drop for Landed {
     }
 }
 
-fn compact_most(pressure: bool) -> usize {
+fn compact_most_for(pressure: bool, tight: bool) -> usize {
     static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
     LIMIT.get_or_init(|| std::env::var("LARP_RT_COMPACT_MOST").ok()?.trim().parse().ok())
-        .unwrap_or(if pressure { 256 } else { 64 })
+        .unwrap_or(if tight {
+            if pressure { 64 } else { 48 }
+        } else if pressure {
+            256
+        } else {
+            64
+        })
 }
 
 fn rt_pressure(figures: Option<crate::cardmem::Figures>) -> bool {
@@ -4179,12 +4190,38 @@ impl CompactBudget {
     // Several lists can record TLAS batches concurrently in the same frame.
     // Charge before allocating, outside MAP and COPY_ACCESS. Always admit
     // one oversized source on a fresh frame so it cannot starve.
+    #[cfg(test)]
     fn reserve(&mut self, frame: u64, pressure: bool, found: &mut Vec<CompactCandidate>) {
+        self.reserve_for(frame, pressure, false, false, found);
+    }
+
+    fn reserve_for(
+        &mut self,
+        frame: u64,
+        pressure: bool,
+        tight: bool,
+        over_budget: bool,
+        found: &mut Vec<CompactCandidate>,
+    ) {
         if self.frame < frame {
             self.frame = frame;
             self.bytes = 0;
         }
-        let limit = if pressure { 128 << 20 } else { 64 << 20 };
+        // On tight (< 10 GiB) cards, avoid piling +128 MiB/frame of newly allocated
+        // compacted slabs on top of live uncompacted slabs right at the WDDM cliff.
+        let limit = if tight {
+            if over_budget {
+                16 << 20
+            } else if pressure {
+                48 << 20
+            } else {
+                32 << 20
+            }
+        } else if pressure {
+            128 << 20
+        } else {
+            64 << 20
+        };
         for (i, c) in found.iter().enumerate() {
             if self.bytes != 0 && self.bytes.saturating_add(c.old_len) > limit {
                 found.truncate(i);
@@ -4287,13 +4324,24 @@ fn structure_copies(enabled: bool, mut emit: impl FnMut(crate::barriers::Wait), 
 
 fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     static BUDGET: Mutex<CompactBudget> = Mutex::new(CompactBudget { frame: 0, bytes: 0 });
-    let pressure = rt_pressure(crate::cardmem::figures());
+    // Prevent concurrent TLAS recording lists from scanning the exact same
+    // largest-first candidates and allocating duplicate compaction leases only
+    // to abandon them at claim_compactions.
+    static COMPACT_SERIALIZE: Mutex<()> = Mutex::new(());
+    let Ok(serial_guard) = COMPACT_SERIALIZE.try_lock() else { return };
+    let figures = crate::cardmem::figures();
+    let pressure = rt_pressure(figures);
+    let over_budget = figures.is_some_and(|f| f.over_budget());
+    let tight = tight_vram();
     let frame = crate::frame::current();
-    let mut found = candidates(compact_most(pressure), pressure && segregate_slabs(), frame);
+    let mut found = candidates(compact_most_for(pressure, tight), pressure && segregate_slabs(), frame);
     if found.is_empty() {
         return;
     }
-    BUDGET.lock().unwrap_or_else(|e| e.into_inner()).reserve(frame, pressure, &mut found);
+    BUDGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reserve_for(frame, pressure, tight, over_budget, &mut found);
     let mut taken = Vec::with_capacity(found.len());
     for CompactCandidate { name, build, size, title, .. } in found {
         // May allocate a new slab. Never hold MAP or COPY_ACCESS here.
@@ -4308,6 +4356,7 @@ fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     }
     let mut access = ListAccess::new(l.id());
     let copies = claim_compactions(&mut access, &taken);
+    drop(serial_guard);
     if taken.len() != copies.len() {
         ABANDONED.fetch_add((taken.len() - copies.len()) as u64, Ordering::Relaxed);
     }
@@ -9294,8 +9343,8 @@ mod prebuilt_tests {
             let g = v.record(build);
             v.submit(&g, false).unwrap();
             assert!(candidate(&v, None, 99).is_none());
-            assert!(candidate(&v, None, 107).is_none());
-            assert!(candidate(&v, None, 108).is_some());
+            assert!(candidate(&v, None, 100 + TITLE_BUILD_COMPACT_DELAY - 1).is_none());
+            assert!(candidate(&v, None, 100 + TITLE_BUILD_COMPACT_DELAY).is_some());
             let clone = v.record(source(old));
             v.submit(&clone, false).unwrap();
             assert!(candidate(&v, None, 100).is_some());

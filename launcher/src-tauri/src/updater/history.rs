@@ -7,7 +7,16 @@ const FIRST_PAIRED_BUILD: &str = "0.4.15";
 
 pub(super) fn stable(tag: &str) -> Option<SemVer> {
     let version = parse_semver(tag)?;
-    (tag == format!("v{}.{}.{}", version.major, version.minor, version.patch)).then_some(version)
+    let core = format!("v{}.{}.{}", version.major, version.minor, version.patch);
+    if tag == core {
+        return Some(version);
+    }
+    // Accept Vodka_AMD fork release tags such as `v0.8.1-amd.2`.
+    let rest = tag.strip_prefix(&format!("{core}-amd."))?;
+    let valid_num = !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+        && (rest == "0" || !rest.starts_with('0'));
+    valid_num.then_some(version)
 }
 
 fn rollback_version(tag: &str) -> Result<SemVer> {
@@ -125,11 +134,8 @@ pub(super) fn release(source: Source, tag: Option<&str>) -> Result<UpdateInfo> {
 
 pub(super) fn rollback(tag: &str) -> Result<UpdateInfo> {
     rollback_version(tag)?;
-    release(Source::GitHub, Some(tag)).or_else(|github| {
-        release(Source::Mirror, Some(tag)).map_err(|mirror| {
-            anyhow!("Could not verify {tag}. GitHub: {github:#}. Mirror: {mirror:#}")
-        })
-    })
+    release(Source::GitHub, Some(tag))
+        .map_err(|github| anyhow!("Could not verify {tag} on GitHub ({REPO}): {github:#}"))
 }
 
 fn eligible(source: Source, releases: Vec<GitHubRelease>) -> Vec<UpdateInfo> {
@@ -153,11 +159,8 @@ fn list(source: Source) -> Result<Vec<UpdateInfo>> {
 }
 
 pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
-    list(Source::GitHub).or_else(|github| {
-        list(Source::Mirror).map_err(|mirror| {
-            anyhow!("Could not list releases. GitHub: {github:#}. Mirror: {mirror:#}")
-        })
-    })
+    list(Source::GitHub)
+        .map_err(|github| anyhow!("Could not list releases on GitHub ({REPO}): {github:#}"))
 }
 
 // The checksum authenticates the ZIP against the release metadata. Check the
@@ -283,20 +286,32 @@ mod tests {
     }
 
     #[test]
-    fn mirror_must_match_requested_tag_and_all_urls() {
-        let mirror = Source::Mirror;
+    fn release_must_match_requested_tag_and_all_urls() {
+        let source = Source::GitHub;
         let tag = "v0.5.0";
-        assert!(info(mirror, fixture(mirror, tag), Some(tag)).is_ok());
-        assert!(info(mirror, fixture(mirror, tag), Some("v0.5.1")).is_err());
-        let mut bad = fixture(mirror, tag);
-        bad.assets[1].browser_download_url = fixture(Source::GitHub, tag)
-            .assets
-            .remove(1)
-            .browser_download_url;
-        assert!(info(mirror, bad, Some(tag)).is_err());
-        let mut dup = fixture(mirror, tag);
-        dup.assets.push(fixture(mirror, tag).assets.remove(0));
-        assert!(info(mirror, dup, Some(tag)).is_err());
+        assert!(info(source, fixture(source, tag), Some(tag)).is_ok());
+        assert!(info(source, fixture(source, tag), Some("v0.5.1")).is_err());
+        let mut bad = fixture(source, tag);
+        bad.assets[1].browser_download_url =
+            "https://github.com/other/vodka/releases/download/v0.5.0/SHA256SUMS.txt".into();
+        assert!(info(source, bad, Some(tag)).is_err());
+        let mut dup = fixture(source, tag);
+        dup.assets.push(fixture(source, tag).assets.remove(0));
+        assert!(info(source, dup, Some(tag)).is_err());
+    }
+
+    #[test]
+    fn amd_fork_tags_are_accepted_and_ordered() {
+        assert!(stable("v0.8.1-amd.1").is_some());
+        assert!(stable("v0.8.1-amd.2").is_some());
+        assert!(stable("v0.8.1-amd.10").is_some());
+        assert!(stable("v0.8.1-amd.01").is_none());
+        assert!(stable("v0.8.1-amd.").is_none());
+        assert!(is_newer("0.8.1-amd.1", "0.8.1-amd.2"));
+        assert!(is_newer("0.8.1-amd.2", "0.8.1-amd.10"));
+        assert!(!is_newer("0.8.1-amd.2", "0.8.1-amd.2"));
+        assert!(rollback_version("v0.8.1-amd.1").is_ok());
+        assert!(rollback_version("v0.8.1-amd.2").is_err());
     }
 
     #[test]
@@ -321,7 +336,7 @@ mod tests {
         for nullable in [false, true] {
             let mut json = serde_json::json!({
                 "tag_name":"v0.5.0", "draft":false, "prerelease":false,
-                "html_url":"https://github.com/skuza-oss/vodka/releases/tag/v0.5.0"
+                "html_url":"https://github.com/Momenzi/Vodka_AMD/releases/tag/v0.5.0"
             });
             if nullable {
                 json["name"] = serde_json::Value::Null;

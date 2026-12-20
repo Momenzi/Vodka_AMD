@@ -42,6 +42,25 @@ pub(super) fn settings((width, height): (u32, u32), percent: u32) -> Option<Fit>
     Some(Fit { x, y, scale, most: SIZE.width })
 }
 
+pub(super) fn centered((width, height): (u32, u32), size: Size, percent: u32) -> Option<Fit> {
+    if width == 0 || height == 0 || size.width <= 0.0 || size.height <= 0.0 {
+        return None;
+    }
+    let base = (width as f32 / 1440.0).min(height as f32 / 810.0);
+    let margin = (16.0 * base).round() as u32;
+    let avail_w = width.checked_sub(2 * margin)?;
+    let avail_h = height.checked_sub(2 * margin)?;
+    let scale = (base * (percent.clamp(75, 115) as f32 / 100.0))
+        .min(avail_w as f32 / size.width)
+        .min(avail_h as f32 / size.height);
+    if scale < 0.5 {
+        return None;
+    }
+    let x = (width - (size.width * scale).round().max(1.0) as u32) / 2;
+    let y = (height - (size.height * scale).round().max(1.0) as u32) / 2;
+    Some(Fit { x, y, scale, most: size.width })
+}
+
 pub(super) fn corner((width, height): (u32, u32), size: Size, percent: u32, position: PanelPosition) -> Option<Fit> {
     if width == 0 || height == 0 || size.width <= 0.0 || size.height <= 0.0 {
         return None;
@@ -145,9 +164,9 @@ mod tests {
         });
         let graph = view.size();
         for (output, menu, hud, with_graph, banner) in [
-            ((1920, 1080), (1272, 756), (269, 114), (269, 173), (384, 86)),
-            ((2560, 1440), (1696, 1008), (358, 152), (358, 230), (512, 115)),
-            ((3840, 2160), (2544, 1512), (538, 228), (538, 346), (768, 173)),
+            ((1920, 1080), (1272, 756), (269, 127), (269, 185), (384, 86)),
+            ((2560, 1440), (1696, 1008), (358, 169), (358, 247), (512, 115)),
+            ((3840, 2160), (2544, 1512), (538, 253), (538, 371), (768, 173)),
         ] {
             let pixels = |size: Size, fit: Fit| {
                 ((size.width * fit.scale).round() as u32, (size.height * fit.scale).round() as u32)

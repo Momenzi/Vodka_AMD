@@ -98,6 +98,7 @@ pub mod list;
 mod loopreport;
 pub mod object;
 pub mod overlay;
+pub mod seh_cash;
 mod perf_flags;
 pub mod pipeline;
 mod primitive;

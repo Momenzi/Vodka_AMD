@@ -122,11 +122,19 @@ pub(crate) struct Figures {
 }
 
 impl Figures {
-    /// What the layer aims to stay under: the budget less a thirty-second
-    /// of it, at least [`MARGIN_LEAST`].
+    /// What the layer aims to stay under: on `>= 10 GiB` cards, the budget less
+    /// a thirty-second of it (at least [`MARGIN_LEAST`]). On tight `< 10 GiB`
+    /// cards (e.g. 8 GB GPUs), reserve a wider margin (1/16th of budget, at
+    /// least [`TIGHT_MARGIN_LEAST`]) so far textures thin proactively before a
+    /// dense-city RT/geometry burst slams into the WDDM eviction cliff.
     /// (LarpCity PR #5691.)
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
+        let margin = if self.budget != 0 && self.budget < SHARE_UNDER {
+            (self.budget / 16).max(TIGHT_MARGIN_LEAST)
+        } else {
+            (self.budget / 32).max(MARGIN_LEAST)
+        };
+        self.budget.saturating_sub(margin)
     }
 
     /// Respect a lower launch budget. A zero DXGI budget gives no usable limit.
@@ -170,6 +178,9 @@ impl Figures {
 /// room.)
 /// (LarpCity PR #5691.)
 const MARGIN_LEAST: u64 = 160 << 20;
+/// Proactive target margin on tight-budget (`< 10 GiB`) GPUs so dense-area
+/// RT + Geometry bursts have ~384–406 MiB of runway before WDDM eviction.
+const TIGHT_MARGIN_LEAST: u64 = 384 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
@@ -365,7 +376,7 @@ const CARD_OVER_MOST: u32 = 2;
 /// Proactive floor on tight-budget (`< 10 GiB`) cards within [`NEAR_BUDGET_MARGIN`]
 /// of the WDDM eviction cliff: drops 1 mip on near textures before spill starts.
 const CARD_NEAR_BUDGET_FLOOR: u32 = 3;
-const NEAR_BUDGET_MARGIN: u64 = 96 << 20;
+const NEAR_BUDGET_MARGIN: u64 = 224 << 20;
 const RAISE_FRAMES: u32 = 8;
 /// Faster raise cadence when already over budget or refusing (`floor == MOST_PRESSURE`).
 const RAISE_URGENT_FRAMES: u32 = 4;
@@ -1130,7 +1141,12 @@ mod tests {
                 assert_eq!(copy_placement_cap(budget, upscaler, Some(u64::MAX)), budget / 2);
                 assert_eq!(copy_placement_cap(budget, upscaler, Some(1 << 20)), base - (1 << 20));
                 assert_eq!(compaction_threshold_for(f, upscaler), legacy);
-                assert_eq!(f.target(), budget - budget / 32);
+                let expected_target = if tight {
+                    budget - (budget / 16).max(TIGHT_MARGIN_LEAST)
+                } else {
+                    budget - (budget / 32).max(MARGIN_LEAST)
+                };
+                assert_eq!(f.target(), expected_target);
             }
         }
         assert_eq!(copy_placement_cap(GIB, true, None), GIB / 2);
@@ -1148,7 +1164,7 @@ mod tests {
     fn the_target_is_unchanged_by_the_upscaler_room() {
         // (LarpCity PR #5691: the margin is a thirty-second now.)
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
-        assert_eq!(f.target(), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 32);
+        assert_eq!(f.target(), EIGHT_GB_BUDGET - (EIGHT_GB_BUDGET / 16).max(TIGHT_MARGIN_LEAST));
     }
 
     #[test]
@@ -1295,11 +1311,12 @@ mod tests {
     #[test]
     fn a_small_cards_target_leaves_a_thirty_second_of_its_budget() {
         let f = |budget: u64| Figures { budget, system: budget, used: 0 };
-        // A 6 GB laptop's budget: 5226 MB, the target 163 MB under it.
-        assert_eq!(f(5226 << 20).target() >> 20, 5226 - 5226 / 32 - 1);
-        // A small budget keeps the least margin.
-        assert_eq!(f(4096 << 20).target(), (4096 - 160) << 20);
-        // A large one a thirty-second.
+        // Tight (< 10 GiB) cards reserve 1/16th of budget (at least 384 MiB)
+        // to absorb dense-city RT/geometry spikes before WDDM eviction.
+        assert_eq!(f(5226 << 20).target(), (5226 - 384) << 20);
+        assert_eq!(f(6502 << 20).target() >> 20, 6502 - 6502 / 16 - 1);
+        assert_eq!(f(4096 << 20).target(), (4096 - 384) << 20);
+        // A large (>= 10 GiB) card keeps a thirty-second.
         assert_eq!(f(16 << 30).target(), (16 << 30) - (512 << 20));
     }
 

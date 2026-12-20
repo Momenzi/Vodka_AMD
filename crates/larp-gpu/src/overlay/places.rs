@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 
 use larp_overlay::settings::{Row, Target};
-use larp_overlay::{Notice, PerfView, Point, SettingsView, Theme};
+use larp_overlay::{CashView, Notice, PerfView, Point, SettingsView, Theme};
 use super::copy::{self, Output, Pool, Prepared};
 use super::fit::{self, Room};
 use crate::host::Host;
@@ -26,6 +26,7 @@ pub(super) const PLACES: [Place; 4] = [Place::Corner, Place::Top, Place::Alert, 
 
 enum Scene {
     Settings(SettingsView),
+    Cash(CashView),
     Perf(PerfView),
     Notice(Notice),
 }
@@ -176,6 +177,7 @@ impl Job {
         let size = self.output.size;
         let fit = match &*self.scene {
             Scene::Settings(_) => fit::settings(size, self.output.percent),
+            Scene::Cash(view) => fit::centered(size, view.size(), self.output.percent),
             Scene::Perf(view) => fit::corner(size, view.size(), self.output.percent, self.output.position),
             Scene::Notice(view) => fit::notice(size, self.room, view),
         };
@@ -185,6 +187,7 @@ impl Job {
         let theme = &theme.for_opacity(self.output.opacity);
         let picture = match &*self.scene {
             Scene::Settings(view) => view.draw_with_opacity(theme, fit.scale, self.output.opacity),
+            Scene::Cash(view) => view.draw_with_opacity(theme, fit.scale, self.output.opacity),
             Scene::Perf(view) => view.draw_with_opacity(theme, fit.scale, self.output.opacity),
             Scene::Notice(view) => view.draw_with_opacity(theme, fit.scale, fit.most, self.output.opacity),
         };
@@ -228,6 +231,10 @@ pub fn show_settings(view: SettingsView) {
     Place::Middle.show(Scene::Settings(view));
 }
 
+pub fn show_cash(view: CashView) {
+    Place::Middle.show(Scene::Cash(view));
+}
+
 /// A drag can retain the transform from its press even as F10 resizes.
 #[derive(Clone, Copy)]
 pub struct SettingsTransform {
@@ -242,7 +249,11 @@ impl SettingsTransform {
 }
 
 pub fn settings_transform() -> Option<SettingsTransform> {
-    let output = Place::Middle.slot().as_ref()?.presented.as_ref()?.output;
+    let presented = Place::Middle.slot().as_ref()?.presented.clone()?;
+    if !matches!(&*presented.scene, Scene::Settings(_)) {
+        return None;
+    }
+    let output = presented.output;
     Some(SettingsTransform { size: output.size, fit: fit::settings(output.size, output.percent)? })
 }
 

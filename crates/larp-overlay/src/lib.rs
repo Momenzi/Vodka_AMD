@@ -11,6 +11,7 @@
 //! Lengths are in design units: pixels of a 1280 x 720 picture.
 
 pub mod canvas;
+pub mod cash;
 pub mod geometry;
 pub mod notice;
 pub mod perf;
@@ -20,6 +21,7 @@ pub mod theme;
 pub mod widgets;
 
 pub use canvas::{Canvas, Picture};
+pub use cash::{CashTone, CashView};
 pub use geometry::{Point, Rect, Size};
 pub use notice::Notice;
 pub use perf::PerfView;

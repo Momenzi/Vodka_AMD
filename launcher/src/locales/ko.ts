@@ -847,7 +847,7 @@ export default {
   "Damage models": "손상 모델",
   "Damage models of vehicles and objects.": "차량과 오브젝트의 파손 변형 모델을 켜거나 끕니다.",
   "Dark screen edges": "화면 가장자리 암부",
-  "Dark volcanic charcoal & orange": "다크 차콜과 오렌지 포인트",
+  "Dark volcanic charcoal & AMD red": "다크 차콜과 AMD 레드 포인트",
   "Darkens corners when aiming or driving fast.": "조준하거나 고속으로 주행할 때 화면 모서리를 어둡게 합니다.",
   "Darkens the corners of the screen.": "화면 모서리를 어둡게 합니다.",
   "Data": "데이터",

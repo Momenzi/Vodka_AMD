@@ -2,13 +2,13 @@
   <img src="docs/screenshots/vodka-amd-banner.jpg" alt="VODKA_AMD — RDNA 2 · DirectX 12 · FSR 3.1" width="100%" />
 </p>
 
-# Vodka_AMD — Experimental AMD RDNA 2 Fork of VODKA (`v0.8.1-amd.1`)
+# Vodka_AMD — Experimental AMD RDNA 2 Fork of VODKA (`v0.8.1-amd.2`)
 
-> **⚠️ Experimental / Single-Rig Tested Notice**
+> **⚠️ Experimental / Community-Tested AMD RDNA 2 Fork**
 >
-> This fork rebases **Vodka_AMD** onto **VODKA v0.8.1** (by **skuza**) and adds dedicated **AMD RDNA 2 stability, 8 GB VRAM heap isolation & RT compaction, CPU prep, texture-streaming, and custom red overlay optimizations**.
+> This fork rebases **Vodka_AMD** onto **VODKA v0.8.1** (by **skuza**) and adds dedicated **AMD RDNA 2 stability, 8 GB VRAM heap isolation & RT compaction, CPU prep, texture-streaming, custom red overlay, built-in F1 Cash Mod Menu, and a dedicated `VODKA - AMD` Launcher (`vodka-launcher.exe`)** wired directly to `Momenzi/Vodka_AMD`.
 >
-> **Important:** So far this build has **only been tested on my personal PC** (specs below). Other AMD GPUs (RX 6000 / 7000 / 9000 series), driver versions, Windows builds, and presets (such as `--console series-x`) have **not** been tested yet — your mileage may vary. Feedback, logs, and PRs from other AMD setups are welcome!
+> **Important:** Primarily developed and tested on my **AMD Radeon RX 6600 XT (8 GB, RDNA 2)** (plus community verification on **RX 6600 8 GB non-XT** with 2.5+ hour zero-crash sessions). Other AMD GPUs (RX 6000 / 7000 / 9000 series), driver versions, and presets (such as `--console series-x`) may still behave differently — feedback, `vram-observed.json`, and launcher logs are welcome via [GitHub Issues](https://github.com/Momenzi/Vodka_AMD/issues)!
 >
 > **This repository and its release ZIP contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own copy of the Xbox Series title.
 
@@ -55,6 +55,18 @@
 
 *(Generated directly from a real 116-minute continuous gameplay log via [`scripts/telemetry-chart.ps1`](scripts/telemetry-chart.ps1): `1,203` 5-second windows, `29.6 / 30.2 FPS` avg/median, `51.4% ≥ 30 FPS`, `5.95 GB` avg VRAM, `4.73 ms` avg CPU prep, `0` crashes.)*
 
+## What's New in `v0.8.1-amd.2`
+
+1. **Dedicated `VODKA - AMD · by Momenzi` Desktop Launcher (`vodka-launcher.exe`):**
+   - Full GUI launcher themed in Radeon Red (`#E11D25`), paired by build stamp with `vodka.exe`, and wired exclusively to **`Momenzi/Vodka_AMD`** for one-click GitHub Releases updates, version rollback (`v0.8.1-amd.*`), automatic session log capture (`launcher.log` + live Logs tab), diagnostics export, and direct GitHub Issue reporting.
+   - Automatically verifies runtimes (`D3D12`, `FSR`, `SDL3`), shader packs (`shader-replace/`), and saves backups without touching upstream mirrors.
+2. **8 GB Dense-City VRAM Overflow & RT Compaction Pressure Storm Fixes (`pager.rs`, `cardmem.rs`, `rt.rs`):**
+   - **Lowered `< 10 GiB` auto streaming target (`pager.rs`):** changed 8 GB GPU auto streaming pool from `avail / 2` (cap `3,600 MiB`) to `(avail * 3) / 8` (cap `2,800 MiB`), trimming `450–650 MB` of Geometry + Streamed VRAM in dense city blocks before WDDM starts evicting buffers over PCIe.
+   - **Wider proactive 8 GB VRAM headroom (`cardmem.rs`):** increased tight-GPU safety margin to `(budget / 16).max(384 MiB)` and `NEAR_BUDGET_MARGIN` from `96 MiB` → `224 MiB` so far/near texture eviction kicks in well ahead of the `6.4–6.5 GB` DXGI cliff.
+   - **Eliminated concurrent RT BLAS compaction thrashing (`rt.rs`):** added non-blocking `COMPACT_SERIALIZE.try_lock()` serialization in `compact_prebuilt()`, capped per-frame compaction budgets on `< 10 GiB` GPUs (`48`/`64` BLASes, `32/48/16 MiB/frame`), and increased `!rehydrate` `TITLE_BUILD_COMPACT_DELAY` (`8 → 60` frames), fixing the `compactions_abandoned` storm that previously dropped dense-city sessions to `10–11 FPS`.
+3. **Built-In `F1` Cash Mod Menu (`larp-overlay`, `larp-hle`, `larp-gpu`):**
+   - Press **`F1`** in-game to open a lightweight AMD-red cash menu (`Add` / `Remove` custom dollar amounts or quick presets `$100`–`$10,000`), backed by live retail 1.0.2.1 (`b99f876b`) prologue verification and MSVC SEH-guarded wallet read/write helpers with native HUD cash notifications.
+
 ## What's New in `v0.8.1-amd.1`
 
 1. **Rebased onto VODKA `v0.8.1` (full upstream + all 196 rebuilt `shader-replace` DXIL shaders):**
@@ -71,8 +83,14 @@
 4. **Preserved AMD RDNA 2 & Streaming Fixes:**
    - **64 KiB tiled `AliasPool`** (`LARP_ALIAS_TILED=1` default on native Windows AMD), **periodic empty-block D3D12MA/heap VRAM trim (`LARP_HEAP_TRIM`)**, **zero-overhead auto hardware DRED (`hw`, no per-object `SetName`)**, `fold_barriers = false`, `async_compute_default = false`, default-ON `LARP_CBV_SCRATCH_REUSE`, 4 `BELOW_NORMAL` DirectStorage burst workers on 6C/12T 32 GB+, expanded 12-shader `BAKE_PIXEL_SHADERS`, `written_too` (`coherent_views`), Darner `first_thread_init`, and optional `LARP_NO_RT=1`.
 
-## Recommended Settings & Launch Command (RX 6600 XT 8 GB)
+## Quick Start (Launcher or CLI — RX 6600 XT / 8 GB RDNA 2)
 
+### Option A: `VODKA - AMD` Launcher (Recommended)
+1. Extract the full **`vodka-win64.zip`** release archive into one folder (e.g. `G:\VODKA-AMD\`). Keep `vodka-launcher.exe`, `vodka.exe`, and the `shader-replace/` folder together.
+2. Run **`vodka-launcher.exe`**, select your game folder (`game_scarlett_master.exe`), install recommended runtimes (`D3D12`, `FSR`, `SDL3`) in **System → Runtimes**, and click **Play**.
+3. The launcher automatically records session logs (accessible in **System → Logs**), checks `Momenzi/Vodka_AMD` for new `v0.8.1-amd.*` updates, and lets you configure graphics/controls without editing `.ini` files by hand.
+
+### Option B: Direct PowerShell CLI
 1. Download required runtimes (no NVIDIA SDKs needed):
    ```powershell
    .\scripts\get-runtimes.ps1 -Components D3D12,FSR,SDL3
