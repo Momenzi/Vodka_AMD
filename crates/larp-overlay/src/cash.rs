@@ -37,7 +37,7 @@ impl Default for CashView {
             wallet: None,
             digits: "100".into(),
             subtract: false,
-            status: "Unesi iznos (0-9) i pritisni Enter".into(),
+            status: "Type amount (0-9) and press Enter".into(),
             status_tone: CashTone::Muted,
         }
     }
@@ -106,7 +106,7 @@ impl CashView {
         // Current Wallet balance row.
         let label_style = TextStyle::new(Face::SemiBold, 14.0);
         let balance_style = TextStyle::new(Face::Bold, 20.0);
-        left(&mut canvas, pad, 76.0, "Trenutni Wallet", label_style, t.muted);
+        left(&mut canvas, pad, 76.0, "Current Wallet", label_style, t.muted);
         let wallet_text = match self.wallet {
             Some(v) => format_dollars(v),
             None => "--".into(),
@@ -124,16 +124,16 @@ impl CashView {
         let cy = box_rect.center().y;
 
         let (sign_str, sign_col, mode_str) = if self.subtract {
-            ("-", t.danger, "ODUZMI")
+            ("-", t.danger, "REMOVE")
         } else {
-            ("+", t.ok, "DODAJ")
+            ("+", t.ok, "ADD")
         };
         let x_dollar = left(&mut canvas, box_rect.x + 14.0, cy, sign_str, sign_style, sign_col) + 4.0;
         let x_val = left(&mut canvas, x_dollar, cy, "$", sign_style, t.accent) + 4.0;
 
         if self.digits.is_empty() {
             let placeholder = TextStyle::new(Face::Regular, 18.0);
-            left(&mut canvas, x_val, cy, "Unesi iznos...", placeholder, t.subtle);
+            left(&mut canvas, x_val, cy, "Enter amount...", placeholder, t.subtle);
         } else {
             let shown = format!("{}_", format_digits_display(&self.digits));
             let avail = (box_rect.right() - x_val - 74.0).max(20.0);
@@ -181,10 +181,10 @@ impl CashView {
 
         // Footer key hints.
         let hints = [
-            KeyHint { keys: vec!["0-9".into()], action: "Iznos".into() },
-            KeyHint { keys: vec!["Enter".into()], action: "Potvrdi".into() },
+            KeyHint { keys: vec!["0-9".into()], action: "Amount".into() },
+            KeyHint { keys: vec!["Enter".into()], action: "Apply".into() },
             KeyHint { keys: vec!["-".into()], action: "+/-".into() },
-            KeyHint { keys: vec!["Esc".into()], action: "Zatvori".into() },
+            KeyHint { keys: vec!["Esc".into()], action: "Close".into() },
         ];
         let mut hx = pad;
         let hy = 264.0;
@@ -208,7 +208,7 @@ mod tests {
             wallet: Some(246),
             digits: "100".into(),
             subtract: false,
-            status: "+$100 dodano! (Wallet: $246)".into(),
+            status: "+$100 added! (Wallet: $246)".into(),
             status_tone: CashTone::Ok,
         };
         let pic = view.draw(&theme, 1.0);

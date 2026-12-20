@@ -86,7 +86,7 @@ impl Default for MenuState {
             wallet: None,
             digits: "100".into(),
             subtract: false,
-            status: "Unesi iznos (0-9) i pritisni Enter".into(),
+            status: "Type amount (0-9) and press Enter".into(),
             status_tone: CashTone::Muted,
             prev_keys: [0; 4],
             prev_pad: 0,
@@ -261,7 +261,7 @@ pub fn poll_input(vks: &[u8], pad_bits: u8) -> InputOutcome {
                 if m.digits.is_empty() {
                     m.digits = "100".into();
                 }
-                m.status = "Unesi iznos (0-9) i pritisni Enter".into();
+                m.status = "Type amount (0-9) and press Enter".into();
                 m.status_tone = CashTone::Muted;
                 REFRESH_WALLET.store(true, Ordering::Release);
                 HAS_WORK.store(true, Ordering::Release);
@@ -364,12 +364,12 @@ pub fn poll_input(vks: &[u8], pad_bits: u8) -> InputOutcome {
                     let delta = if m.subtract { -amount } else { amount };
                     PENDING_DELTA.store(delta, Ordering::Release);
                     HAS_WORK.store(true, Ordering::Release);
-                    m.status = format!("Saljem transakciju ({})...", format_dollars(delta));
+                    m.status = format!("Applying transaction ({})...", format_dollars(delta));
                     m.status_tone = CashTone::Muted;
                     dirty = true;
                 }
                 _ => {
-                    m.status = "Unesi iznos veci od $0".into();
+                    m.status = "Enter an amount greater than $0".into();
                     m.status_tone = CashTone::Warn;
                     dirty = true;
                 }
@@ -399,7 +399,7 @@ pub fn tick_on_game_thread() {
 
     let Some(fns) = CASH_FNS.get() else {
         with_menu(|m| {
-            m.status = "Cash hook nije dostupan za ovaj build".into();
+            m.status = "Cash hook unavailable for this build".into();
             m.status_tone = CashTone::Danger;
             m.push_overlay();
         });
@@ -419,9 +419,9 @@ pub fn tick_on_game_thread() {
                     "cash mod menu: wallet transaction succeeded"
                 );
                 let msg = if delta > 0 {
-                    format!("+{} dodano! (Wallet: {})", format_dollars(delta), format_dollars(wallet_after))
+                    format!("+{} added! (Wallet: {})", format_dollars(delta), format_dollars(wallet_after))
                 } else {
-                    format!("{} oduzeto! (Wallet: {})", format_dollars(delta), format_dollars(wallet_after))
+                    format!("{} removed! (Wallet: {})", format_dollars(delta), format_dollars(wallet_after))
                 };
                 with_menu(|m| {
                     m.wallet = Some(wallet_after);
@@ -435,17 +435,17 @@ pub fn tick_on_game_thread() {
                 tracing::warn!(delta, ?status, ?current_wallet, "cash mod menu: transaction failed");
                 let (msg, tone) = match status {
                     CashStatus::NoInventory | CashStatus::NotReady | CashStatus::NoQuery => {
-                        ("Ucitaj igru (3D svijet) pa pokusaj ponovo".into(), CashTone::Warn)
+                        ("Load into the 3D world and try again".into(), CashTone::Warn)
                     }
                     CashStatus::Rejected => (
-                        "Odbijeno — provjeri wallet limit ili trenutno stanje".into(),
+                        "Rejected - check wallet limit or balance".into(),
                         CashTone::Warn,
                     ),
                     CashStatus::Faulted => {
-                        ("Greska pri transakciji (SEH zasticeno)".into(), CashTone::Danger)
+                        ("Transaction error (SEH protected)".into(), CashTone::Danger)
                     }
                     CashStatus::InvalidArg | CashStatus::Ok => {
-                        ("Neispravan iznos".into(), CashTone::Danger)
+                        ("Invalid amount".into(), CashTone::Danger)
                     }
                 };
                 with_menu(|m| {
@@ -466,13 +466,13 @@ pub fn tick_on_game_thread() {
                 Ok(w) => {
                     m.wallet = Some(w);
                     if m.status_tone == CashTone::Warn {
-                        m.status = "Unesi iznos (0-9) i pritisni Enter".into();
+                        m.status = "Type amount (0-9) and press Enter".into();
                         m.status_tone = CashTone::Muted;
                     }
                 }
                 Err(CashStatus::NoInventory | CashStatus::NotReady) => {
                     m.wallet = None;
-                    m.status = "Ucitaj igru (3D svijet) da dodas novac".into();
+                    m.status = "Load into the 3D world to edit cash".into();
                     m.status_tone = CashTone::Warn;
                 }
                 Err(_) => {}

@@ -2,7 +2,7 @@
   <img src="docs/screenshots/vodka-amd-banner.jpg" alt="VODKA_AMD — RDNA 2 · DirectX 12 · FSR 3.1" width="100%" />
 </p>
 
-# Vodka_AMD — Experimental AMD RDNA 2 Fork of VODKA (`v0.8.1-amd.2`)
+# Vodka_AMD — Experimental AMD RDNA 2 Fork of VODKA (`v0.8.1-amd.3`)
 
 > **⚠️ Experimental / Community-Tested AMD RDNA 2 Fork**
 >
@@ -54,6 +54,10 @@
 </p>
 
 *(Generated directly from a real 116-minute continuous gameplay log via [`scripts/telemetry-chart.ps1`](scripts/telemetry-chart.ps1): `1,203` 5-second windows, `29.6 / 30.2 FPS` avg/median, `51.4% ≥ 30 FPS`, `5.95 GB` avg VRAM, `4.73 ms` avg CPU prep, `0` crashes.)*
+
+## What's New in `v0.8.1-amd.3`
+
+- **English F1 Cash Mod Menu:** Translated all in-game F1 Cash Mod Menu UI labels, mode badges (`ADD` / `REMOVE`), status messages, and key hints (`Amount`, `Apply`, `+/-`, `Close`) to English.
 
 ## What's New in `v0.8.1-amd.2`
 

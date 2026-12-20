@@ -311,7 +311,8 @@ mod tests {
         assert!(is_newer("0.8.1-amd.2", "0.8.1-amd.10"));
         assert!(!is_newer("0.8.1-amd.2", "0.8.1-amd.2"));
         assert!(rollback_version("v0.8.1-amd.1").is_ok());
-        assert!(rollback_version("v0.8.1-amd.2").is_err());
+        assert!(rollback_version("v0.8.1-amd.2").is_ok());
+        assert!(rollback_version("v0.8.1-amd.3").is_err());
     }
 
     #[test]

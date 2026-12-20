@@ -2003,7 +2003,7 @@ dependencies = [
 
 [[package]]
 name = "larp-launcher"
-version = "0.8.1-amd.2"
+version = "0.8.1-amd.3"
 dependencies = [
  "anyhow",
  "quick-xml",
