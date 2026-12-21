@@ -73,8 +73,12 @@ enum PreloadNoDepthMode {
     Off,
 }
 
-fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDepthMode {
-    let default = if on_wine {
+fn parse_preload_no_depth_mode(
+    val: Option<&str>,
+    on_wine: bool,
+    tight_vram: bool,
+) -> PreloadNoDepthMode {
+    let default = if on_wine || tight_vram {
         PreloadNoDepthMode::Drawn
     } else {
         PreloadNoDepthMode::Auto
@@ -104,12 +108,24 @@ fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDep
     }
 }
 
+fn tight_vram_for_preload() -> bool {
+    crate::host::host().is_some_and(|h| {
+        let dedicated = h.adapter_memory();
+        dedicated != 0 && dedicated < (10 << 30)
+    })
+}
+
 fn preload_no_depth_mode() -> PreloadNoDepthMode {
     static MODE: OnceLock<PreloadNoDepthMode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let env = std::env::var("LARP_PRELOAD_NO_DEPTH").ok();
-        let mode = parse_preload_no_depth_mode(env.as_deref(), crate::host::on_wine());
-        tracing::info!(?mode, "pipelines: graphics_no_depth startup preload mode");
+        let tight_vram = tight_vram_for_preload();
+        let mode = parse_preload_no_depth_mode(env.as_deref(), crate::host::on_wine(), tight_vram);
+        tracing::info!(
+            ?mode,
+            tight_vram,
+            "pipelines: graphics_no_depth startup preload mode"
+        );
         mode
     })
 }
@@ -5534,14 +5550,16 @@ mod tests {
 
     #[test]
     fn preload_no_depth_mode_parsing_and_ram_floors() {
-        assert_eq!(parse_preload_no_depth_mode(None, false), PreloadNoDepthMode::Auto);
-        assert_eq!(parse_preload_no_depth_mode(None, true), PreloadNoDepthMode::Drawn);
-        assert_eq!(parse_preload_no_depth_mode(Some("all"), true), PreloadNoDepthMode::All);
-        assert_eq!(parse_preload_no_depth_mode(Some("force"), false), PreloadNoDepthMode::Force);
-        assert_eq!(parse_preload_no_depth_mode(Some("shadows"), false), PreloadNoDepthMode::Auto);
-        assert_eq!(parse_preload_no_depth_mode(Some("drawn"), false), PreloadNoDepthMode::Drawn);
-        assert_eq!(parse_preload_no_depth_mode(Some("0"), false), PreloadNoDepthMode::Off);
-        assert_eq!(parse_preload_no_depth_mode(Some("off"), false), PreloadNoDepthMode::Off);
+        assert_eq!(parse_preload_no_depth_mode(None, false, false), PreloadNoDepthMode::Auto);
+        assert_eq!(parse_preload_no_depth_mode(None, false, true), PreloadNoDepthMode::Drawn);
+        assert_eq!(parse_preload_no_depth_mode(None, true, false), PreloadNoDepthMode::Drawn);
+        assert_eq!(parse_preload_no_depth_mode(Some("auto"), false, true), PreloadNoDepthMode::Auto);
+        assert_eq!(parse_preload_no_depth_mode(Some("all"), true, true), PreloadNoDepthMode::All);
+        assert_eq!(parse_preload_no_depth_mode(Some("force"), false, false), PreloadNoDepthMode::Force);
+        assert_eq!(parse_preload_no_depth_mode(Some("shadows"), false, false), PreloadNoDepthMode::Auto);
+        assert_eq!(parse_preload_no_depth_mode(Some("drawn"), false, false), PreloadNoDepthMode::Drawn);
+        assert_eq!(parse_preload_no_depth_mode(Some("0"), false, false), PreloadNoDepthMode::Off);
+        assert_eq!(parse_preload_no_depth_mode(Some("off"), false, false), PreloadNoDepthMode::Off);
 
         // Auto preloads drawn and rts=0 shadow casters, skipping unseen non-shadow and graphics_depth.
         assert_eq!(preload_floor_for(PreloadNoDepthMode::Auto, TIER_NONE), None);

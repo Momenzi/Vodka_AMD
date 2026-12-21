@@ -2,7 +2,7 @@
   <img src="docs/screenshots/vodka-amd-banner.jpg" alt="VODKA_AMD — RDNA 2 · DirectX 12 · FSR 3.1" width="100%" />
 </p>
 
-# Vodka_AMD — Experimental AMD RDNA 2 Fork of VODKA (`v0.8.1-amd.3`)
+# Vodka_AMD — Experimental AMD RDNA 2 Fork of VODKA (`v0.8.1-amd.4`)
 
 > **⚠️ Experimental / Community-Tested AMD RDNA 2 Fork**
 >
@@ -54,6 +54,11 @@
 </p>
 
 *(Generated directly from a real 116-minute continuous gameplay log via [`scripts/telemetry-chart.ps1`](scripts/telemetry-chart.ps1): `1,203` 5-second windows, `29.6 / 30.2 FPS` avg/median, `51.4% ≥ 30 FPS`, `5.95 GB` avg VRAM, `4.73 ms` avg CPU prep, `0` crashes.)*
+
+## What's New in `v0.8.1-amd.4`
+
+- **Auto `< 10 GiB` `PreloadNoDepthMode::Drawn` default (`pipeline/make.rs`):** 8 GB GPUs now automatically default to `PreloadNoDepthMode::Drawn` even when launched via `vodka-launcher.exe` (no manual `LARP_PRELOAD_NO_DEPTH=drawn` env var needed), cutting resident PSOs from **`~23,576` → `~8,730`** (`-300 to -400 MB` VRAM, ~3× faster startup, eliminating the launcher-only WDDM spillover cliff that locked sessions at 12 FPS).
+- **Retuned 8 GB VRAM pressure thresholds (`cardmem.rs`):** Adjusted `< 10 GiB` target margin from `budget / 16` (`384 MiB` min) to **`(budget / 24).max(224 MiB)`** (`~6.15–6.20 GB` target on a `6.4 GB` Windows budget) and `NEAR_BUDGET_MARGIN` from `224 MiB` → **`128 MiB`**, stopping false `VRAM is full` / `level = 3` background mip-relocation thrashing (`17,000+` moves) at `6.0–6.1 GB` and improving CPU headroom & `1% low` stability toward steady 30+ FPS.
 
 ## What's New in `v0.8.1-amd.3`
 
