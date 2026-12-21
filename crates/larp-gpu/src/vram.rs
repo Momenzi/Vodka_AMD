@@ -34,6 +34,7 @@ pub(crate) struct Model {
     warp: i64,
     warp_with_fg: i64,
     warp_rate: f64,
+    stream_numerator: i64,
     stream_divisor: i64,
     stream_cap_mib: i64,
     stream_wine_divisor: i64,
@@ -199,12 +200,12 @@ impl Model {
         if available <= 0.0 || (!adapter.nvidia_wine && physical >= self.split as f64) {
             return (if x { self.stream_x } else { self.stream_s }) as f64;
         }
-        let (divisor, cap) = if adapter.nvidia_wine {
-            (self.stream_wine_divisor, self.stream_wine_cap_mib)
+        let (numerator, divisor, cap) = if adapter.nvidia_wine {
+            (1, self.stream_wine_divisor, self.stream_wine_cap_mib)
         } else {
-            (self.stream_divisor, self.stream_cap_mib)
+            (self.stream_numerator, self.stream_divisor, self.stream_cap_mib)
         };
-        ((available * 16.0 / divisor as f64).floor() / 16.0).min(cap as f64)
+        ((available * numerator as f64 * 16.0 / divisor as f64).floor() / 16.0).min(cap as f64)
     }
 
     pub fn costs(&self, s: &Settings, budget: i64, adapter: Adapter) -> Costs {
@@ -352,13 +353,13 @@ mod tests {
     #[test]
     fn manual_streaming_cost_is_relative_to_the_pager_target() {
         for (gb, budget, nvidia_wine, stream_budget, delta) in [
-            (8, 7200, false, 3600, 0),
-            (8, 7600, false, 3600, 0),
-            (8, 6800, false, 3400, 0),
-            (8, 6801, false, 3405, 1),
+            (8, 7200, false, 3600, 270),
+            (8, 7600, false, 2800, 0),
+            (8, 6800, false, 3400, 255),
+            (8, 6801, false, 2555, 1),
             (10, 7200, false, 3977, 0),
             (12, 7200, false, 3600, -113),
-            (0, 7200, false, 3600, 0),
+            (0, 7200, false, 2700, 0),
             (0, 11000, false, 3977, 0),
             (8, 7200, true, 2400, 0),
             (8, 7200, true, 3600, 360),

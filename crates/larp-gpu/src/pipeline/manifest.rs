@@ -318,6 +318,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_FOLD_BARRIERS",
     "LARP_HEAP_TRIM",
     "LARP_RT_GLOBAL_BARRIERS",
+    "LARP_RESIDENCY_ALIAS_POOL",
+    "LARP_RESIDENCY_HOT_HEAPS",
+    "LARP_RESIDENCY_RECOVERY",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];

@@ -1792,6 +1792,22 @@ fn input(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
 
 /// As [`input`], the host copy itself (for [`crate::fsr`]).
 pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
+    input_resource_with_alias(list, resource).0
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum InputAlias {
+    Direct,
+    Ready,
+    Failed,
+}
+
+/// Return the placed-view classification from the same lookup that supplies
+/// the copy source. The producer's layout does not apply to this view.
+pub(crate) fn input_resource_with_alias<'a>(
+    list: &crate::host::HostList,
+    resource: This,
+) -> (Option<&'a ID3D12Resource>, InputAlias) {
     resolved_input(list, resource, crate::resource::alias_of(resource))
 }
 
@@ -1799,23 +1815,25 @@ fn resolved_input<'a>(
     list: &crate::host::HostList,
     resource: This,
     source: Option<This>,
-) -> Option<&'a ID3D12Resource> {
+) -> (Option<&'a ID3D12Resource>, InputAlias) {
     const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     if resource.is_null() {
-        return None;
+        return (None, InputAlias::Direct);
     }
-    let aliased = source.is_some_and(|source| crate::texture::alias(list, resource, source));
+    let alias = match source {
+        None => InputAlias::Direct,
+        Some(from) if crate::texture::alias(list, resource, from) => InputAlias::Ready,
+        Some(_) => InputAlias::Failed,
+    };
     #[cfg(feature = "diagnostics")]
-    if !aliased
+    if alias != InputAlias::Ready
         && let Some(t) = crate::resource::host_resource(resource)
         && crate::texture::title_written(t)
     {
         crate::texture::used(resource);
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = aliased;
     crate::list::uses(list, resource, NON_PIXEL_SHADER_RESOURCE);
-    crate::resource::host_resource(resource)
+    (crate::resource::host_resource(resource), alias)
 }
 
 /// The output's host copy: the title hands its upscaler an output in the
@@ -2065,7 +2083,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             mask_state,
             mask_alias.is_some(),
             |from, to| crate::barriers::title_transition(list, title_mask as usize, u32::MAX, from, to),
-            || resolved_input(list, title_mask, mask_alias).map(ID3D12Resource::as_raw),
+            || resolved_input(list, title_mask, mask_alias).0.map(ID3D12Resource::as_raw),
         );
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);

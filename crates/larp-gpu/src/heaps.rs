@@ -84,6 +84,28 @@ pub(crate) const FIXED_TILE_HEAP: u64 = 4 << 20;
 /// kept apart from `4 MiB` `CardTilesFixed` heaps so a single surviving 64 KiB chunk
 /// cannot pin 3.94 MiB of free space beside 1–2 MiB position/slab chunks.
 const SMALL_TILE_HEAP: u64 = 1 << 20;
+const COMPACT_RT_HEAP: u64 = 512 << 10;
+
+// The routing cutoff stays at 1 MiB. Only a single 64 KiB RT tile may
+// use the smaller backing, never a larger chunk sharing the same kind.
+fn rt_tile_heap_size(raw: Option<&str>, dedicated: u64) -> u64 {
+    if raw.map(str::trim) == Some("512") && dedicated != 0 && dedicated < SMALL_CARD {
+        COMPACT_RT_HEAP
+    } else {
+        SMALL_TILE_HEAP
+    }
+}
+
+fn rt_tile_heap() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let Ok(raw) = std::env::var("LARP_RT_SMALL_HEAP_KIB") else { return SMALL_TILE_HEAP };
+        let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
+        let size = rt_tile_heap_size(Some(&raw), dedicated);
+        tracing::info!(kib = size >> 10, "single RT tile heap size (LARP_RT_SMALL_HEAP_KIB)");
+        size
+    })
+}
 
 /// Use the effective budget, falling back to dedicated memory when the
 /// system reports no figures. Latched with the chunk size in pieces.
@@ -124,7 +146,7 @@ pub(crate) enum Kind {
     /// world-load RT bursts empty and release whole 32 MiB heaps immediately
     /// instead of stranding ~350–400 MB of pinned `placed_card_free_mb`.
     CardTransient = 6,
-    /// Small (`< 1 MiB`, e.g. 64 KiB) RT structure block chunks in `1 MiB` heaps
+    /// Small (`< 1 MiB`) RT chunks in 1 MiB heaps (optionally 512 KiB for single tiles)
     /// apart from `4 MiB` `CardTilesFixed` heaps to curb fragmentation.
     CardTilesSmall = 7,
 }
@@ -241,7 +263,7 @@ impl Kind {
 
 struct Heap<H = ID3D12Heap> {
     heap: H,
-    /// Its size ([`heap_size_of`] its kind).
+    /// Actual backing size, including the single-tile RT override.
     size: u64,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
@@ -294,11 +316,14 @@ impl<H> Heap<H> {
 
 // Prefer the fullest heap that fits, retaining the first on ties. Once
 // a candidate fits, skip free-list scans that cannot improve on it.
-fn fullest_fit<H>(heaps: &[Option<Heap<H>>], len: u64) -> Option<(usize, u64, u64)> {
+fn fullest_fit<H>(heaps: &[Option<Heap<H>>], len: u64, required_size: Option<u64>) -> Option<(usize, u64, u64)> {
     let mut best = None;
     let mut least_free = u64::MAX;
     for (i, heap) in heaps.iter().enumerate() {
         let Some(h) = heap else { continue };
+        if required_size.is_some_and(|size| h.size != size) {
+            continue;
+        }
         if best.is_some() && h.free_bytes >= least_free {
             continue;
         }
@@ -368,6 +393,25 @@ fn free_mb<H>(heaps: &[Option<Heap<H>>]) -> u64 {
 /// kind from the summary instead of waiting for allocations on the frame thread.
 pub(crate) fn card_free_mb() -> [Option<u64>; 5] {
     CARD_KINDS.map(|kind| POOLS[kind as usize].try_lock().ok().map(|p| free_mb(&p.heaps)))
+}
+
+/// Clone live card-resident `ID3D12Heap` handles across `CARD_KINDS` without
+/// blocking allocation threads, split into `(high, normal)` priority tiers for
+/// post-spill WDDM residency re-promotion.
+pub(crate) fn live_card_heaps() -> (Vec<ID3D12Heap>, Vec<ID3D12Heap>) {
+    let mut high = Vec::new();
+    let mut normal = Vec::new();
+    for kind in CARD_KINDS {
+        if let Ok(pool) = POOLS[kind as usize].try_lock() {
+            let target = if matches!(kind, Kind::Card | Kind::CardTransient) {
+                &mut high
+            } else {
+                &mut normal
+            };
+            target.extend(pool.heaps.iter().flatten().map(|h| h.heap.clone()));
+        }
+    }
+    (high, normal)
 }
 
 // Adapted from iPixzl/larp's upload burst handling. Keep VODKA's
@@ -444,7 +488,7 @@ fn request_growth(device: &ID3D12Device) {
                 let Some(_growth) = UPLOAD_GROWTH.begin(UPLOAD_WAIT) else { continue };
                 let needed = needs_room(&pool(Kind::Upload));
                 if needed {
-                    let _ = grow(&device, Kind::Upload, 0);
+                    let _ = grow(&device, Kind::Upload, 0, heap_size_of(Kind::Upload));
                 }
             }
         };
@@ -596,12 +640,13 @@ fn retire_heaps(heaps: Vec<(Kind, Heap)>) {
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
 /// releases it before. Only misses serialize, and only within the same kind.
 #[track_caller]
-fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+fn take(device: &ID3D12Device, kind: Kind, len: u64, usage: crate::hostmem::Pool) -> Option<(ID3D12Heap, usize, u64)> {
     let one = crate::perf_flags::heap_grow_one();
+    let required_size = small_tile_size(kind, usage, len, rt_tile_heap);
     // Some(None) is a refusal, not a request for more space.
     let available = || {
         let mut pool = pool(kind);
-        if let Some((i, at, n)) = fullest_fit(&pool.heaps, len)
+        if let Some((i, at, n)) = fullest_fit(&pool.heaps, len, required_size)
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.cut(at, n, len);
@@ -615,8 +660,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         (pool.growth != Growth::Ready && !pool.growth.allowed(crate::host::now_ms())).then_some(None)
     };
     let make = || {
-        let made = grow(device, kind, len)?;
-        let ahead = one && kind == Kind::Upload && heap_size_of(kind) - len < 2 * MOST;
+        let size = required_size.unwrap_or_else(|| heap_size_of(kind));
+        let made = grow(device, kind, len, size)?;
+        let ahead = one && kind == Kind::Upload && size - len < 2 * MOST;
         Some((made, ahead))
     };
     let (piece, ahead) = take_or_grow(kind, one, available, make)?;
@@ -654,8 +700,7 @@ fn heap_name(kind: Kind, size: u64) -> String {
 
 // A zero reservation installs a whole spare. Failure to make a speculative
 // heap must never blacklist normal allocations.
-fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    let size = heap_size_of(kind);
+fn grow(device: &ID3D12Device, kind: Kind, len: u64, size: u64) -> Option<(ID3D12Heap, usize, u64)> {
     let free_bytes = size.checked_sub(len)?;
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
@@ -700,6 +745,11 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::made::at("heap of placed buffers", size);
     crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::host::name(&heap, || heap_name(kind, size));
+    // Pin only small hot per-frame heaps (Bind / transient) at HIGH so large
+    // Geometry / RT tile pools do not squeeze committed render textures out of VRAM.
+    if matches!(kind, Kind::Card | Kind::CardTransient) {
+        crate::residency::pin_hot_heap(device, &heap);
+    }
     let mut free = BTreeMap::new();
     if free_bytes > 0 {
         free.insert(len, free_bytes);
@@ -953,9 +1003,67 @@ mod tests {
             None, heap(&[(0, 48)]), heap(&[(0, 8), (16, 8)]),
             heap(&[(0, 8), (24, 16)]), heap(&[(0, 24)]), heap(&[(32, 16)]),
         ];
-        assert_eq!(fullest_fit(&heaps[..5], 16), Some((3, 24, 16)));
-        assert_eq!(fullest_fit(&heaps, 16), Some((5, 32, 16)));
-        assert_eq!(fullest_fit(&heaps, 49), None);
+        assert_eq!(fullest_fit(&heaps[..5], 16, None), Some((3, 24, 16)));
+        assert_eq!(fullest_fit(&heaps, 16, None), Some((5, 32, 16)));
+        assert_eq!(fullest_fit(&heaps, 49, None), None);
+    }
+
+    #[test]
+    fn compact_rt_tile_heaps_require_opt_in_and_known_small_adapter() {
+        for raw in [None, Some(""), Some("0"), Some("1024"), Some("512KB")] {
+            assert_eq!(rt_tile_heap_size(raw, 8 << 30), SMALL_TILE_HEAP);
+        }
+        for dedicated in [0, SMALL_CARD, 12 << 30, 24 << 30] {
+            assert_eq!(rt_tile_heap_size(Some("512"), dedicated), SMALL_TILE_HEAP);
+        }
+        assert_eq!(rt_tile_heap_size(Some(" 512 "), 8 << 30), 8 * STEP);
+        assert_eq!(rt_tile_heap_size(Some("512"), SMALL_CARD - 1), COMPACT_RT_HEAP);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated D3D12 process for the RT tile pools"]
+    fn rt_heap_sizes_and_reuse_on_device() {
+        let host = crate::host::host().expect("hardware adapter");
+        let raw = std::env::var("LARP_RT_SMALL_HEAP_KIB").ok();
+        let expected = rt_tile_heap_size(raw.as_deref(), host.adapter_memory());
+        let make = |len| tiles(&host.device, Kind::Card, crate::hostmem::Pool::RayTracing, len).unwrap();
+        let first = make(STEP);
+        let second = make(2 * STEP);
+        // SAFETY: both placements retain their respective heaps.
+        unsafe {
+            assert_eq!(first.heap().GetDesc().SizeInBytes, expected);
+            assert_eq!(second.heap().GetDesc().SizeInBytes, SMALL_TILE_HEAP);
+        }
+        eprintln!("dedicated={} MiB, single tile heap={} KiB", host.adapter_memory() >> 20, expected >> 10);
+        let id = first.heap().clone();
+        let offset = first.at();
+        drop(first);
+        let reused = make(STEP);
+        assert_eq!(reused.heap(), &id);
+        assert_eq!(reused.at(), offset);
+        assert_eq!(second.kind, Kind::CardTilesSmall);
+    }
+
+    #[test]
+    fn single_rt_tiles_keep_distinct_heap_sizes_on_reuse() {
+        use crate::hostmem::Pool::{AliasPool, RayTracing};
+        let size = |kind, usage, len| small_tile_size(kind, usage, len, || COMPACT_RT_HEAP);
+        assert_eq!(size(Kind::CardTilesSmall, RayTracing, STEP), Some(COMPACT_RT_HEAP));
+        assert_eq!(size(Kind::CardTilesSmall, AliasPool, STEP), Some(SMALL_TILE_HEAP));
+        assert_eq!(size(Kind::CardTilesFixed, RayTracing, STEP), None);
+        assert_eq!(size(Kind::Card, AliasPool, STEP), None);
+        for len in [2 * STEP, COMPACT_RT_HEAP, SMALL_TILE_HEAP - STEP] {
+            let kind = fixed_kind(Kind::Card, RayTracing, len);
+            assert_eq!(kind, Kind::CardTilesSmall);
+            assert_eq!(size(kind, RayTracing, len), Some(SMALL_TILE_HEAP));
+        }
+        let spare = |size| Some(Heap {
+            heap: (), size, free: BTreeMap::from([(0, size)]), free_bytes: size, empty_since: None, empty_fence: None,
+        });
+        let heaps = [spare(SMALL_TILE_HEAP), spare(COMPACT_RT_HEAP)];
+        assert_eq!(fullest_fit(&heaps, STEP, Some(COMPACT_RT_HEAP)), Some((1, 0, COMPACT_RT_HEAP)));
+        assert_eq!(fullest_fit(&heaps, 2 * STEP, Some(SMALL_TILE_HEAP)), Some((0, 0, SMALL_TILE_HEAP)));
+        assert_eq!(fullest_fit(&heaps[..1], STEP, Some(COMPACT_RT_HEAP)), None);
     }
 
     #[test]
@@ -1448,7 +1556,7 @@ pub(crate) fn buffer(
     if len > MOST {
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
+    let (heap, number, at) = take(device, kind, len, pool)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -1551,9 +1659,23 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
         return None;
     }
     let kind = fixed_kind(kind, pool, len);
-    let (heap, number, at) = take(device, kind, len)?;
+    let (heap, number, at) = take(device, kind, len, pool)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
+}
+
+// Keep the original per-kind pool, accounting and retirement path. The
+// same size constraint applies to existing heaps and new allocations.
+fn small_tile_size(
+    kind: Kind, usage: crate::hostmem::Pool, len: u64, single: impl FnOnce() -> u64,
+) -> Option<u64> {
+    if kind != Kind::CardTilesSmall {
+        None
+    } else if len == STEP && matches!(usage, crate::hostmem::Pool::RayTracing) {
+        Some(single())
+    } else {
+        Some(SMALL_TILE_HEAP)
+    }
 }
 
 /// The kind a chunk of `len` bytes for `pool` asked of `kind` is taken from: the card's

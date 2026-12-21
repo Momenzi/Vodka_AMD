@@ -58,6 +58,7 @@ unsafe extern "C" {
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, pools: *mut [u64; 2]);
     fn larp_d3d12ma_trim_empty(heaps: *mut c_void, max_blocks: u64, freed_blocks: *mut u64, freed_bytes: *mut u64);
+    fn larp_d3d12ma_repromote(heaps: *mut c_void, device: *mut c_void) -> u64;
     // LarpCity PR #5691: heap compaction.
     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
     fn larp_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
@@ -76,6 +77,7 @@ unsafe extern "C" {
 /// `larp_d3d12ma_create`'s flags (`d3d12ma/shim.cpp`).
 const INFO_CACHE: u32 = 1;
 const NARROW_SEARCH: u32 = 2;
+const RESIDENCY_PRIO: u32 = 4;
 
 /// Whether the device's answers for a description are kept, and a
 /// texture's bytes taken from its placing.
@@ -91,7 +93,9 @@ fn narrow_search() -> bool {
 }
 
 fn allocator_flags() -> u32 {
-    u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH
+    u32::from(info_cache()) * INFO_CACHE
+        | u32::from(narrow_search()) * NARROW_SEARCH
+        | u32::from(crate::residency::hot_heaps_enabled()) * RESIDENCY_PRIO
 }
 
 // Larger blocks amortize driver heap creation, but each size pool can
@@ -123,6 +127,16 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
 /// (`crate::mips` `compact` sizes the stranded space by it.)
 pub(crate) fn block() -> u64 {
     ALLOCATOR.get().and_then(|a| a.as_ref()).map_or(BLOCK, |a| a.block)
+}
+
+/// Re-promote live D3D12MA texture pool heaps back to local GDDR6 VRAM after
+/// a transient WDDM budget spill (`crate::residency::maybe_recover_after_spill`).
+pub(crate) fn repromote_heaps(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> u64 {
+    let Some(a) = ALLOCATOR.get().and_then(|a| a.as_ref()) else {
+        return 0;
+    };
+    // SAFETY: `a.raw` is a live `Heaps` pointer for the process lifetime and `device` is valid.
+    unsafe { larp_d3d12ma_repromote(a.raw, device.as_raw()) }
 }
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.

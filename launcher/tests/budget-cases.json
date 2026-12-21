@@ -1,9 +1,9 @@
 [
   {
-    "name": "8 GiB manual 3600 MiB matches native Auto at a 7200 MiB budget",
+    "name": "8 GiB manual 3600 MiB exceeds the 2700 MiB automatic category target",
     "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
     "launch": {"streamBudget":3600}, "settings": {},
-    "observed": 7200, "estimate": 5650, "wineEstimate": 6010, "budget": 7200, "verdict": "fits",
+    "observed": 7200, "estimate": 5920, "wineEstimate": 6010, "budget": 7200, "verdict": "fits",
     "flagged": [], "trim": []
   },
   {
@@ -14,11 +14,18 @@
     "flagged": [], "trim": []
   },
   {
-    "name": "Radeon 8 GiB uses half the available budget on both platforms",
+    "name": "Radeon 8 GiB uses three eighths of the available budget on both platforms",
     "gpu": "AMD Radeon RX 6600", "arch": "rdna2", "gb": 8,
     "launch": {"streamBudget":3400}, "settings": {},
-    "observed": 6800, "estimate": 5910, "wineEstimate": 5910, "budget": 6800, "verdict": "fits",
+    "observed": 6800, "estimate": 6165, "wineEstimate": 6165, "budget": 6800, "verdict": "fits",
     "flagged": [], "trim": []
+  },
+  {
+    "name": "RX 6600 XT manual 3400 MiB is tight at 6436 MiB",
+    "gpu": "AMD Radeon RX 6600 XT", "arch": "rdna2", "gb": 8,
+    "launch": {"streamBudget":3400,"resolution":"1920x1080"}, "settings": {"upscaler":"fsr","upscaler_mode":"quality"},
+    "observed": 6436, "estimate": 6206, "wineEstimate": 6206, "budget": 6436, "verdict": "tight",
+    "flagged": ["texture_detail"], "trim": []
   },
   {
     "name": "Series S 1080p Quality, INT8 RR and DLSS FG",
@@ -73,7 +80,7 @@
     "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
     "launch": {"resolution":"1280x720","streamBudget":1200,"keptMipsMb":180},
     "settings": {"upscaler":"off","scaling_mode":"3/4","texture_detail":"1 level down"},
-    "estimate": 4673, "wineEstimate": 4812, "budget": 7209, "verdict": "fits",
+    "estimate": 4722, "wineEstimate": 4812, "budget": 7209, "verdict": "fits",
     "flagged": [], "trim": []
   },
   {

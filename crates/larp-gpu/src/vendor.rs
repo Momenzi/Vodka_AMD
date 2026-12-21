@@ -1309,12 +1309,12 @@ mod tests {
             ),
             (
                 "pipeline/make.rs",
-                "fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDepthMode {",
+                "on_wine: bool,",
             ),
-            ("pipeline/make.rs", "let default = if on_wine {"),
+            ("pipeline/make.rs", "let default = if on_wine || tight_vram {"),
             (
                 "pipeline/make.rs",
-                "let mode = parse_preload_no_depth_mode(env.as_deref(), crate::host::on_wine());",
+                "let mode = parse_preload_no_depth_mode(env.as_deref(), crate::host::on_wine(), tight_vram);",
             ),
             ("pipeline/samplers.rs", "if crate::host::on_wine() || !nvidia(device) {"),
             (

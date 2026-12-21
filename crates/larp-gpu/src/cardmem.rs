@@ -536,6 +536,9 @@ pub(crate) fn pressure_tick(frame: u64) {
         );
     }
     if let Some(f) = card {
+        if f.over_budget() {
+            crate::residency::note_over_budget();
+        }
         window.world.sample(f, p.level);
     }
     if let Some((f, interval)) = window.observe(frame, card, refused) {

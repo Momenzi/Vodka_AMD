@@ -26,6 +26,8 @@ SHA-256 supplied by that build, verified before and after packing.
 .PARAMETER BuildId
 Shared <commit12>-<yyyyMMddHHmmss> identity. Required for a fresh -WithLinux build.
 With -SkipBuild the staged Windows executables provide the identity.
+.PARAMETER VersionedOutput
+Write under dist\v<version> so a local build can preserve the existing package.
 .PARAMETER AllowDirty
 Packages a checkout with uncommitted changes, including untracked files (test builds only).
 .EXAMPLE
@@ -40,6 +42,7 @@ param(
     [string]$LinuxLauncher,
     [string]$LinuxLauncherSha256,
     [string]$BuildId,
+    [switch]$VersionedOutput,
     [switch]$AllowDirty,
     [switch]$Help
 )
@@ -175,7 +178,7 @@ if (-not $AllowDirty) {
 }
 
 # One version everywhere: the launcher reads its own to offer updates.
-# Supports stable X.Y.Z and SemVer prereleases X.Y.Z-beta.N / X.Y.Z-rc.N (where
+# Supports stable X.Y.Z, 0.8.1-amd.N and prereleases X.Y.Z-beta.N / X.Y.Z-rc.N (where
 # CHANGELOG.md may already carry the base X.Y.Z section header).
 $version = Get-LauncherVersion (Join-Path $launcherDir 'src-tauri\Cargo.toml')
 $baseVersion = ($version -split '-', 2)[0]
@@ -188,7 +191,8 @@ $versions = [ordered]@{
 }
 $mismatches = @($versions.Values | Where-Object { $_ -isnot [string] -or $_ -cne $version })
 $changelogOk = ($changelogVersion -ceq $version) -or ($version -cmatch '-(?:beta|rc)\.\d+$' -and $changelogVersion -ceq $baseVersion)
-if ($version -cnotmatch '^\d+\.\d+\.\d+(?:-(?:beta|rc)\.\d+)?$' -or $mismatches.Count -or -not $changelogOk) {
+$amdVersion = $version -cmatch '^0\.8\.1-amd\.(?:0|[1-9]\d*)$'
+if ((-not $amdVersion -and $version -cnotmatch '^\d+\.\d+\.\d+(?:-(?:beta|rc)\.\d+)?$') -or $mismatches.Count -or -not $changelogOk) {
     $versions['CHANGELOG.md'] = $changelogVersion
     throw "Versions disagree: $(($versions.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')."
 }
@@ -366,6 +370,10 @@ $zipName = "$package.zip"
 $setupName = 'VODKA-Setup.exe'
 $linuxName = 'vodka-linux-x86_64.tar.gz'
 $dist = Join-Path $repo 'dist'
+if ($VersionedOutput) {
+    $dist = Join-Path $dist "v$version"
+    if (Test-Path -LiteralPath $dist) { throw "Versioned output already exists at '$dist'." }
+}
 $release = Join-Path $dist $package
 $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part')
 $payload = Join-Path $stage $package

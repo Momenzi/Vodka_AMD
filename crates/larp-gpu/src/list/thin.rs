@@ -1974,6 +1974,31 @@ fn prefix_flush() -> bool {
     *ENABLED.get_or_init(|| default_on_flag(std::env::var("LARP_THIN_PREFIX_FLUSH").ok().as_deref()))
 }
 
+// Keep the temporary submission arrays inline for short batches. The
+// returned list is still owned by the caller and can outlive the batch.
+const INLINE_LISTS: usize = 8;
+
+fn sort_pending(pending: &mut [Arc<Recording>], by_size: bool) {
+    if pending.len() > INLINE_LISTS {
+        pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
+        return;
+    }
+    // Sample exactly once in input order, just like sort_by_cached_key,
+    // without allocating a key/index vector. Strict comparison keeps FIFO ties.
+    let mut keys = [(false, 0); INLINE_LISTS];
+    for (key, rec) in keys.iter_mut().zip(pending.iter()) {
+        *key = work_key(rec, by_size);
+    }
+    for i in 1..pending.len() {
+        let mut j = i;
+        while j > 0 && keys[j] > keys[j - 1] {
+            keys.swap(j, j - 1);
+            pending.swap(j, j - 1);
+            j -= 1;
+        }
+    }
+}
+
 // Adapted from Tequila v0.2.0. Only reorder translation work, never the
 // submission slots. Cache each key once as workers advance during the sort.
 fn promote_pending(
@@ -1983,7 +2008,7 @@ fn promote_pending(
     workers_first: bool,
 ) -> (Option<Arc<Recording>>, usize) {
     if pending.len() > 1 && (by_size || pending.iter().any(|r| r.kind != 0)) {
-        pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
+        sort_pending(pending, by_size);
     }
     if pending.len() >= 16 {
         // Pending holds the pointers live. Rank duplicates by their first slot.
@@ -2013,7 +2038,7 @@ fn promote_pending(
         }
         return (first, remaining.min(ready.idle));
     }
-    let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
+    let mut promoted = smallvec::SmallVec::<[Arc<Recording>; INLINE_LISTS]>::new();
     let mut ready = held(queue);
     if ready.queue.is_empty() {
         return (None, 0);
@@ -2150,8 +2175,8 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
     let mut out = Vec::with_capacity(lists.len());
-    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
-    let mut pending: Vec<Arc<Recording>> = Vec::new();
+    let mut slots = smallvec::SmallVec::<[Option<Arc<Recording>>; INLINE_LISTS]>::with_capacity(lists.len());
+    let mut pending = smallvec::SmallVec::<[Arc<Recording>; INLINE_LISTS]>::new();
     // Pre-mark every incomplete recording in this batch before closing any list
     // so workers waking or hitting a chunk boundary immediately see the full
     // batch (including large recordings near the end of `lists`).
@@ -3928,13 +3953,33 @@ mod scheduler_tests {
     }
 
     #[test]
+    fn short_batch_sort_preserves_signal_priority_and_fifo_ties_across_spill() {
+        let jobs: Vec<_> = (0..=INLINE_LISTS).map(|i| {
+            let rec = Arc::new(Recording::new(if i % 3 == 1 { 2 } else { 0 }));
+            rec.handed_words.store((i % 2 + 1) as u64, Release);
+            rec
+        }).collect();
+        for n in 0..=jobs.len() {
+            for by_size in [false, true] {
+                let mut pending = smallvec::SmallVec::<[Arc<Recording>; INLINE_LISTS]>::new();
+                pending.extend(jobs[..n].iter().cloned());
+                let mut expected = jobs[..n].to_vec();
+                expected.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
+                sort_pending(&mut pending, by_size);
+                assert_eq!(pending.spilled(), n > INLINE_LISTS);
+                assert!(pending.iter().map(Arc::as_ptr).eq(expected.iter().map(Arc::as_ptr)));
+            }
+        }
+    }
+
+    #[test]
     fn burst_promotion_matches_scalar_order_and_wake_count() {
         let mut seed = 17usize;
         let mut random = || {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             seed >> 12
         };
-        for n in [0, 1, 15, 16, 17, 64] {
+        for n in [0, 1, 2, INLINE_LISTS, INLINE_LISTS + 1, 15, 16, 17, 64] {
             for by_size in [false, true] {
                 for idle in 0..=6 {
                     let jobs: Vec<_> = (0..70).map(|i| {

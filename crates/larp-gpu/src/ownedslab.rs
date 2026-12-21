@@ -521,6 +521,22 @@ pub(crate) fn reserved() -> u64 {
     COUNTS.reserved.load(Relaxed)
 }
 
+/// Clone live local (`DEFAULT`) copy-slab `ID3D12Heap` handles without
+/// blocking allocation threads, for post-spill WDDM residency re-promotion.
+pub(crate) fn live_card_heaps() -> Vec<ID3D12Heap> {
+    let mut out = Vec::new();
+    if reuse_enabled() {
+        if let Ok(pools) = REUSE_SLABS.pools.try_lock() {
+            for pool in pools.iter() {
+                out.extend(pool.iter().map(|h| h.heap.clone()));
+            }
+        }
+    } else if let Ok(slabs) = SLABS.try_lock() {
+        out.extend(slabs.bins.iter().flatten().map(|n| n.heap.clone()));
+    }
+    out
+}
+
 fn budget_gate_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -714,6 +730,9 @@ fn make(shared: bool, capacity: u64) -> Option<ID3D12Heap> {
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
     crate::host::name(&heap, || if shared { "shared buffer copies".to_owned() } else { "GPU buffer copies".to_owned() });
+    if !shared {
+        crate::residency::pin_hot_heap(&host.device, &heap);
+    }
     tracing::debug!(
         shared,
         live_mb = counts.live.load(Relaxed) >> 20,

@@ -250,6 +250,27 @@ try {
     Set-FixtureFile "target/shader-replace/$shadow.dxil" ('0' * 32)
     Set-FixtureFile "target/$odName" ('2' * 32)
     & $packager -TargetDir $target -SkipBuild -SkipInstaller -AllowDirty
+    # Fork releases must preserve an existing portable ZIP and reject a second write.
+    $original = (Get-FileHash -LiteralPath $zip).Hash
+    $amd = '0.8.1-amd.5'
+    $package = $package.Replace('1.2.3', $amd)
+    Set-FixtureFile 'launcher/src-tauri/Cargo.toml' "[package]`n$package"
+    Set-FixtureFile $lock "[[package]]`n$package"
+    foreach ($file in 'launcher/package.json', 'launcher/src-tauri/tauri.conf.json') {
+        Set-FixtureFile $file (@{ version = $amd } | ConvertTo-Json)
+    }
+    Set-FixtureFile 'CHANGELOG.md' "## $amd - AMD test"
+    & $packager -TargetDir $target -SkipBuild -SkipInstaller -AllowDirty -VersionedOutput
+    if (-not (Test-Path -LiteralPath (Join-Path $fixture "dist/v$amd/vodka-win64.zip"))) {
+        throw 'Missing versioned AMD package.'
+    }
+    if ((Get-FileHash -LiteralPath $zip).Hash -ne $original) { throw 'Original ZIP changed.' }
+    try {
+        & $packager -TargetDir $target -SkipBuild -SkipInstaller -AllowDirty -VersionedOutput
+        throw 'Versioned output was overwritten.'
+    } catch {
+        if ($_.Exception.Message -notmatch 'Versioned output already exists') { throw }
+    }
     Write-Host 'Release packaging checks passed.'
 } finally {
     if ((Test-Path -LiteralPath $fixture) -and (Resolve-Path -LiteralPath $fixture).ProviderPath -eq $fixture -and

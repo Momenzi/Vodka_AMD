@@ -79,6 +79,7 @@ extern std::atomic<bool> g_LarpTlsfNarrowSearch;
 // `larp_d3d12ma_create`'s flags.
 static const UINT32 LARP_D3D12MA_INFO_CACHE = 1;
 static const UINT32 LARP_D3D12MA_NARROW_SEARCH = 2;
+static const UINT32 LARP_D3D12MA_RESIDENCY_PRIO = 4;
 
 // A description as a key: every field, no padding.
 struct InfoKey {
@@ -263,12 +264,19 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
     D3D12MA::g_LarpTlsfNarrowSearch.store((flags & LARP_D3D12MA_NARROW_SEARCH) != 0, std::memory_order_relaxed);
     for (int i = 0; i < 5; ++i) made->sizes[i] = block_for_pool(block, i);
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made->allocator);
+    const bool residency_prio = (flags & LARP_D3D12MA_RESIDENCY_PRIO) != 0;
     for (int i = 0; SUCCEEDED(hr) && i < 5; ++i) {
         D3D12MA::POOL_DESC pool = {};
         pool.Flags = D3D12MA_RECOMMENDED_POOL_FLAGS;
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = made->sizes[i];
+        if (residency_prio && i == 1) {
+            // Pin RT/DS target pool at HIGH; keep non-RT texture pools at NORMAL
+            // (never LOW, which lets WDDM preemptively demote textures while VRAM
+            // headroom is still positive).
+            pool.ResidencyPriority = D3D12_RESIDENCY_PRIORITY_HIGH;
+        }
         hr = made->allocator->CreatePool(&pool, &made->pools[i]);
     }
     if (FAILED(hr)) {
@@ -691,4 +699,54 @@ extern "C" void larp_d3d12ma_trim_empty(Heaps* heaps, UINT64 max_blocks, UINT64*
         *freed_bytes = total_bytes;
         return S_OK;
     });
+}
+
+// Re-asserts residency priority on all live D3D12MA pool heaps (LOW -> NORMAL
+// for non-RT texture pools, NORMAL -> HIGH for RT/DS targets) so Windows WDDM
+// migrates any demoted texture heaps back to local GDDR6 VRAM once headroom returns.
+// Uses SetResidencyPriority exclusively (never Evict).
+extern "C" UINT64 larp_d3d12ma_repromote(Heaps* heaps, ID3D12Device* device) {
+    if (!heaps || !device) return 0;
+    UINT64 promoted = 0;
+    guarded([&]() -> HRESULT {
+        ID3D12Device1* dev1 = nullptr;
+        if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dev1))) || !dev1) return S_OK;
+        std::vector<ID3D12Pageable*> high_objs;
+        std::vector<ID3D12Pageable*> normal_objs;
+        {
+            std::lock_guard<std::mutex> g(heaps->lock);
+            for (const auto& entry : heaps->taken) {
+                if (!entry.first) continue;
+                ID3D12Pageable* p = nullptr;
+                if (SUCCEEDED(entry.first->QueryInterface(IID_PPV_ARGS(&p))) && p) {
+                    if (entry.second.pool == 1) {
+                        high_objs.push_back(p);
+                    } else {
+                        normal_objs.push_back(p);
+                    }
+                }
+            }
+        }
+        if (!high_objs.empty()) {
+            const UINT n = static_cast<UINT>(high_objs.size());
+            std::vector<D3D12_RESIDENCY_PRIORITY> p_norm(n, D3D12_RESIDENCY_PRIORITY_NORMAL);
+            std::vector<D3D12_RESIDENCY_PRIORITY> p_high(n, D3D12_RESIDENCY_PRIORITY_HIGH);
+            dev1->SetResidencyPriority(n, high_objs.data(), p_norm.data());
+            dev1->SetResidencyPriority(n, high_objs.data(), p_high.data());
+            promoted += n;
+            for (ID3D12Pageable* p : high_objs) p->Release();
+        }
+        if (!normal_objs.empty()) {
+            const UINT n = static_cast<UINT>(normal_objs.size());
+            std::vector<D3D12_RESIDENCY_PRIORITY> p_low(n, D3D12_RESIDENCY_PRIORITY_LOW);
+            std::vector<D3D12_RESIDENCY_PRIORITY> p_norm(n, D3D12_RESIDENCY_PRIORITY_NORMAL);
+            dev1->SetResidencyPriority(n, normal_objs.data(), p_low.data());
+            dev1->SetResidencyPriority(n, normal_objs.data(), p_norm.data());
+            promoted += n;
+            for (ID3D12Pageable* p : normal_objs) p->Release();
+        }
+        dev1->Release();
+        return S_OK;
+    });
+    return promoted;
 }

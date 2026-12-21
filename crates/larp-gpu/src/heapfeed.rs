@@ -2368,6 +2368,11 @@ pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static Arc<Shadow>> {
     FED.get()
 }
 
+/// The fed heap's underlying `ID3D12Heap`, once initialized.
+pub(crate) fn fed_heap() -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Heap> {
+    FED.get().and_then(|s| s.lines_heap())
+}
+
 /// The card buffer, with the title range it is of (start, bytes), once it
 /// is made. Lock-free: `fill` initializes [`FED`] and `RANGE[0]` before
 /// releasing `RANGE[1]`.

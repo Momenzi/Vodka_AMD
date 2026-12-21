@@ -1025,6 +1025,7 @@ fn sweep() {
     crate::poolheap::trim_layouts();
     crate::heaps::trim_idle_card_spare();
     crate::ownedslab::sweep();
+    crate::residency::maybe_recover_after_spill();
     trim_idle_bind_spares();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
@@ -20117,6 +20118,9 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
+        if matches!(pool, Pool::FedHeap | Pool::Bind) {
+            crate::residency::pin_hot_heap(&self.device, &heap);
+        }
         let buffer = self.uav_buffer_from(&heap, 0, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
@@ -20166,6 +20170,9 @@ impl Host {
             return None;
         }
         crate::hostmem::heap(pool, &heap);
+        if matches!(pool, Pool::FedHeap | Pool::Bind) {
+            crate::residency::pin_hot_heap(&self.device, &heap);
+        }
         note_buffer("unordered access, over a heap of its own the CPU maps", &buffer, size);
         Some((buffer, heap, data.cast()))
     }

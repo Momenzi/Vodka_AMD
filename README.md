@@ -2,7 +2,7 @@
   <img src="docs/screenshots/vodka-amd-banner.jpg" alt="VODKA_AMD — RDNA 2 · DirectX 12 · FSR 3.1" width="100%" />
 </p>
 
-# Vodka_AMD — Experimental AMD RDNA 2 Fork of VODKA (`v0.8.1-amd.4`)
+# Vodka_AMD — Experimental AMD RDNA 2 Fork of VODKA (`v0.8.1-amd.5`)
 
 > **⚠️ Experimental / Community-Tested AMD RDNA 2 Fork**
 >
@@ -33,7 +33,17 @@
   - **Dusk / night open-world scenes:** **`37–45 FPS` native** (`5.4–5.6 GB VRAM`)
   - **Optional FSR 3.1.6 Frame Generation `2x`:** scales native `32–45 FPS` to `64–90 FPS` smoothly
 
-### Present Performance — `v0.8.1-amd.1` (RX 6600 XT 8 GB, 1080p FSR 3.1.6 Quality, Native / Frame Gen OFF)
+### Present Performance — `v0.8.1-amd.5` (RX 6600 XT 8 GB, 1080p FSR 3.1.6 Quality, Native / Frame Gen OFF)
+
+| Downtown Street (`34 FPS` native · `29.1 ms` · `1280×720 → 1080p`) | The Vault Interior (`35 FPS` native · `28.7 ms` · `1280×720 → 1080p`) |
+|---|---|
+| ![Downtown street 34 FPS native](docs/screenshots/v081-amd5-downtown-street-34fps.jpg) | ![The Vault interior 35 FPS native](docs/screenshots/v081-amd5-vault-interior-35fps.jpg) |
+
+| Downtown Plaza (`32 FPS` native · `31.6 ms` · `1280×720 → 1080p`) | Downtown Skyline (`30 FPS` native · `33.3 ms` · `1280×720 → 1080p`) |
+|---|---|
+| ![Downtown plaza 32 FPS native](docs/screenshots/v081-amd5-downtown-plaza-32fps.jpg) | ![Downtown skyline 30 FPS native](docs/screenshots/v081-amd5-downtown-skyline-30fps.jpg) |
+
+### Previous `v0.8.1-amd.1` Screenshots (RX 6600 XT 8 GB, 1080p FSR 3.1.6 Quality, Native / Frame Gen OFF)
 
 | Daytime City Street — Taco Bomb (`34 FPS` native · `1% low: 19` · `5.6 GB VRAM` · `RT 0.3 GB`) | Daytime Highway — Alpha Gas Station (`32 FPS` native · `1% low: 21` · `5.7 GB VRAM` · `RT 0.3 GB`) |
 |---|---|
@@ -54,6 +64,16 @@
 </p>
 
 *(Generated directly from a real 116-minute continuous gameplay log via [`scripts/telemetry-chart.ps1`](scripts/telemetry-chart.ps1): `1,203` 5-second windows, `29.6 / 30.2 FPS` avg/median, `51.4% ≥ 30 FPS`, `5.95 GB` avg VRAM, `4.73 ms` avg CPU prep, `0` crashes.)*
+
+## What's New in `v0.8.1-amd.5`
+
+- **WDDM Residency Priority Hierarchy (`LARP_RESIDENCY_HOT_HEAPS`, default on):** Pins critical per-frame GPU heaps and committed render textures (`FedHeap`, `AliasPool`, `Bind`, local copy slabs, D3D12MA RT/DS targets, and committed RT/DS/UAV textures) at `HIGH` D3D12 residency priority while keeping streamed textures and geometry/RT tiles at `NORMAL`, preventing WDDM from demoting hot per-frame buffers over PCIe during transient VRAM spikes or preemptively demoting textures while headroom is still positive.
+- **Automatic Post-Spill WDDM Residency Recovery (`LARP_RESIDENCY_RECOVERY`, default on):** After a transient DXGI over-budget or level-3+ pressure spike followed by sustained free VRAM headroom (`>= 384 MiB` below budget at pressure level `0`), automatically re-asserts rising residency priorities across hot heaps, committed textures, geometry/RT tiles, and live D3D12MA texture pools so WDDM migrates demoted allocations back into local GDDR6 VRAM without restarting the game.
+- FSR treats copied reactive and transparency masks as readable and omits a mask when its alias copy fails. Loose buffer windows reuse their existing 128 KiB of padding to align early 12-byte typed views.
+- Ray tracing checks once more for a published top-level build before skipping an unready dispatch. The Radeon glass and unbuilt-structure guards stay enabled.
+- Short command-list batches use inline storage. Texture compaction indexes sparse heaps before taking the handles lock and stores one owner inline.
+- The launcher and in-game advisor now use the same automatic category target as the pager on 8 GB Radeon cards.
+- For isolated tests, `LARP_RT_SMALL_HEAP_KIB=512` selects 512 KiB heaps only for individual 64 KiB ray-tracing tiles on adapters below 10 GiB. The default stays 1 MiB. The separate, existing `LARP_TEX_BLOCK_MB=16` override changes texture allocation sizes. Test one at a time and compare memory use, frame times and visuals before adopting either. No cache reset is required.
 
 ## What's New in `v0.8.1-amd.4`
 

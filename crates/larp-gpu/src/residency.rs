@@ -282,6 +282,311 @@ pub(crate) fn timing_counts() -> [u64; 4] {
     TIMING.each_ref().map(|c| c.load(Ordering::Relaxed))
 }
 
+/// Whether critical long-lived GPU heaps (`FedHeap`, RT/DS pools, placed card
+/// heaps, owned-copy slabs) are pinned at `D3D12_RESIDENCY_PRIORITY_HIGH` on
+/// creation (`LARP_RESIDENCY_HOT_HEAPS`: unset or anything other than `0` is on).
+pub(crate) fn hot_heaps_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_RESIDENCY_HOT_HEAPS")
+            .is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
+        tracing::info!(
+            on,
+            "residency: hot GPU heaps pinned at HIGH priority (LARP_RESIDENCY_HOT_HEAPS)"
+        );
+        on
+    })
+}
+
+/// Whether post-spill WDDM re-promotion runs after VRAM returns below budget
+/// (`LARP_RESIDENCY_RECOVERY`: unset or anything other than `0` is on).
+pub(crate) fn recovery_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_RESIDENCY_RECOVERY")
+            .is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
+        tracing::info!(
+            on,
+            "residency: post-spill WDDM heap re-promotion (LARP_RESIDENCY_RECOVERY)"
+        );
+        on
+    })
+}
+
+/// Best-effort `ID3D12Device1::SetResidencyPriority` on a single `ID3D12Heap`.
+/// Never fails the caller and never calls `Evict()`.
+pub(crate) fn set_heap_priority(
+    device: &ID3D12Device,
+    heap: &ID3D12Heap,
+    priority: D3D12_RESIDENCY_PRIORITY,
+) {
+    if let Ok(dev1) = device.cast::<ID3D12Device1>()
+        && let Ok(pageable) = heap.cast::<ID3D12Pageable>()
+    {
+        let objects = [Some(pageable)];
+        let priorities = [priority];
+        // SAFETY: single valid heap pageable and matching priority pointer.
+        let _ = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+    }
+}
+
+/// Pin a long-lived hot GPU heap (e.g. `FedHeap`, Bind/transient card heaps,
+/// local copy slabs) at `HIGH` residency priority.
+pub(crate) fn pin_hot_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
+    if hot_heaps_enabled() {
+        set_heap_priority(device, heap, D3D12_RESIDENCY_PRIORITY_HIGH);
+    }
+}
+
+/// Pin a committed hot GPU resource (e.g. RT/DS/UAV render texture, shadow map,
+/// depth twin) at `HIGH` residency priority. Callers MUST pass committed
+/// resources only (never placed resources).
+pub(crate) fn pin_hot_resource(device: &ID3D12Device, resource: &ID3D12Resource) {
+    if !hot_heaps_enabled() {
+        return;
+    }
+    if let Ok(dev1) = device.cast::<ID3D12Device1>()
+        && let Ok(pageable) = resource.cast::<ID3D12Pageable>()
+    {
+        let objects = [Some(pageable)];
+        let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+        // SAFETY: single valid committed resource pageable and matching priority pointer.
+        let _ = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+    }
+}
+
+/// Weak registries of committed `HostTexture`s (`HIGH` RT/DS/UAV vs `NORMAL`
+/// read-only committed textures) so post-spill WDDM recovery can re-promote
+/// demoted textures without extending their lifetime or leaking COM refs.
+static HOT_TEXTURES: Mutex<Vec<std::sync::Weak<crate::resource::HostTexture>>> = Mutex::new(Vec::new());
+static NORMAL_TEXTURES: Mutex<Vec<std::sync::Weak<crate::resource::HostTexture>>> = Mutex::new(Vec::new());
+
+fn track_texture(
+    list: &Mutex<Vec<std::sync::Weak<crate::resource::HostTexture>>>,
+    tex: &std::sync::Arc<crate::resource::HostTexture>,
+) {
+    let mut guard = list.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 1024 && guard.len().is_multiple_of(256) {
+        guard.retain(|w| w.strong_count() > 0);
+    }
+    guard.push(std::sync::Arc::downgrade(tex));
+}
+
+fn live_textures(
+    list: &Mutex<Vec<std::sync::Weak<crate::resource::HostTexture>>>,
+) -> Vec<ID3D12Resource> {
+    let Ok(mut guard) = list.try_lock() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    guard.retain(|w| match w.upgrade() {
+        Some(tex) => {
+            out.push(tex.texture.clone());
+            true
+        }
+        None => false,
+    });
+    out
+}
+
+pub(crate) fn track_hot_texture(tex: &std::sync::Arc<crate::resource::HostTexture>) {
+    track_texture(&HOT_TEXTURES, tex);
+}
+
+pub(crate) fn track_normal_texture(tex: &std::sync::Arc<crate::resource::HostTexture>) {
+    track_texture(&NORMAL_TEXTURES, tex);
+}
+
+/// Free VRAM headroom required below DXGI budget before re-promoting heaps.
+const RECOVERY_HEADROOM: u64 = 384 << 20;
+/// Duration VRAM must remain comfortably below budget (and at pressure level 0)
+/// before nudging WDDM to migrate demoted heaps back into local VRAM.
+const RECOVERY_STABLE_MS: u64 = 3_000;
+/// Minimum interval between consecutive WDDM re-promotion passes.
+const RECOVERY_COOLDOWN_MS: u64 = 15_000;
+
+/// Pure state machine tracking post-spill WDDM residency recovery.
+#[derive(Debug, Default)]
+struct SpillRecovery {
+    spill_pending: bool,
+    stable_since: Option<u64>,
+    last_recovery_ms: Option<u64>,
+}
+
+impl SpillRecovery {
+    fn observe(
+        &mut self,
+        now_ms: u64,
+        used: u64,
+        budget: u64,
+        pressure_level: u32,
+        saw_over_budget: bool,
+    ) -> bool {
+        if budget == 0 {
+            return false;
+        }
+        // Arm both on formal over-budget spills and on level >= 3 near-budget
+        // pressure where WDDM may already have started trimming normal heaps.
+        if saw_over_budget || used > budget || pressure_level >= 3 {
+            self.spill_pending = true;
+            self.stable_since = None;
+            return false;
+        }
+        if !self.spill_pending {
+            return false;
+        }
+        let healthy = pressure_level == 0 && used.saturating_add(RECOVERY_HEADROOM) <= budget;
+        if !healthy {
+            self.stable_since = None;
+            return false;
+        }
+        let since = *self.stable_since.get_or_insert(now_ms);
+        if now_ms.saturating_sub(since) < RECOVERY_STABLE_MS {
+            return false;
+        }
+        if let Some(last) = self.last_recovery_ms
+            && now_ms.saturating_sub(last) < RECOVERY_COOLDOWN_MS
+        {
+            return false;
+        }
+        self.spill_pending = false;
+        self.stable_since = None;
+        self.last_recovery_ms = Some(now_ms);
+        true
+    }
+}
+
+static OVER_BUDGET_SEEN: AtomicBool = AtomicBool::new(false);
+static SPILL_RECOVERY: Mutex<SpillRecovery> = Mutex::new(SpillRecovery {
+    spill_pending: false,
+    stable_since: None,
+    last_recovery_ms: None,
+});
+
+/// Record that DXGI reported `used > budget` on a frame so the once-per-second
+/// host sweep will trigger WDDM heap re-promotion once headroom returns.
+pub(crate) fn note_over_budget() {
+    OVER_BUDGET_SEEN.store(true, Ordering::Release);
+}
+
+/// Re-assert a rising residency priority transition (`step_down -> target`) on
+/// live pageables so Windows WDDM (`dxgmms2`) re-evaluates preferred local
+/// GDDR6 placement for any heap or committed resource silently auto-demoted
+/// to system RAM during a transient VRAM spike.
+///
+/// Uses `SetResidencyPriority` exclusively (never `Evict()`), so it is safe
+/// while the GPU is executing and cannot cause device removal (`0x887A0006`).
+fn repromote_pageables(
+    device: &ID3D12Device,
+    pageables: &[Option<ID3D12Pageable>],
+    step_down: D3D12_RESIDENCY_PRIORITY,
+    target: D3D12_RESIDENCY_PRIORITY,
+) -> usize {
+    if pageables.is_empty() {
+        return 0;
+    }
+    let Ok(dev1) = device.cast::<ID3D12Device1>() else {
+        return 0;
+    };
+    let count = pageables.len() as u32;
+    let first = vec![step_down; pageables.len()];
+    let second = vec![target; pageables.len()];
+    // SAFETY: `pageables`, `first`, and `second` all have identical length `count`
+    // and hold valid `ID3D12Pageable` COM references for the duration of both calls.
+    unsafe {
+        let _ = dev1.SetResidencyPriority(count, pageables.as_ptr(), first.as_ptr());
+        let _ = dev1.SetResidencyPriority(count, pageables.as_ptr(), second.as_ptr());
+    }
+    pageables.len()
+}
+
+/// Called from the once-per-second host sweep (`host.rs`). After a confirmed
+/// DXGI over-budget or near-budget spike followed by sustained free VRAM
+/// headroom, nudges WDDM to migrate demoted heaps, committed textures, and
+/// D3D12MA texture pools back into local GDDR6 VRAM without restarting.
+pub(crate) fn maybe_recover_after_spill() {
+    if !recovery_enabled() {
+        return;
+    }
+    let saw_over_budget = OVER_BUDGET_SEEN.swap(false, Ordering::AcqRel);
+    let Some(f) = crate::cardmem::figures().filter(|f| f.budget != 0) else {
+        if saw_over_budget {
+            OVER_BUDGET_SEEN.store(true, Ordering::Release);
+        }
+        return;
+    };
+    let now_ms = crate::host::now_ms();
+    let level = crate::cardmem::pressure_level();
+    let should_recover = {
+        let mut state = SPILL_RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
+        state.observe(now_ms, f.used, f.budget, level, saw_over_budget)
+    };
+    if !should_recover {
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (card_high, card_normal) = crate::heaps::live_card_heaps();
+    let mut high_pageables: Vec<Option<ID3D12Pageable>> = Vec::new();
+    let push_heap = |dst: &mut Vec<Option<ID3D12Pageable>>, h: &ID3D12Heap| {
+        if let Ok(p) = h.cast::<ID3D12Pageable>() {
+            dst.push(Some(p));
+        }
+    };
+    let push_res = |dst: &mut Vec<Option<ID3D12Pageable>>, r: &ID3D12Resource| {
+        if let Ok(p) = r.cast::<ID3D12Pageable>() {
+            dst.push(Some(p));
+        }
+    };
+    if let Some(fed) = crate::heapfeed::fed_heap() {
+        push_heap(&mut high_pageables, &fed);
+    }
+    for h in crate::poolheap::live_heaps() {
+        push_heap(&mut high_pageables, &h);
+    }
+    for h in &card_high {
+        push_heap(&mut high_pageables, h);
+    }
+    for h in crate::ownedslab::live_card_heaps() {
+        push_heap(&mut high_pageables, &h);
+    }
+    for r in live_textures(&HOT_TEXTURES) {
+        push_res(&mut high_pageables, &r);
+    }
+    let mut normal_pageables: Vec<Option<ID3D12Pageable>> = Vec::new();
+    for h in &card_normal {
+        push_heap(&mut normal_pageables, h);
+    }
+    for r in live_textures(&NORMAL_TEXTURES) {
+        push_res(&mut normal_pageables, &r);
+    }
+    let high_promoted = repromote_pageables(
+        &host.device,
+        &high_pageables,
+        D3D12_RESIDENCY_PRIORITY_NORMAL,
+        D3D12_RESIDENCY_PRIORITY_HIGH,
+    );
+    let normal_promoted = repromote_pageables(
+        &host.device,
+        &normal_pageables,
+        D3D12_RESIDENCY_PRIORITY_LOW,
+        D3D12_RESIDENCY_PRIORITY_NORMAL,
+    );
+    let tex_heaps = crate::texheap::repromote_heaps(&host.device);
+    if high_promoted > 0 || normal_promoted > 0 || tex_heaps > 0 {
+        tracing::info!(
+            high_objs = high_promoted,
+            normal_objs = normal_promoted,
+            tex_heaps,
+            used_mb = f.used >> 20,
+            budget_mb = f.budget >> 20,
+            headroom_mb = f.budget.saturating_sub(f.used) >> 20,
+            "residency: post-spill WDDM re-promotion completed"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,5 +616,42 @@ mod tests {
         assert_eq!(timing[T_GATE_US].load(Ordering::Relaxed), 5200);
         assert_eq!(timing[T_CPU_WAIT_US].load(Ordering::Relaxed), 5300);
         assert_eq!(charges, [(crate::host::HITCH_RESIDENCY, 5000), (crate::host::HITCH_RESIDENCY, 300)]);
+    }
+
+    #[test]
+    fn spill_recovery_waits_for_headroom_stability_and_respects_cooldown() {
+        let budget = 7305u64 << 20;
+        let healthy = 6000u64 << 20;
+        let tight = budget - (200u64 << 20);
+        let over = budget + (257u64 << 20);
+        let mut r = SpillRecovery::default();
+
+        // Never fires without a prior over-budget spill.
+        assert!(!r.observe(1_000, healthy, budget, 0, false));
+        assert!(!r.observe(10_000, healthy, budget, 0, false));
+
+        // Arm on spill.
+        assert!(!r.observe(20_000, over, budget, 4, true));
+        // Does not fire while pressure level > 0 or headroom < RECOVERY_HEADROOM.
+        assert!(!r.observe(21_000, healthy, budget, 1, false));
+        assert!(!r.observe(25_000, tight, budget, 0, false));
+        // Healthy headroom starts the 3 s stability timer.
+        assert!(!r.observe(26_000, healthy, budget, 0, false));
+        assert!(!r.observe(28_999, healthy, budget, 0, false));
+        // Fires once stable for >= 3 s.
+        assert!(r.observe(29_000, healthy, budget, 0, false));
+        // Disarmed after firing.
+        assert!(!r.observe(40_000, healthy, budget, 0, false));
+
+        // Second spill inside 15 s cooldown waits until cooldown expires.
+        assert!(!r.observe(32_000, over, budget, 4, true));
+        assert!(!r.observe(33_000, healthy, budget, 0, false));
+        assert!(!r.observe(43_999, healthy, budget, 0, false));
+        assert!(r.observe(44_000, healthy, budget, 0, false));
+
+        // Near-budget level-3 pressure also arms recovery once cooldown has passed.
+        assert!(!r.observe(60_000, tight, budget, 3, false));
+        assert!(!r.observe(61_000, healthy, budget, 0, false));
+        assert!(r.observe(64_000, healthy, budget, 0, false));
     }
 }

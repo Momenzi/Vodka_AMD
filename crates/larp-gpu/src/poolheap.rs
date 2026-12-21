@@ -1503,6 +1503,18 @@ fn alias_tiled(allowed: bool, one_heap: bool, tier: i32) -> bool {
     allowed && one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0
 }
 
+/// Clone the live `ID3D12Heap` handles for active alias-pool layouts without
+/// blocking on an in-progress rebuild.
+pub(crate) fn live_heaps() -> Vec<ID3D12Heap> {
+    let Ok(guard) = STATE.try_lock() else {
+        return Vec::new();
+    };
+    let Some(state) = guard.as_ref() else {
+        return Vec::new();
+    };
+    state.layouts.iter().flat_map(|l| l.heaps.iter().cloned()).collect()
+}
+
 /// Whether the alias pool's heaps are kept at `D3D12_RESIDENCY_PRIORITY_HIGH`
 /// (`LARP_RESIDENCY_ALIAS_POOL`: unset or anything but `0` is on), on every card.
 fn alias_pool_high() -> bool {

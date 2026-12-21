@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.1-amd.5 - WDDM residency recovery, FSR masks, typed buffer views and VRAM estimates
+
+- Pin critical per-frame GPU heaps and committed render textures (`FedHeap`, `AliasPool`, `Bind`, local copy slabs, D3D12MA RT/DS targets, and committed RT/DS/UAV textures) at `HIGH` D3D12 residency priority (`LARP_RESIDENCY_HOT_HEAPS`) while keeping streamed textures and geometry/RT tiles at `NORMAL` so WDDM never preemptively demotes them before budget is exceeded.
+- Add automatic post-spill WDDM residency re-promotion (`LARP_RESIDENCY_RECOVERY`): after a transient DXGI over-budget or level-3+ pressure spike followed by sustained free VRAM headroom (>= 384 MiB below budget at pressure level 0), re-assert rising residency priorities across hot heaps, committed textures, geometry/RT tiles, and live D3D12MA texture pools so WDDM migrates demoted allocations back into local VRAM without requiring a game restart.
+- Handle copied FSR masks separately from their producers and omit stale masks after a failed copy.
+- Align stride-12 views at the start of loose buffers without growing the backing heap.
+- Recheck TLAS visibility once before a guarded drop. Preserve existing Radeon hang protections.
+- Reduce temporary allocations for short command lists and mip compaction. Add an opt-in 512 KiB heap for single RT tiles on cards below 10 GiB.
+- Align manual streaming cost estimates with the runtime's 3/8 policy and 2800 MiB cap.
+
 ## 0.8.1 - Launcher startup crash fix with mod proxies and native Ultrawide Auto resolution
 
 **Upgrade from v0.8.0.** Keep your shader cache. Zero shader or runtime changes (all 25,904 verified programs and existing driver pipelines stay 100% warm).

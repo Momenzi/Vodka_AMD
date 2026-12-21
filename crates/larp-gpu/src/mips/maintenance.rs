@@ -184,7 +184,8 @@ struct Group {
     rank: usize,
     hosted: Arc<Hosted>,
     name: Option<Name>,
-    handles: Vec<Member>,
+    // Most textures have just one owner. Aliased handles still grow normally.
+    handles: smallvec::SmallVec<[Member; 1]>,
 }
 
 struct Member {
@@ -219,8 +220,27 @@ fn users_all_shown(store: &Store, g: &Group) -> bool {
     }
 }
 
+// Each page is queried for every shown texture while holding the handles
+// lock. Build the index before locking and preserve the first rank on ties.
+fn heap_ranks(sparse: &[u64]) -> impl Fn(u64) -> Option<usize> + '_ {
+    let mut ranks = crate::host::FastMap::default();
+    if sparse.len() > 8 {
+        ranks.reserve(sparse.len());
+        for (rank, &heap) in sparse.iter().enumerate() {
+            ranks.entry(heap).or_insert(rank);
+        }
+    }
+    move |heap| {
+        if ranks.is_empty() {
+            sparse.iter().position(|&h| h == heap)
+        } else {
+            ranks.get(&heap).copied()
+        }
+    }
+}
+
 fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Option<Vec<Group>> {
-    let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
+    let rank = heap_ranks(sparse);
     let mut guard = caller.acquire_read(lock)?;
     let has_sparse_kept = guard.as_ref().is_some_and(|m| {
         !m.store.kept.is_empty()
@@ -266,7 +286,7 @@ fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Op
             rank: at,
             hosted: hosted.clone(),
             name: r.shown_name,
-            handles: Vec::new(),
+            handles: smallvec::SmallVec::new(),
         });
         if group.name != r.shown_name {
             blocked.insert(key);
@@ -654,7 +674,7 @@ mod refusal_tests {
             rank,
             hosted: hosted.clone(),
             name: None,
-            handles: Vec::new(),
+            handles: smallvec::SmallVec::new(),
         }).collect()
     }
 
