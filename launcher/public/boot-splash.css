@@ -35,17 +35,6 @@ html, body {
   color: var(--fg, #f5f2ee);
 }
 
-.boot-splash-amd {
-  color: var(--accent, #e11d25);
-}
-
-.boot-splash-sub {
-  margin-top: -10px;
-  font: 600 13px/1 system-ui, sans-serif;
-  letter-spacing: 0.08em;
-  color: var(--fg-muted, #b5aca4);
-}
-
 @media (prefers-reduced-motion: no-preference) {
   .boot-splash:not(.is-playing) .dawn-sky,
   .boot-splash:not(.is-playing) .boot-splash-word {

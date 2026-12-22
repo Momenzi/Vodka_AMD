@@ -1,7 +1,7 @@
 [package]
 name = "larp"
 description = "Command-line front end: inspect, census, convert, run."
-version = "0.8.1-amd.5"
+version = "0.9.0-amd.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

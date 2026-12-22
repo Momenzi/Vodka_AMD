@@ -879,15 +879,15 @@ mod tests {
     fn github_release() -> UpdateInfo {
         let page = Source::GitHub.page();
         UpdateInfo {
-            current_version: "0.8.1-amd.1".into(),
-            latest_version: "0.8.1-amd.2".into(),
+            current_version: "0.9.0-amd.1".into(),
+            latest_version: "0.9.0-amd.2".into(),
             update_available: true,
-            release_name: "v0.8.1-amd.2".into(),
-            release_url: format!("{page}/tag/v0.8.1-amd.2"),
+            release_name: "v0.9.0-amd.2".into(),
+            release_url: format!("{page}/tag/v0.9.0-amd.2"),
             notes: "notes".into(),
-            asset_url: Some(format!("{page}/download/v0.8.1-amd.2/{ASSET_NAME}")),
+            asset_url: Some(format!("{page}/download/v0.9.0-amd.2/{ASSET_NAME}")),
             asset_size: Some(1234),
-            checksums_url: Some(format!("{page}/download/v0.8.1-amd.2/{CHECKSUMS_NAME}")),
+            checksums_url: Some(format!("{page}/download/v0.9.0-amd.2/{CHECKSUMS_NAME}")),
             source: Source::GitHub.name().into(),
         }
     }
@@ -897,7 +897,7 @@ mod tests {
         let mut attempts = Vec::new();
         let (info, ()) = download_with_fallback(github_release(), |info| {
             attempts.push(info.source.clone());
-            let base = "https://github.com/Momenzi/Vodka_AMD/releases/download/v0.8.1-amd.2";
+            let base = "https://github.com/Momenzi/Vodka_AMD/releases/download/v0.9.0-amd.2";
             assert_eq!(info.asset_url, Some(format!("{base}/{ASSET_NAME}")));
             assert_eq!(info.checksums_url, Some(format!("{base}/{CHECKSUMS_NAME}")));
             assert!(allowed_update_url(info.asset_url.as_deref().unwrap()));
@@ -909,9 +909,9 @@ mod tests {
         assert_eq!(info.source, "GitHub");
         assert_eq!(
             info.release_url,
-            "https://github.com/Momenzi/Vodka_AMD/releases/tag/v0.8.1-amd.2"
+            "https://github.com/Momenzi/Vodka_AMD/releases/tag/v0.9.0-amd.2"
         );
-        assert_eq!(info.latest_version, "0.8.1-amd.2");
+        assert_eq!(info.latest_version, "0.9.0-amd.2");
     }
 
     #[test]
@@ -1645,7 +1645,7 @@ mod tests {
     #[test]
     fn allowed_github_hosts_rejects_untrusted_urls() {
         assert!(allowed_update_url(
-            "https://github.com/Momenzi/Vodka_AMD/releases/download/v0.8.1-amd.2/vodka-win64.zip"
+            "https://github.com/Momenzi/Vodka_AMD/releases/download/v0.9.0-amd.1/vodka-win64.zip"
         ));
         assert!(allowed_update_url(
             "https://objects.githubusercontent.com/abc/vodka-win64.zip"
@@ -1665,7 +1665,7 @@ mod tests {
     #[test]
     fn github_redirects_check_each_hop_and_stop_at_ten() {
         let github = url(
-            "https://github.com/Momenzi/Vodka_AMD/releases/download/v0.8.1-amd.2/vodka-win64.zip",
+            "https://github.com/Momenzi/Vodka_AMD/releases/download/v0.9.0-amd.1/vodka-win64.zip",
         );
         let cdn = url("https://release-assets.githubusercontent.com/asset?sig=test");
         assert!(allowed_redirect(std::slice::from_ref(&github), &cdn));

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "VODKA - AMD",
-  "version": "0.8.1-amd.5",
-  "identifier": "com.momenzi.vodka-amd",
+  "productName": "VODKA",
+  "version": "0.9.0-amd.1",
+  "identifier": "app.skuza.vodka",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://127.0.0.1:1420",
@@ -13,7 +13,7 @@
     "windows": [{
       "label": "main",
       "create": false,
-      "title": "VODKA - AMD · by Momenzi",
+      "title": "VODKA",
       "decorations": false,
       "width": 1040,
       "height": 700,

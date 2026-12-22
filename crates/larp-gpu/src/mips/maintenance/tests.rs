@@ -1,16 +1,5 @@
 use super::*;
 
-#[test]
-fn indexed_heap_ranks_preserve_first_match_and_missing_heaps() {
-    for n in [0, 1, 8, 9, COMPACT_HEAPS] {
-        let ids: Vec<_> = (0..n).map(|i| ((i % 13) as u64) << 16).collect();
-        let rank = heap_ranks(&ids);
-        for heap in (0..16).map(|i| i << 16).chain([u64::MAX]) {
-            assert_eq!(rank(heap), ids.iter().position(|&id| id == heap));
-        }
-    }
-}
-
 const NAME: Name = Name {
     path: 3,
     index: 2,
@@ -254,7 +243,7 @@ fn calm_compaction_slices_and_submission_deadline_bound_work_and_allow_concurren
             rank: 0,
             hosted: Hosted::for_compaction_test(7),
             name: None,
-            handles: smallvec::SmallVec::new(),
+            handles: Default::default(),
         })
         .collect();
     let expired = Limits {
@@ -276,7 +265,7 @@ fn per_look_limits_include_abandoned_placements_but_exclude_unsupported_formats(
                 rank: 0,
                 hosted: Hosted::for_compaction_test(7),
                 name: None,
-                handles: smallvec::SmallVec::new(),
+                handles: Default::default(),
             })
             .collect()
     };

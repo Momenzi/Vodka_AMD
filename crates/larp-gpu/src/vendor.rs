@@ -185,6 +185,13 @@ impl TranslationProfile {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SamplerPriming {
+    Disabled,
+    NativeRoots,
+    WinePipelines,
+}
+
 pub(crate) struct HostPolicy {
     pub translator: TranslatorPolicy,
     pub translation_supported: bool,
@@ -195,7 +202,9 @@ pub(crate) struct HostPolicy {
     pub driver_version: Option<u64>,
     pub shadow_od: bool,
     pub journal_startup_psos: bool,
-    pub static_sampler_order_nvidia: bool,
+    pub sampler_priming: SamplerPriming,
+    /// Zero disables extra full barriers between title dispatches.
+    pub compute_run_limit: u32,
     pub adaptive_driver_cache: bool,
     pub skip_amd_glass_prepass: bool,
     glass_setting: &'static str,
@@ -205,14 +214,25 @@ pub(crate) struct HostPolicy {
     pub radeon_descriptor_holds: bool,
     pub cbv_stride_word: bool,
     pub tiles_after_copies: bool,
+    /// Whether the copy queue's work runs beside the graphics queue's. Not
+    /// on native NVIDIA: both API queues were measured on one hardware
+    /// queue, so a copy list runs behind the graphics work already queued
+    /// and the submission behind it waits for it. Elsewhere it is taken to,
+    /// until measured (`LARP_COPY_QUEUE_PARALLEL=0` or `1` overrides).
+    pub copy_queue_parallel: bool,
     pub tiled_alias_allowed: bool,
     pub whole_buffers: bool,
     pub limit_pager_budget: bool,
     pub drop_unbuilt_rt: bool,
     pub keep_blas_compaction: bool,
+    pub full_tlas_builds: bool,
     pub compact_prebuilt_rt: bool,
     pub keep_updatable_rt_whole: bool,
     pub order_rt_position_copies: bool,
+    /// Maximum builds between UAV barriers, or zero for hazard-based ordering only.
+    pub rt_max_concurrent_builds: u32,
+    pub stage_post_build_in_vram: bool,
+    pub rr_preset_f_driver_check: bool,
     // Snapshot for reporting. The translator owns this switch and its override.
     pub bvh_fences: bool,
     /// Barrier folding & parked command-list closes (`LARP_FOLD_BARRIERS`, off by default on AMD).
@@ -234,6 +254,7 @@ impl HostPolicy {
     ) -> Self {
         let family = GpuFamily::detect(vendor, device_id, name);
         let amd = vendor == Vendor::Amd;
+        let rdna2 = family == GpuFamily::Rdna2;
         let native_nvidia = vendor == Vendor::Nvidia && !wine;
         let nvidia_wine = vendor == Vendor::Nvidia && wine;
         let driver_version = if !wine && family == GpuFamily::NvidiaBlackwell {
@@ -270,7 +291,18 @@ impl HostPolicy {
             driver_version,
             shadow_od: affected_shadow_driver(driver_version),
             journal_startup_psos: amd && wine,
-            static_sampler_order_nvidia: native_nvidia,
+            sampler_priming: if native_nvidia {
+                SamplerPriming::NativeRoots
+            } else if nvidia_wine && setting("LARP_WINE_STATIC_SAMPLER_ORDER").as_deref().map(str::trim) == Some("1") {
+                SamplerPriming::WinePipelines
+            } else {
+                SamplerPriming::Disabled
+            },
+            compute_run_limit: if nvidia_wine {
+                setting("LARP_COMPUTE_RUN").and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+            } else {
+                0
+            },
             adaptive_driver_cache: native_nvidia,
             skip_amd_glass_prepass: amd && !glass.unwrap_or(family == GpuFamily::Rdna3),
             glass_setting,
@@ -281,22 +313,48 @@ impl HostPolicy {
             radeon_descriptor_holds: amd,
             cbv_stride_word: amd,
             tiles_after_copies: new_tiles_after_copies(amd, setting("LARP_TILES_AFTER_COPIES").as_deref()),
+            copy_queue_parallel: copy_queue_parallel(native_nvidia, setting("LARP_COPY_QUEUE_PARALLEL").as_deref()),
             tiled_alias_allowed,
             whole_buffers: setting("LARP_WINE_NO_SPARSE").map_or(nvidia_wine, |v| v.trim() != "0"),
             limit_pager_budget: nvidia_wine,
             drop_unbuilt_rt: drop_unbuilt_for(amd, setting("LARP_DROP_UNBUILT_RT").as_deref()),
             keep_blas_compaction: amd,
-            // Enable on native Windows NVIDIA and native Windows AMD RDNA 2
-            // (RX 6000, verified stable and saves ~300–450 MB of RT slab VRAM).
-            // Keep disabled by default on RDNA 3/4 (Clancy reported device loss
-            // on RX 9000 during prebuilt copies) and Wine.
+            full_tlas_builds: match setting("LARP_RT_FULL_TLAS").as_deref().map(str::trim) {
+                Some("0") => false,
+                Some("1") => true,
+                // Native Windows RDNA 2 runs incremental TLAS refits cleanly without
+                // the per-frame full-rebuild GPU stalls seen on RX 6600 XT.
+                _ => amd && !(rdna2 && !wine),
+            },
+            // Enable on native Windows NVIDIA (non-Blackwell) and native Windows AMD RDNA 2
+            // (RX 6000, verified stable and saves ~300-450 MB of RT slab VRAM).
+            // Prebuilt copies have caused device loss on RX 9000 and RTX 50
+            // cards (#4149, #4322). Keep explicit opt-ins for diagnostics.
             compact_prebuilt_rt: match setting("LARP_RT_COMPACT_PREBUILT").as_deref().map(str::trim) {
                 Some("0") => false,
                 Some("1") => true,
-                _ => native_nvidia || (amd && !wine && family == GpuFamily::Rdna2),
+                _ => (native_nvidia && family != GpuFamily::NvidiaBlackwell) || (amd && !wine && rdna2),
             },
             keep_updatable_rt_whole: nvidia_wine,
-            order_rt_position_copies: nvidia_wine,
+            // The #4910 workarounds can hang RDNA 3 and 4 (#4979). Native Windows RDNA 2
+            // already orders RT positions via rt_global_barriers + bvh_fences, so avoid
+            // extra per-batch UAV stalls there while preserving Wine RDNA 2 / opt-ins.
+            order_rt_position_copies: match setting("LARP_RT_ORDER_POSITION_COPIES").as_deref().map(str::trim) {
+                Some("0") => false,
+                Some("1") => true,
+                _ => nvidia_wine || (rdna2 && wine),
+            },
+            // Limit long runs of independent builds on Wine RDNA 2 (#4910); native Windows
+            // RDNA 2 ran unbounded batches cleanly in v0.8.1-amd.x without 4-build barriers.
+            rt_max_concurrent_builds: setting("LARP_RT_MAX_BATCH")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(if rdna2 && wine { 4 } else { 0 }),
+            stage_post_build_in_vram: match setting("LARP_RT_STAGE_POST_BUILD").as_deref().map(str::trim) {
+                Some("0") => false,
+                Some("1") => true,
+                _ => rdna2,
+            },
+            rr_preset_f_driver_check: native_nvidia,
             bvh_fences: amd,
             fold_barriers: fold_barriers_setting(setting("LARP_FOLD_BARRIERS").as_deref(), amd),
             rt_global_barriers: rt_global_barriers_setting(setting("LARP_RT_GLOBAL_BARRIERS").as_deref(), amd),
@@ -330,10 +388,17 @@ impl HostPolicy {
     }
 
     fn log(&self) {
+        if self.family == GpuFamily::Rdna4 && self.compact_prebuilt_rt {
+            tracing::warn!("LARP_RT_COMPACT_PREBUILT=1 can cause device loss on RDNA 4");
+        }
+        if self.compute_run_limit != 0 {
+            tracing::info!(limit = self.compute_run_limit, "LARP_COMPUTE_RUN: synchronizing between compute runs");
+        }
         let quirks = [
             (self.shadow_od, "shadow-od"),
             (self.journal_startup_psos, "journal-startup-psos"),
-            (self.static_sampler_order_nvidia, "sampler-order"),
+            (self.sampler_priming == SamplerPriming::NativeRoots, "sampler-order"),
+            (self.sampler_priming == SamplerPriming::WinePipelines, "sampler-pipelines"),
             (self.adaptive_driver_cache, "adaptive-cache"),
             (self.skip_amd_glass_prepass, "skip-glass"),
             (self.compiler_guard, "compiler-guard"),
@@ -341,18 +406,21 @@ impl HostPolicy {
             (self.radeon_descriptor_holds, "descriptor-holds"),
             (self.cbv_stride_word, "cbv-stride"),
             (self.tiles_after_copies, "tiles-after-copies"),
+            (!self.copy_queue_parallel, "one-hardware-queue"),
             (self.tiled_alias_allowed, "tiled-alias-allowed"),
             (self.whole_buffers, "whole-buffers"),
             (self.limit_pager_budget, "pager-cap"),
             (self.drop_unbuilt_rt, "drop-unbuilt-rt"),
             (self.keep_blas_compaction, "blas-compaction"),
+            (self.full_tlas_builds, "full-tlas-builds"),
             (self.compact_prebuilt_rt, "compact-prebuilt-rt"),
             (self.keep_updatable_rt_whole, "whole-updatable-rt"),
             (self.order_rt_position_copies, "order-position-copies"),
+            (self.stage_post_build_in_vram, "stage-post-build-in-vram"),
             (self.bvh_fences, "bvh-fences"),
-            (!self.fold_barriers, "no-fold-barriers"),
+            (self.fold_barriers, "fold-barriers"),
             (self.rt_global_barriers, "rt-global-barriers"),
-            (!self.async_compute_default, "direct-compute-default"),
+            (self.async_compute_default, "async-compute-default"),
             (emit::heap_first_lane_enabled(), "heap-first-lane"),
             (emit::coherent_views_enabled(), "coherent-views"),
             (emit::no_live_quads(), "no-live-quads"),
@@ -370,6 +438,7 @@ impl HostPolicy {
         let active: Vec<_> = quirks.into_iter().filter_map(|(on, name)| on.then_some(name)).collect();
         tracing::info!(
             vendor = ?self.vendor, family = ?self.family,
+            rt_max_concurrent_builds = self.rt_max_concurrent_builds,
             vendor_id = format_args!("{:#06x}", self.vendor.id()),
             device = format_args!("{:#06x}", self.device_id),
             driver = driver.as_deref(), quirks = %active.join(","),
@@ -403,7 +472,7 @@ pub(crate) fn selected() -> bool {
 
 /// Whether the VRAM estimator should apply the non-tiled/uncompacted pool delta.
 pub(crate) fn vram_model_uncompacted_pool(arch: &str, observed_vendor: Option<u32>) -> bool {
-    arch.starts_with("rdna") || ((arch.is_empty() || arch == "unknown") && observed_vendor == Some(AMD))
+    arch.starts_with("rdna") || observed_vendor == Some(AMD)
 }
 
 fn publish_translator_facts(policy: &HostPolicy, wave: Option<u32>, null_slot: Option<u32>) {
@@ -458,6 +527,13 @@ pub fn stand_in_for(profile: TranslationProfile) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Whether this process runs under Wine, for callers outside this crate
+/// (the HLE exit path, #3842). Probes ntdll directly, so it holds before
+/// and after the host is selected.
+pub fn runs_under_wine() -> bool {
+    crate::host::on_wine()
+}
+
 /// Pre-device probes and offline WARP must not initialize or lock in a real host.
 pub(crate) fn policy() -> &'static HostPolicy {
     /// Offline/pre-init fallback only. Assume native execution (wine = false)
@@ -470,6 +546,12 @@ pub(crate) fn policy() -> &'static HostPolicy {
 /// For wording only: the host device is on an NVIDIA GPU.
 pub(crate) fn nvidia() -> bool {
     policy().vendor == Vendor::Nvidia
+}
+
+/// Graphics shaders on NVIDIA use a runtime-zero CBV row offset (#2811).
+/// Queries the published translator fact so offline/stand-in and live hosts agree.
+pub(crate) fn dynamic_graphics_user_rows() -> bool {
+    emit::host_nvidia()
 }
 
 /// For wording only: the host device is on an RTX 50 GPU, which has every
@@ -511,6 +593,16 @@ fn new_tiles_after_copies(amd: bool, setting: Option<&str>) -> bool {
         Some("0") => false,
         Some("1") => true,
         _ => amd,
+    }
+}
+
+/// [`HostPolicy::copy_queue_parallel`]: measured false on native NVIDIA
+/// alone, so every other adapter keeps the copy queue as it was.
+fn copy_queue_parallel(native_nvidia: bool, setting: Option<&str>) -> bool {
+    match setting.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => !native_nvidia,
     }
 }
 
@@ -624,6 +716,18 @@ mod tests {
         for setting in [None, Some(""), Some("unknown")] {
             assert!(new_tiles_after_copies(true, setting));
             assert!(!new_tiles_after_copies(false, setting));
+        }
+    }
+
+    #[test]
+    fn the_copy_queue_runs_beside_graphics_everywhere_but_native_nvidia() {
+        for setting in [None, Some(""), Some("unknown"), Some("on")] {
+            assert!(!copy_queue_parallel(true, setting));
+            assert!(copy_queue_parallel(false, setting));
+        }
+        for native_nvidia in [false, true] {
+            assert!(!copy_queue_parallel(native_nvidia, Some(" 0 ")));
+            assert!(copy_queue_parallel(native_nvidia, Some(" 1 ")));
         }
     }
 
@@ -811,16 +915,39 @@ mod tests {
     }
 
     #[test]
+    fn full_tlas_builds_default_to_radeon_and_allow_explicit_overrides() {
+        for (pci, id, amd) in [(AMD, 0x73df, true), (AMD, 0x7550, true), (NVIDIA, 0x2684, false)] {
+            for wine in [false, true] {
+                let expected_default = amd && !(id == 0x73df && !wine);
+                assert_eq!(defaults(pci, id, wine).full_tlas_builds, expected_default);
+                for (value, expected) in [(" 0 ", false), ("1", true), ("auto", expected_default)] {
+                    let p = HostPolicy::detect(Vendor::from(pci), id, "", wine, || None, |key| {
+                        (key == "LARP_RT_FULL_TLAS").then(|| value.to_owned()).ok_or(VarError::NotPresent)
+                    });
+                    assert_eq!(p.full_tlas_builds, expected);
+                    assert_eq!(p.keep_blas_compaction, amd);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn compaction_default_follows_the_vendor_policy_and_the_variable() {
         for (pci, id) in [
-            (NVIDIA, 0x2684), (AMD, 0x73df), (AMD, 0x744c), (AMD, 0x7550),
+            (NVIDIA, 0x2684), (NVIDIA, 0x2d59), (AMD, 0x73df), (AMD, 0x744c), (AMD, 0x7550),
             (AMD, 0xffff), (0x8086, 0x7550), (0x1234, 0),
         ] {
             for wine in [false, true] {
-                let default = !wine && (pci == NVIDIA || (pci == AMD && id == 0x73df));
-                assert_eq!(defaults(pci, id, wine).compact_prebuilt_rt, default);
+                let name = match id {
+                    0x2d59 => "GeForce RTX 5070",
+                    0x2684 => "GeForce RTX 4090",
+                    _ => "",
+                };
+                let default = !wine && ((pci == NVIDIA && id != 0x2d59) || (pci == AMD && id == 0x73df));
+                let p = HostPolicy::defaults(Vendor::from(pci), id, name, wine, || None);
+                assert_eq!(p.compact_prebuilt_rt, default);
                 for (value, expected) in [(" 1 ", true), ("0", false), ("unknown", default)] {
-                    let p = HostPolicy::detect(Vendor::from(pci), id, "", wine, || None, |key| {
+                    let p = HostPolicy::detect(Vendor::from(pci), id, name, wine, || None, |key| {
                         (key == "LARP_RT_COMPACT_PREBUILT").then(|| value.to_owned()).ok_or(VarError::NotPresent)
                     });
                     assert_eq!(p.compact_prebuilt_rt, expected);
@@ -840,6 +967,38 @@ mod tests {
                         (key == "LARP_ALIAS_TILED").then(|| value.to_owned()).ok_or(VarError::NotPresent)
                     });
                     assert_eq!(p.tiled_alias_allowed, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wine_sampler_pipelines_require_an_explicit_nvidia_opt_in() {
+        use SamplerPriming::*;
+        for (vendor, wine, enabled, disabled) in [
+            (Vendor::Nvidia, true, WinePipelines, Disabled),
+            (Vendor::Nvidia, false, NativeRoots, NativeRoots),
+            (Vendor::Amd, true, Disabled, Disabled),
+            (Vendor::Amd, false, Disabled, Disabled),
+        ] {
+            for value in [" 1 ", "0", "", "true"] {
+                let p = HostPolicy::detect(vendor, 0, "", wine, || None, |key| {
+                    (key == "LARP_WINE_STATIC_SAMPLER_ORDER").then(|| value.to_owned()).ok_or(VarError::NotPresent)
+                });
+                assert_eq!(p.sampler_priming, if value.trim() == "1" { enabled } else { disabled });
+            }
+        }
+    }
+
+    #[test]
+    fn compute_runs_are_unlimited_unless_enabled_on_nvidia_wine() {
+        for vendor in [Vendor::Nvidia, Vendor::Amd] {
+            for wine in [true, false] {
+                for (value, limit) in [(None, 0), (Some(" 64 "), 64), (Some("0"), 0), (Some("-1"), 0), (Some("many"), 0)] {
+                    let p = HostPolicy::detect(vendor, 0, "", wine, || None, |key| {
+                        value.filter(|_| key == "LARP_COMPUTE_RUN").map(str::to_owned).ok_or(VarError::NotPresent)
+                    });
+                    assert_eq!(p.compute_run_limit, if vendor == Vendor::Nvidia && wine { limit } else { 0 });
                 }
             }
         }
@@ -867,8 +1026,10 @@ mod tests {
                 );
                 assert_eq!(p.probe_large_heap, !wine && !amd);
                 assert_eq!(p.tiled_alias_allowed, !wine);
-                assert_eq!(p.static_sampler_order_nvidia, nv && !wine);
+                assert_eq!(p.sampler_priming, if nv && !wine { SamplerPriming::NativeRoots } else { SamplerPriming::Disabled });
                 assert_eq!(p.adaptive_driver_cache, nv && !wine);
+                // AMD, Wine and unknown adapters keep the copy queue.
+                assert_eq!(p.copy_queue_parallel, !(nv && !wine));
                 assert!(!p.shadow_od);
                 for flag in [
                     p.bvh_fences,
@@ -880,15 +1041,34 @@ mod tests {
                 ] {
                     assert_eq!(flag, amd);
                 }
-                for flag in [
-                    p.limit_pager_budget,
-                    p.whole_buffers,
-                    p.keep_updatable_rt_whole,
-                    p.order_rt_position_copies,
-                ] {
+                let rdna2 = amd && id == 0x73df;
+                assert_eq!(p.full_tlas_builds, amd && !(rdna2 && !wine));
+                assert_eq!(p.order_rt_position_copies, (rdna2 && wine) || (nv && wine));
+                assert_eq!(p.stage_post_build_in_vram, rdna2);
+                assert_eq!(p.rt_max_concurrent_builds, if rdna2 && wine { 4 } else { 0 });
+                for flag in [p.limit_pager_budget, p.whole_buffers, p.keep_updatable_rt_whole] {
                     assert_eq!(flag, nv && wine);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn rt_build_overrides_allow_unbounded_batches_and_preserve_invalid_defaults() {
+        for (pci, id, order, batch, stage, expected) in [
+            (AMD, 0x73bf, " 0 ", "0", " 0 ", (false, 0, false)),
+            (AMD, 0x73bf, "auto", "-1", "auto", (false, 0, true)),
+            (AMD, 0x744c, "0", " 8 ", " 1 ", (false, 8, true)),
+            (AMD, 0x7550, "1", "0", "auto", (true, 0, false)),
+            (NVIDIA, 0x2684, "1", "2", "1", (true, 2, true)),
+        ] {
+            let p = HostPolicy::detect(Vendor::from(pci), id, "", false, || None, |key| match key {
+                "LARP_RT_ORDER_POSITION_COPIES" => Ok(order.into()),
+                "LARP_RT_MAX_BATCH" => Ok(batch.into()),
+                "LARP_RT_STAGE_POST_BUILD" => Ok(stage.into()),
+                _ => Err(VarError::NotPresent),
+            });
+            assert_eq!((p.order_rt_position_copies, p.rt_max_concurrent_builds, p.stage_post_build_in_vram), expected);
         }
     }
 
@@ -1303,10 +1483,7 @@ mod tests {
             ("host.rs", "let wine = on_wine();"),
             ("nvprofile.rs", "if crate::host::on_wine() {"),
             ("pipeline/blobs.rs", "if !crate::host::on_wine() {"),
-            (
-                "pipeline/blobs.rs",
-                "if DIR.get().is_none() || !crate::host::on_wine() {",
-            ),
+            ("pipeline/blobs.rs", "if !crate::host::on_wine() {"),
             (
                 "pipeline/make.rs",
                 "on_wine: bool,",
@@ -1316,7 +1493,6 @@ mod tests {
                 "pipeline/make.rs",
                 "let mode = parse_preload_no_depth_mode(env.as_deref(), crate::host::on_wine(), tight_vram);",
             ),
-            ("pipeline/samplers.rs", "if crate::host::on_wine() || !nvidia(device) {"),
             (
                 "pipeline.rs",
                 "let mb = worker_stack_mb(crate::host::on_wine(), std::env::var(\"LARP_WORKER_STACK_MB\").ok().as_deref());",
@@ -1487,7 +1663,6 @@ mod tests {
             ("shader/emit/shader/nonuniform.rs", "lower::host_is_rdna2(),"),
             ("shader/emit/shader.rs", "pub fn set_view_heap_limit(null_slot: u32) {"),
             ("shader/emit/shader.rs", "pub fn set_view_title_limit(null_slot: u32) {"),
-            ("pipeline/samplers.rs", ".is_ok_and(|d| d.VendorId == 0x10de)"),
             ("shader_replace.rs", "larp_shader::emit::host_is_amd(),"),
             // Guest adapter identity, candidate selection and device setup.
             ("dxgi.rs", "vendor: crate::vendor::AMD,"),

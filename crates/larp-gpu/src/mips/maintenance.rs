@@ -361,15 +361,10 @@ struct Refusals {
     resume_after: Vec<Option<(u64, usize)>>,
 }
 
-/// Per-pass compaction work slice.
-/// - Calm (`!over_target && !at_budget && level == 0`): smaller background tidy
-///   (`COMPACT_CALM_TEXTURES` / `COMPACT_CALM_BYTES`).
-/// - Pressure (`over_target || level > 0`, under budget): bounded pressure slice
-///   (`COMPACT_MOST_TEXTURES` / `COMPACT_MOST_BYTES`) so fragmented heaps pack
-///   without multi-GB GPU copy storms.
-/// - At/over DXGI budget (`at_budget`): throttle back down to the smaller calm
-///   slice so relocation does not double transient VRAM or flood copy bandwidth
-///   while WDDM is already spilling over PCIe.
+/// Per-pass compaction work slice. When VRAM is healthy (`!over_target` and
+/// `level == 0`), keep slices smaller so `Host::mips_send` does not absorb a
+/// 48-texture / 32 MiB copy & descriptor-remake burst in a single frame.
+/// Synchronous submission-thread passes also carry a tight wall-clock deadline.
 const COMPACT_SYNC_CALM_US: u64 = 1_000;
 const COMPACT_SYNC_PRESSURE_US: u64 = 3_000;
 

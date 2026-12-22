@@ -2,11 +2,11 @@
   <img src="docs/screenshots/vodka-amd-banner.jpg" alt="VODKA_AMD — RDNA 2 · DirectX 12 · FSR 3.1" width="100%" />
 </p>
 
-# Vodka_AMD — Experimental AMD RDNA 2 Fork of VODKA (`v0.8.1-amd.5`)
+# Vodka_AMD — Experimental AMD RDNA 2 Fork of VODKA (`v0.9.0-amd.1`)
 
 > **⚠️ Experimental / Community-Tested AMD RDNA 2 Fork**
 >
-> This fork rebases **Vodka_AMD** onto **VODKA v0.8.1** (by **skuza**) and adds dedicated **AMD RDNA 2 stability, 8 GB VRAM heap isolation & RT compaction, CPU prep, texture-streaming, custom red overlay, built-in F1 Cash Mod Menu, and a dedicated `VODKA - AMD` Launcher (`vodka-launcher.exe`)** wired directly to `Momenzi/Vodka_AMD`.
+> This fork rebases **Vodka_AMD** onto **VODKA v0.9.0** (by **skuza**) and adds dedicated **AMD RDNA 2 stability, 8 GB VRAM heap isolation & RT compaction, WDDM residency management, low-overhead RDNA 2 RT defaults, custom red overlay, built-in F1 Cash Mod Menu, and a dedicated `VODKA - AMD` Launcher (`vodka-launcher.exe`)** wired directly to `Momenzi/Vodka_AMD`.
 >
 > **Important:** Primarily developed and tested on my **AMD Radeon RX 6600 XT (8 GB, RDNA 2)** (plus community verification on **RX 6600 8 GB non-XT** with 2.5+ hour zero-crash sessions). Other AMD GPUs (RX 6000 / 7000 / 9000 series), driver versions, and presets (such as `--console series-x`) may still behave differently — feedback, `vram-observed.json`, and launcher logs are welcome via [GitHub Issues](https://github.com/Momenzi/Vodka_AMD/issues)!
 >
@@ -23,17 +23,27 @@
 | **OS** | Windows 11 Pro x64 |
 | **Preset / Settings** | `--console series-s`, `1920×1080`, FSR `3.1.6` Quality (`1280×720 → 1920×1080`), Native (`frame_generation = off`) or optional FSR FG `2x`, `rt_local_shadows = low`, `rt_lod_light_shadows = off`, `bvh_quality = low` |
 
-## Current Results (`v0.8.1-amd.1`, RX 6600 XT 8 GB @ 1080p FSR Quality, Native / Frame Gen OFF)
+## Current Results (`v0.9.0-amd.1`, RX 6600 XT 8 GB @ 1080p FSR Quality, Native / Frame Gen OFF)
 
-- **Clean Daytime GI, Shadows, Water & Terrain on RDNA 2:** Incorporates VODKA `v0.8.1`'s global AMD plain-branch rewrite (`#3969`), DXR `COMMITTED_TRIANGLE_HIT` ray-query guards (`#2060` + 13 updated DXIL compute shaders `#3699`), distant streetlamp lighting (`cube_arrays.rs`), mirror reflections (`#3543`), and our RDNA 2 `coherent_views` / `first_thread_init` / `BAKE_PIXEL_SHADERS` fixes.
-- **Massive 8 GB VRAM Optimization:** Stays at **`5.6–5.7 GB`** under the **`6.4 GB`** Windows DXGI budget (**700–800 MB headroom**!) with **`Ray tracing: 0.3 GB`** (down from `1.1–1.45 GB`!) and **`Geometry: 0.6–0.7 GB`** — eliminating mid-session WDDM PCIe eviction cliffs while keeping full `1.2–1.3 GB` streamed texture detail.
-- **Stability:** **`0` dropped host pipelines**, zero `0x887A0006` GPU hangs, smooth flat frametime pacing (`Longest: 62–66.7 ms` over 1-minute open-world windows).
+- **VODKA `v0.9.0` Visual & Streaming Upgrades + RDNA 2 Fast Path:** Includes all 183 rebuilt `v0.9.0` replacement shaders (lighting, specular/road/reflection & shadow fixes), 16x Anisotropic Filtering, DirectStorage zlib-off & worker overhaul, non-blocking heap release queue, and our RDNA 2-tuned defaults (`frame_pacing` off by default, incremental TLAS refit, unbounded disjoint RT batches, and `rt_global_barriers` + `bvh_fences`).
+- **8 GB VRAM & RAM Optimization:** Holds **`5.8 GB`** under the **`6.3–6.4 GB`** Windows DXGI budget with **`Ray tracing: 0.4 GB`** and **`Copied per frame: 0.1 MB`**, while cutting system RAM usage significantly (`~8–10.6 GB` vs `13.6 GB` on `v0.8.1`).
+- **Stability:** **`0` dropped host pipelines**, zero `0x887A0006` GPU hangs, smooth flat frametime graph.
 - **Measured Native Performance (Frame Generation OFF, 1080p FSR 3.1.6 Quality):**
-  - **Dense sunny open-world city streets:** **`32–34 FPS` native** (`29.4–31.1 ms`, `1% low: 19–21 FPS`, `5.6–5.7 GB VRAM`, `9.8–10.0 GB RAM`)
-  - **Dusk / night open-world scenes:** **`37–45 FPS` native** (`5.4–5.6 GB VRAM`)
-  - **Optional FSR 3.1.6 Frame Generation `2x`:** scales native `32–45 FPS` to `64–90 FPS` smoothly
+  - **Daytime open-world:** **`32 FPS` native** (`31.6 ms`, `5.8 / 6.0 GB VRAM`, `RT 0.4 GB`, `10,133 pipelines ready`)
+  - **Night neon streets & depot:** **`35–41 FPS` native** (`24.3–28.8 ms`, `1% low: 19–20 FPS`)
+  - **Optional FSR 3.1.6 Frame Generation `2x`:** scales native `32–41 FPS` smoothly
 
-### Present Performance — `v0.8.1-amd.5` (RX 6600 XT 8 GB, 1080p FSR 3.1.6 Quality, Native / Frame Gen OFF)
+### Present Performance — `v0.9.0-amd.1` (RX 6600 XT 8 GB, 1080p FSR 3.1.6 Quality, Native / Frame Gen OFF)
+
+| Daytime Open World (`32 FPS` native · `31.6 ms` · `5.8 GB VRAM` · `RT 0.4 GB`) | Night Neon Street (`35 FPS` native · `28.8 ms` · `1% low: 19`) |
+|---|---|
+| ![Daytime open world 32 FPS native 5.8 GB VRAM](docs/screenshots/v090-amd1-day-apartments-32fps.jpg) | ![Night neon street 35 FPS native](docs/screenshots/v090-amd1-night-hotel-35fps.jpg) |
+
+| Night Bus Depot (`41 FPS` native · `24.3 ms` · `1% low: 20` · `1280×720 → 1080p`) |
+|---|
+| ![Night bus depot 41 FPS native](docs/screenshots/v090-amd1-night-depot-41fps.jpg) |
+
+### Previous `v0.8.1-amd.5` Screenshots (RX 6600 XT 8 GB, 1080p FSR 3.1.6 Quality, Native / Frame Gen OFF)
 
 | Downtown Street (`34 FPS` native · `29.1 ms` · `1280×720 → 1080p`) | The Vault Interior (`35 FPS` native · `28.7 ms` · `1280×720 → 1080p`) |
 |---|---|
@@ -64,6 +74,17 @@
 </p>
 
 *(Generated directly from a real 116-minute continuous gameplay log via [`scripts/telemetry-chart.ps1`](scripts/telemetry-chart.ps1): `1,203` 5-second windows, `29.6 / 30.2 FPS` avg/median, `51.4% ≥ 30 FPS`, `5.95 GB` avg VRAM, `4.73 ms` avg CPU prep, `0` crashes.)*
+
+## What's New in `v0.9.0-amd.1`
+
+1. **Full Rebase onto Upstream VODKA `v0.9.0` (+ 183 Rebuilt `shader-replace/` Shaders):**
+   - **Visual & Rendering Improvements:** Rebuilt all 183 `v0.9.0` replacement shaders (matching `SHADER_PACK_SHA256`), including improved reflections, specular/road shading, lighting & shadow fixes, finite Ultra GI range repair, and **16× Anisotropic Filtering** support.
+   - **Streaming, Memory & Launcher `v0.9.0`:** Upgraded DirectStorage (zlib-off + new worker topology), non-blocking heap release queue, drastically lower system RAM footprint (`~8–10.6 GB`), and `v0.9.0` Desktop Launcher with built-in Benchmark tab, System/PC Setup health checks, and `shader-replace/` integrity verification (wired exclusively to `Momenzi/Vodka_AMD` in Radeon Red).
+2. **RDNA 2 Native FPS & Frame-Time Tuning (`framepace.rs`, `vendor.rs`, `settings.rs`):**
+   - **Smooth Frame Pacing (`frame_pacing`) defaults to `Off`:** Prevents adaptive blocking flips from throttling ~30 FPS RDNA 2 gameplay down to 22–25 FPS while remaining available as a live toggle in Launcher **Settings → Display** and F10.
+   - **Removed redundant `v0.9.0` RDNA 2 RT serialization overhead on native Windows:** Keeps incremental TLAS refits (`full_tlas_builds = false`), unbounded disjoint BLAS/TLAS build batches (`rt_max_concurrent_builds = 0`), and `order_rt_position_copies = false` on native Windows RDNA 2 (where `rt_global_barriers`, `bvh_fences`, and `stage_post_build_in_vram` already maintain zero-hang stability), restoring full **32–41 FPS** native performance while keeping `LARP_RT_*` overrides available.
+3. **Preserved All `Vodka_AMD` 8 GB RDNA 2 Optimizations & Features:**
+   - **Tiled `AliasPool`** and **`compact_prebuilt_rt`** enabled by default on native Windows RDNA 2 (`Ray tracing: 0.4 GB`), `< 10 GiB` auto streaming target (`3/8`, `2,800 MiB` cap) synchronized between runtime pager, in-game advisor, and launcher VRAM model, `< 10 GiB` safety margin `(budget / 24).max(224 MiB)`, auto `PreloadNoDepthMode::Drawn`, `Kind::CardTransient` & `Kind::CardTilesSmall` heap isolation, `LARP_HEAP_TRIM`, **WDDM residency priorities + automatic post-spill recovery**, `F1` English Cash Mod Menu, and **`VODKA - AMD · by Momenzi`** Radeon Red overlay & launcher.
 
 ## What's New in `v0.8.1-amd.5`
 
@@ -117,7 +138,7 @@
 ### Option A: `VODKA - AMD` Launcher (Recommended)
 1. Extract the full **`vodka-win64.zip`** release archive into one folder (e.g. `G:\VODKA-AMD\`). Keep `vodka-launcher.exe`, `vodka.exe`, and the `shader-replace/` folder together.
 2. Run **`vodka-launcher.exe`**, select your game folder (`game_scarlett_master.exe`), install recommended runtimes (`D3D12`, `FSR`, `SDL3`) in **System → Runtimes**, and click **Play**.
-3. The launcher automatically records session logs (accessible in **System → Logs**), checks `Momenzi/Vodka_AMD` for new `v0.8.1-amd.*` updates, and lets you configure graphics/controls without editing `.ini` files by hand.
+3. The launcher automatically records session logs (accessible in **System → Logs**), checks `Momenzi/Vodka_AMD` for new `v0.9.0-amd.*` updates, and lets you configure graphics/controls without editing `.ini` files by hand.
 
 ### Option B: Direct PowerShell CLI
 1. Download required runtimes (no NVIDIA SDKs needed):

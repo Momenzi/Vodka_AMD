@@ -66,7 +66,7 @@ fn native_aa_recovers_from_a_missed_dispatch() {
         max_upscale: size,
         message: None,
     };
-    let run = |gap: bool, explicit: bool, masks: Option<InputAlias>| {
+    let run = |gap: bool, explicit: bool| {
         let (ctx, code) = create(std::ptr::from_ref(&desc).cast());
         assert_eq!(code, ffx::OK);
         let runtime = ctx.runtime.unwrap();
@@ -119,15 +119,13 @@ fn native_aa_recovers_from_a_missed_dispatch() {
             let depth = make(DXGI_FORMAT_R32_FLOAT, false);
             let motion = make(DXGI_FORMAT_R16G16_FLOAT, false);
             let out = make(DXGI_FORMAT_R8G8B8A8_UNORM, true);
-            let mask_textures = masks.map(|_| [make(DXGI_FORMAT_R8_UNORM, false), make(DXGI_FORMAT_R8_UNORM, false)]);
-            let mask_layout = if masks == Some(InputAlias::Ready) { D3D12_RESOURCE_STATE_COMMON } else { read };
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             // These raw D3D12 textures bypass HostTexture::drop. Never feed their
             // recyclable COM addresses to the host's persistent RTV cache.
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                    NumDescriptors: if masks.is_some() { 5 } else { 3 },
+                    NumDescriptors: 3,
                     ..Default::default()
                 })
                 .unwrap();
@@ -139,11 +137,6 @@ fn native_aa_recovers_from_a_missed_dispatch() {
             };
             for (slot, tex) in [&color, &depth, &motion].into_iter().enumerate() {
                 device.CreateRenderTargetView(tex, None, rtv(slot));
-            }
-            if let Some(textures) = &mask_textures {
-                for (i, tex) in textures.iter().enumerate() {
-                    device.CreateRenderTargetView(tex, None, rtv(3 + i));
-                }
             }
             let mut frames = Vec::new();
             for n in 0..4u64 {
@@ -182,35 +175,6 @@ fn native_aa_recovers_from_a_missed_dispatch() {
                     resources[i] = ffx::resource(tex, ffx::STATE_COMPUTE_READ);
                 }
                 resources[OUTPUT] = ffx::resource(&out, ffx::STATE_UNORDERED_ACCESS);
-                if let (Some(kind), Some(textures)) = (masks, &mask_textures) {
-                    // Model the state at the end of a format copy. Compare the same
-                    // mask values in COMMON against ordinary shader-readable inputs.
-                    for (i, tex) in textures.iter().enumerate() {
-                        list.ClearRenderTargetView(rtv(3 + i), &[0.25 + i as f32 * 0.25; 4], None);
-                        list.ResourceBarrier(&[transition(tex, rt, mask_layout)]);
-                    }
-                    let producer = if kind == InputAlias::Ready {
-                        ffx::STATE_UNORDERED_ACCESS
-                    } else {
-                        ffx::STATE_COMPUTE_READ
-                    };
-                    let mut states = resources.map(|r| r.state);
-                    states[4..6].fill(producer);
-                    with_dispatch_resources(
-                        states,
-                        |i| match i {
-                            4 | 5 => (Some(&textures[i - 4]), kind),
-                            _ => (None, InputAlias::Direct),
-                        },
-                        |_| true,
-                        |_, _, _| panic!("unexpected mask transition"),
-                        |host, stated| {
-                            for i in [4, 5] {
-                                resources[i] = ffx::resource(host[i].unwrap(), stated[i]);
-                            }
-                        },
-                    );
-                }
                 let mut d = DispatchUpscale {
                     header: Header::new(ffx::DISPATCH_UPSCALE),
                     command_list: list.as_raw(),
@@ -240,11 +204,6 @@ fn native_aa_recovers_from_a_missed_dispatch() {
                 assert_eq!(reset, n == 0 || (n == 2 && (gap || explicit)));
                 for tex in [&color, &depth, &motion] {
                     list.ResourceBarrier(&[transition(tex, read, rt)]);
-                }
-                if let Some(textures) = &mask_textures {
-                    for tex in textures {
-                        list.ResourceBarrier(&[transition(tex, mask_layout, rt)]);
-                    }
                 }
                 list.ResourceBarrier(&[transition(&out, write, src)]);
                 let (buffer, footprint) = crate::capture::read_back(device, &list, &out).unwrap();
@@ -278,17 +237,12 @@ fn native_aa_recovers_from_a_missed_dispatch() {
             frames
         }
     };
-    let baseline = run(false, false, None);
-    let recovered = run(true, false, None);
-    let reference = run(false, true, None);
-    let direct = run(false, false, Some(InputAlias::Direct));
-    let copied = run(false, false, Some(InputAlias::Ready));
+    let baseline = run(false, false);
+    let recovered = run(true, false);
+    let reference = run(false, true);
     let changed = |a: &[[u8; 3]], b: &[[u8; 3]]| a.iter().zip(b).filter(|(x, y)| x != y).count();
     let mut discriminated = false;
     for n in 0..4 {
-        let mask_diff = changed(&direct[n], &copied[n]);
-        println!("frame {n}, RGB pixels differing between direct and COMMON masks: {mask_diff}");
-        assert_eq!(mask_diff, 0);
         let before = changed(&baseline[n], &reference[n]);
         discriminated |= n >= 2 && before > 0;
         let after = changed(&recovered[n], &reference[n]);

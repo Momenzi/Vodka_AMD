@@ -337,31 +337,16 @@ fn once_failed(what: &str, result: u32) {
     }
 }
 
-use crate::dlss::InputAlias;
-
 // Resolving a mask can record an alias copy from another input. Complete
 // every copy in the original layouts before moving any resource for FSR.
 fn with_dispatch_resources<T, R>(
-    mut original: [u32; 7],
-    mut resolve: impl FnMut(usize) -> (Option<T>, InputAlias),
+    original: [u32; 7],
+    resolve: impl FnMut(usize) -> Option<T>,
     tracked: impl Fn(usize) -> bool,
     mut transition: impl FnMut(usize, u32, u32),
     record: impl FnOnce([Option<T>; 7], [u32; 7]) -> R,
 ) -> R {
-    let host: [_; 7] = std::array::from_fn(|i| {
-        let (resource, placed_alias) = resolve(i);
-        if matches!(i, 4 | 5) && placed_alias == InputAlias::Failed {
-            // Never feed a prior frame's mask to the upscaler after a failed copy.
-            return None;
-        }
-        if matches!(i, 4 | 5) && placed_alias == InputAlias::Ready && resource.is_some() {
-            // The reactive/composition mask is a separate texture in COMMON.
-            // alias_writes already ordered the copy before shader reads. Tell
-            // FSR it is readable and never restore the producer's UAV on it.
-            original[i] = ffx::STATE_COMPUTE_READ;
-        }
-        resource
-    });
+    let host: [_; 7] = std::array::from_fn(resolve);
     let mut stated = original;
     for i in 0..7 {
         let need = if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
@@ -419,8 +404,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let result = with_dispatch_resources(
             title.resources.map(|r| r.state),
             |i| match i {
-                OUTPUT => (crate::dlss::output_resource(list, named[i]), InputAlias::Direct),
-                _ => crate::dlss::input_resource_with_alias(list, named[i]),
+                OUTPUT => crate::dlss::output_resource(list, named[i]),
+                _ => crate::dlss::input_resource(list, named[i]),
             },
             |i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some(),
             |i, from, to| crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to),
@@ -569,42 +554,23 @@ mod dispatch_tests {
                 if matches!(i, 4 | 5) {
                     assert!(events.borrow().is_empty());
                 }
-                (Some(i), if matches!(i, 4 | 5) { InputAlias::Ready } else { InputAlias::Direct })
+                Some(i)
             },
             |_| true,
             |i, from, to| events.borrow_mut().push((i, from, to)),
             |host, stated| {
                 assert_eq!(host, std::array::from_fn(Some));
                 assert_eq!(stated, [READ, READ, READ, READ, READ, READ, UAV]);
-                assert_eq!(events.borrow().len(), 2);
+                assert_eq!(events.borrow().len(), 4);
                 ffx::ERROR
             },
         );
         assert_eq!(result, ffx::ERROR);
         let (read, uav) = (ffx::legacy_state(READ), ffx::legacy_state(UAV));
         assert_eq!(*events.borrow(), [
-            (0, uav, read), (6, read, uav), (6, uav, read), (0, read, uav),
+            (0, uav, read), (4, uav, read), (5, uav, read), (6, read, uav),
+            (6, uav, read), (5, read, uav), (4, read, uav), (0, read, uav),
         ]);
-    }
-
-    #[test]
-    fn only_non_alias_masks_transition_and_return_to_their_producer_layout() {
-        let (read, uav) = (ffx::legacy_state(READ), ffx::legacy_state(UAV));
-        for alias in [None, Some(4), Some(5)] {
-            let mut events = Vec::new();
-            with_dispatch_resources(
-                [READ, READ, READ, READ, UAV, UAV, UAV],
-                |i| (Some(i), if alias == Some(i) { InputAlias::Ready } else { InputAlias::Direct }),
-                |_| true,
-                |i, from, to| events.push((i, from, to)),
-                |_, stated| assert_eq!(stated, [READ, READ, READ, READ, READ, READ, UAV]),
-            );
-            let expected = [
-                (4, uav, read), (5, uav, read), (5, read, uav), (4, read, uav),
-            ];
-            let expected: Vec<_> = expected.into_iter().filter(|e| Some(e.0) != alias).collect();
-            assert_eq!(events, expected);
-        }
     }
 
     #[test]
@@ -612,7 +578,7 @@ mod dispatch_tests {
         let mut moved = Vec::new();
         let result = with_dispatch_resources(
             [READ, READ, READ, UAV, UAV, UAV, UAV],
-            |i| ((i != 3).then_some(i), if i == 5 { InputAlias::Failed } else { InputAlias::Direct }),
+            |i| (!matches!(i, 3 | 5)).then_some(i),
             |i| i != 4,
             |i, _, _| moved.push(i),
             |host, stated| {

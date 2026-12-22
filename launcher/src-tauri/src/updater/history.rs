@@ -11,7 +11,7 @@ pub(super) fn stable(tag: &str) -> Option<SemVer> {
     if tag == core {
         return Some(version);
     }
-    // Accept Vodka_AMD fork release tags such as `v0.8.1-amd.2`.
+    // Accept Vodka_AMD fork release tags such as `v0.9.0-amd.1`.
     let rest = tag.strip_prefix(&format!("{core}-amd."))?;
     let valid_num = !rest.is_empty()
         && rest.bytes().all(|b| b.is_ascii_digit())
@@ -302,19 +302,16 @@ mod tests {
 
     #[test]
     fn amd_fork_tags_are_accepted_and_ordered() {
-        assert!(stable("v0.8.1-amd.1").is_some());
-        assert!(stable("v0.8.1-amd.2").is_some());
-        assert!(stable("v0.8.1-amd.10").is_some());
-        assert!(stable("v0.8.1-amd.01").is_none());
-        assert!(stable("v0.8.1-amd.").is_none());
-        assert!(is_newer("0.8.1-amd.1", "0.8.1-amd.2"));
-        assert!(is_newer("0.8.1-amd.2", "0.8.1-amd.10"));
-        assert!(!is_newer("0.8.1-amd.2", "0.8.1-amd.2"));
-        assert!(rollback_version("v0.8.1-amd.1").is_ok());
-        assert!(rollback_version("v0.8.1-amd.2").is_ok());
-        assert!(rollback_version("v0.8.1-amd.3").is_ok());
-        assert!(rollback_version("v0.8.1-amd.4").is_ok());
-        assert!(rollback_version("v0.8.1-amd.5").is_err());
+        assert!(stable("v0.9.0-amd.1").is_some());
+        assert!(stable("v0.9.0-amd.2").is_some());
+        assert!(stable("v0.9.0-amd.10").is_some());
+        assert!(stable("v0.9.0-amd.01").is_none());
+        assert!(stable("v0.9.0-amd.").is_none());
+        assert!(is_newer("0.9.0-amd.1", "0.9.0-amd.2"));
+        assert!(is_newer("0.9.0-amd.2", "0.9.0-amd.10"));
+        assert!(!is_newer("0.9.0-amd.1", "0.9.0-amd.1"));
+        assert!(rollback_version("v0.8.1-amd.5").is_ok());
+        assert!(rollback_version("v0.9.0-amd.1").is_err());
     }
 
     #[test]
