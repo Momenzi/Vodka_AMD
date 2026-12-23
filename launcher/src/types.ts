@@ -73,6 +73,8 @@ export interface LaunchOptions {
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
+  anyxAot: boolean
+  anyxMipCap8gb: boolean
 }
 
 export interface Theme {
@@ -210,6 +212,37 @@ export interface ProcessStatus {
 export interface LogLine {
   source: string
   text: string
+}
+
+export interface AnyxStatus {
+  exeFound: boolean
+  exePath: string
+  outDir: string
+  storageKind: 'ssd' | 'hdd' | 'unknown'
+  sourceCacheReady: boolean
+  sourceBlobsReady: boolean
+  layerAReady: boolean
+  layerAShaders: number
+  layerABytes: number
+  layerAPolicy: string
+  layerBReady: boolean
+  layerBBlobs: number
+  layerBBytes: number
+  layerBDriver: string
+  layerBMode: string
+  layerBDriverMatches: boolean
+  liveDriver: string
+  busy: boolean
+}
+
+export interface AnyxProgress {
+  active: boolean
+  stage: string
+  done: number | null
+  total: number | null
+  message: string
+  failed: boolean
+  cancelled: boolean
 }
 
 export interface Package {

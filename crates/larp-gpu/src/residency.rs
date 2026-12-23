@@ -398,10 +398,10 @@ pub(crate) fn track_normal_texture(tex: &std::sync::Arc<crate::resource::HostTex
 }
 
 /// Free VRAM headroom required below DXGI budget before re-promoting heaps.
-const RECOVERY_HEADROOM: u64 = 384 << 20;
-/// Duration VRAM must remain comfortably below budget (and at pressure level 0)
+const RECOVERY_HEADROOM: u64 = 224 << 20;
+/// Duration VRAM must remain comfortably below budget (and at pressure level <= 1)
 /// before nudging WDDM to migrate demoted heaps back into local VRAM.
-const RECOVERY_STABLE_MS: u64 = 3_000;
+const RECOVERY_STABLE_MS: u64 = 2_000;
 /// Minimum interval between consecutive WDDM re-promotion passes.
 const RECOVERY_COOLDOWN_MS: u64 = 15_000;
 
@@ -435,7 +435,7 @@ impl SpillRecovery {
         if !self.spill_pending {
             return false;
         }
-        let healthy = pressure_level == 0 && used.saturating_add(RECOVERY_HEADROOM) <= budget;
+        let healthy = pressure_level <= 1 && used.saturating_add(RECOVERY_HEADROOM) <= budget;
         if !healthy {
             self.stable_since = None;
             return false;
@@ -632,26 +632,26 @@ mod tests {
 
         // Arm on spill.
         assert!(!r.observe(20_000, over, budget, 4, true));
-        // Does not fire while pressure level > 0 or headroom < RECOVERY_HEADROOM.
-        assert!(!r.observe(21_000, healthy, budget, 1, false));
+        // Does not fire while pressure level > 1 or headroom < RECOVERY_HEADROOM.
+        assert!(!r.observe(21_000, healthy, budget, 2, false));
         assert!(!r.observe(25_000, tight, budget, 0, false));
-        // Healthy headroom starts the 3 s stability timer.
+        // Healthy headroom starts the 2 s stability timer.
         assert!(!r.observe(26_000, healthy, budget, 0, false));
-        assert!(!r.observe(28_999, healthy, budget, 0, false));
-        // Fires once stable for >= 3 s.
-        assert!(r.observe(29_000, healthy, budget, 0, false));
+        assert!(!r.observe(27_999, healthy, budget, 0, false));
+        // Fires once stable for >= 2 s.
+        assert!(r.observe(28_000, healthy, budget, 0, false));
         // Disarmed after firing.
         assert!(!r.observe(40_000, healthy, budget, 0, false));
 
         // Second spill inside 15 s cooldown waits until cooldown expires.
         assert!(!r.observe(32_000, over, budget, 4, true));
         assert!(!r.observe(33_000, healthy, budget, 0, false));
-        assert!(!r.observe(43_999, healthy, budget, 0, false));
-        assert!(r.observe(44_000, healthy, budget, 0, false));
+        assert!(!r.observe(42_999, healthy, budget, 0, false));
+        assert!(r.observe(43_000, healthy, budget, 0, false));
 
         // Near-budget level-3 pressure also arms recovery once cooldown has passed.
         assert!(!r.observe(60_000, tight, budget, 3, false));
-        assert!(!r.observe(61_000, healthy, budget, 0, false));
-        assert!(r.observe(64_000, healthy, budget, 0, false));
+        assert!(!r.observe(61_000, healthy, budget, 1, false));
+        assert!(r.observe(63_000, healthy, budget, 1, false));
     }
 }

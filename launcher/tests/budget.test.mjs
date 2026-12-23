@@ -101,9 +101,9 @@ test('Radeon estimates imported DLSS multi-frame settings as FSR 2x and preserve
 
 test('manual streaming estimates use pager Auto by physical size, available budget and Wine policy', () => {
   for (const [gb, budget, linux, streamBudget, delta] of [
-    [8, 7200, false, 3600, 270], [8, 7600, false, 2800, 0], [8, 6800, false, 3400, 255],
-    [8, 6801, false, 2555, 1], [10, 7200, false, 3977, 0], [12, 7200, false, 3600, -113],
-    [0, 7200, false, 2700, 0], [0, 11000, false, 3977, 0],
+    [8, 7200, false, 3600, 435], [8, 7600, false, 2150, 0], [8, 6800, false, 3400, 408],
+    [8, 6801, false, 2045, 1], [10, 7200, false, 3977, 0], [12, 7200, false, 3600, -113],
+    [0, 7200, false, 2150, 0], [0, 11000, false, 3977, 0],
     [8, 7200, true, 2400, 0], [8, 7200, true, 3600, 360], [12, 11000, true, 3000, 0],
     [8, 10000, true, 2730, 0], [8, 7201, true, 2405, 1],
   ]) {

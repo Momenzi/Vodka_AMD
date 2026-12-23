@@ -531,23 +531,30 @@ pub(crate) fn on_disk(name: &str) -> bool {
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
-    let Some(dir) = entries() else { return false };
-    if let Some(key) = parse_hex(name) {
-        return disk_index(dir).contains(&key);
+    // Check packed Layer B in RAM first (O(log N), zero NTFS syscalls).
+    if crate::anyx_aot::has_pso_blob_for_skip(name) {
+        return true;
     }
-    std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+    entries().is_some_and(|dir| {
+        if let Some(key) = parse_hex(name) {
+            disk_index(dir).contains(&key)
+        } else {
+            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+        }
+    })
 }
 
 #[derive(Clone, Copy)]
 enum BlobSource {
     Queued,
     Disk,
+    AnyxAot,
 }
 
 impl BlobSource {
     fn accepted(self, loaded: &AtomicU64, disk_loaded: &AtomicU64) {
         loaded.fetch_add(1, Relaxed);
-        if matches!(self, Self::Disk) {
+        if matches!(self, Self::Disk | Self::AnyxAot) {
             disk_loaded.fetch_add(1, Relaxed);
         }
     }
@@ -563,23 +570,31 @@ enum Found {
     Damaged,
 }
 
-/// The entry named `name`: still in the writer's queue, or on disk.
+/// The entry named `name`: still in the writer's queue, in packed Layer B
+/// (`blobs.anyxpso` via single-file `seek_read`, avoiding NTFS per-file opens),
+/// or on local disk.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
         return Found::Blob(blob.clone(), BlobSource::Queued);
     }
-    let Some(dir) = entries() else { return Found::Absent };
-    let _zone = larp_tracy::zone!("pipeline blob: read");
-    let began = Instant::now();
-    let bytes = std::fs::read(path_of(dir, name));
-    let found = match bytes {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
-        Err(_) => Found::Damaged,
-        Ok(bytes) => validated_payload(&bytes)
-            .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload), BlobSource::Disk)),
-    };
-    COUNTS.read.add(began.elapsed());
-    found
+    if let Some(aot_blob) = crate::anyx_aot::try_load_pso_blob(name) {
+        return Found::Blob(Arc::from(aot_blob), BlobSource::AnyxAot);
+    }
+    if let Some(dir) = entries() {
+        let _zone = larp_tracy::zone!("pipeline blob: read");
+        let began = Instant::now();
+        let bytes = std::fs::read(path_of(dir, name));
+        let found = match bytes {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
+            Err(_) => Found::Damaged,
+            Ok(bytes) => validated_payload(&bytes)
+                .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload), BlobSource::Disk)),
+        };
+        COUNTS.read.add(began.elapsed());
+        found
+    } else {
+        Found::Absent
+    }
 }
 
 /// The offline preparation hint needs a valid payload, not just a filename.
@@ -587,18 +602,26 @@ fn read(name: &str) -> Found {
 pub(super) fn valid_payload(name: &str) -> bool {
     // Check the file in place without building a second, resident PSO.
     use std::io::Read;
-    let Some(dir) = entries() else { return false };
-    let Ok(mut file) = std::fs::File::open(path_of(dir, name)) else { return false };
-    let mut header = [0u8; HEADER];
-    if file.read_exact(&mut header).is_err() || &header[..8] != TAG {
-        return false;
+    if let Some(dir) = entries()
+        && let Ok(mut file) = std::fs::File::open(path_of(dir, name))
+    {
+        let mut header = [0u8; HEADER];
+        if file.read_exact(&mut header).is_ok() && &header[..8] == TAG {
+            let len = u64::from_le_bytes(header[8..16].try_into().unwrap());
+            if len != 0
+                && file.metadata().ok().and_then(|m| m.len().checked_sub(HEADER as u64)) == Some(len)
+            {
+                let mut hash = blake3::Hasher::new();
+                if hash.update_reader(file).is_ok()
+                    && hash.count() == len
+                    && header[16..] == hash.finalize().as_bytes()[..16]
+                {
+                    return true;
+                }
+            }
+        }
     }
-    let len = u64::from_le_bytes(header[8..16].try_into().unwrap());
-    if len == 0 || file.metadata().ok().and_then(|m| m.len().checked_sub(HEADER as u64)) != Some(len) {
-        return false;
-    }
-    let mut hash = blake3::Hasher::new();
-    hash.update_reader(file).is_ok() && hash.count() == len && header[16..] == hash.finalize().as_bytes()[..16]
+    crate::anyx_aot::has_pso_blob(name)
 }
 
 /// A time measured many times: how many, the total and the longest, in
@@ -767,9 +790,13 @@ pub(super) fn pipeline(
             };
             match made {
                 Ok(pso) => {
-                    COUNTS.with_blob[kind].add(created.elapsed());
+                    let elapsed = created.elapsed();
+                    COUNTS.with_blob[kind].add(elapsed);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     source.accepted(&LOADED, &DISK_LOADED);
+                    if matches!(source, BlobSource::AnyxAot) {
+                        crate::anyx_aot::record_pso_blob_accepted(elapsed.as_micros() as u64);
+                    }
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -780,7 +807,11 @@ pub(super) fn pipeline(
                     return Ok(pso);
                 }
                 Err(e) => {
-                    invalidate_indexed(name);
+                    if matches!(source, BlobSource::AnyxAot) {
+                        crate::anyx_aot::record_pso_blob_rejected(name, &e);
+                    } else {
+                        invalidate_indexed(name);
+                    }
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
                         let first = refused.is_empty();

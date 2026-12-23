@@ -2,13 +2,17 @@
   <img src="docs/screenshots/vodka-amd-banner.jpg" alt="VODKA_AMD — RDNA 2 · DirectX 12 · FSR 3.1" width="100%" />
 </p>
 
-# Vodka_AMD — Experimental AMD RDNA 2 Fork of VODKA (`v0.9.0-amd.1`)
+# Vodka_AMD — Experimental AMD RDNA 2 Fork of VODKA (`v0.9.0-amd.2` · Early Experimental Build)
 
-> **⚠️ Experimental / Community-Tested AMD RDNA 2 Fork**
+> **⚠️ Early, Early Experimental Build — AnyX Preview**
 >
-> This fork rebases **Vodka_AMD** onto **VODKA v0.9.0** (by **skuza**) and adds dedicated **AMD RDNA 2 stability, 8 GB VRAM heap isolation & RT compaction, WDDM residency management, low-overhead RDNA 2 RT defaults, custom red overlay, built-in F1 Cash Mod Menu, and a dedicated `VODKA - AMD` Launcher (`vodka-launcher.exe`)** wired directly to `Momenzi/Vodka_AMD`.
+> **`v0.9.0-amd.2`** is an **early experimental build** introducing **AnyX** — our offline AOT shader & AMD PSO pre-compiler + 8 GB VRAM optimization layer — integrated directly into `vodka.exe` and the `VODKA - AMD` Desktop Launcher (`vodka-launcher.exe`).
 >
-> **Important:** Primarily developed and tested on my **AMD Radeon RX 6600 XT (8 GB, RDNA 2)** (plus community verification on **RX 6600 8 GB non-XT** with 2.5+ hour zero-crash sessions). Other AMD GPUs (RX 6000 / 7000 / 9000 series), driver versions, and presets (such as `--console series-x`) may still behave differently — feedback, `vram-observed.json`, and launcher logs are welcome via [GitHub Issues](https://github.com/Momenzi/Vodka_AMD/issues)!
+> **Important:**
+> - **Early build notice:** Expect rough edges while AnyX is still under active development. All AnyX features are **opt-in** and fall back silently to classic VODKA compilation on any miss or AMD driver update.
+> - **Standalone project coming soon:** In upcoming builds, **AnyX will be separated into its own standalone open-source repository** so other AMD/RDNA developers and community contributors can inspect, test, and help improve it independently.
+> - **Storage recommendation:** Building the AnyX offline pack is **strongly recommended on an SSD**. Running a full Layer B PSO pack on an **HDD takes ~4 to 4.5 hours** due to NTFS metadata overhead across ~900k tiny blob files (paid once offline; in-game reads become single-file O(1) lookups).
+> - Primarily developed and tested on **AMD Radeon RX 6600 XT (8 GB, RDNA 2)** (plus community verification on **RX 6600 8 GB non-XT**). Feedback, `vram-observed.json`, and launcher logs are welcome via [GitHub Issues](https://github.com/Momenzi/Vodka_AMD/issues)!
 >
 > **This repository and its release ZIP contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own copy of the Xbox Series title.
 
@@ -23,17 +27,35 @@
 | **OS** | Windows 11 Pro x64 |
 | **Preset / Settings** | `--console series-s`, `1920×1080`, FSR `3.1.6` Quality (`1280×720 → 1920×1080`), Native (`frame_generation = off`) or optional FSR FG `2x`, `rt_local_shadows = low`, `rt_lod_light_shadows = off`, `bvh_quality = low` |
 
-## Current Results (`v0.9.0-amd.1`, RX 6600 XT 8 GB @ 1080p FSR Quality, Native / Frame Gen OFF)
+## Current Results (`v0.9.0-amd.2` · Early Build + AnyX, RX 6600 XT 8 GB @ 1080p FSR Quality, Native / Frame Gen OFF)
 
-- **VODKA `v0.9.0` Visual & Streaming Upgrades + RDNA 2 Fast Path:** Includes all 183 rebuilt `v0.9.0` replacement shaders (lighting, specular/road/reflection & shadow fixes), 16x Anisotropic Filtering, DirectStorage zlib-off & worker overhaul, non-blocking heap release queue, and our RDNA 2-tuned defaults (`frame_pacing` off by default, incremental TLAS refit, unbounded disjoint RT batches, and `rt_global_barriers` + `bvh_fences`).
-- **8 GB VRAM & RAM Optimization:** Holds **`5.8 GB`** under the **`6.3–6.4 GB`** Windows DXGI budget with **`Ray tracing: 0.4 GB`** and **`Copied per frame: 0.1 MB`**, while cutting system RAM usage significantly (`~8–10.6 GB` vs `13.6 GB` on `v0.8.1`).
-- **Stability:** **`0` dropped host pipelines**, zero `0x887A0006` GPU hangs, smooth flat frametime graph.
+- **AnyX Offline AOT Cache & Packed AMD PSO Store (Experimental):** Packs ~908k individual AMD D3D12 PSO tokens into a single contiguous `blobs.anyxpso` store with an in-RAM sorted index (`~2,800×` faster disk read than NTFS per-file opens — verified **4,996/4,996 hits + 50,412 skipped, 0 misses, 71.8 seconds saved in 2.4 s**), plus driver-independent Layer A DXIL packs (`9,835` drawn shaders) that survive AMD Adrenalin driver updates.
+- **8 GB VRAM Optimization Overhaul (`5.4 / 6.0 GB` VRAM):** Drops dense open-world & interior VRAM well below the `6.3–6.4 GB` Windows DXGI cliff (**`5.4 GB`** used, **`Ray tracing: 0.4 GB`**, **`Geometry: 0.7 GB`**, **`Streamed: 1.1 GB`**, **`RAM: 8.8 GB`**, **`Copied per frame: 0.1 MB`**) via `3/10` (`2,150 MiB` cap) `< 10 GiB` auto streaming, proactive RT slab compaction (`rt.rs`), WDDM residency idle-low & fast post-spill recovery, and optional **8 GB selective mip-cap** (`ANYX_MIP_CAP_8GB=1`).
+- **Stability:** **`0` dropped host pipelines**, zero `0x887A0006` GPU hangs, automatic 16-rejection Layer B circuit-breaker fallback.
 - **Measured Native Performance (Frame Generation OFF, 1080p FSR 3.1.6 Quality):**
-  - **Daytime open-world:** **`32 FPS` native** (`31.6 ms`, `5.8 / 6.0 GB VRAM`, `RT 0.4 GB`, `10,133 pipelines ready`)
+  - **Daytime open-world (`v0.9.0-amd.2` + AnyX):** **`36 FPS` native** (`27.7 ms`, `1% low: 18 FPS`, **`5.4 / 6.0 GB VRAM`**, `RT 0.4 GB`, `Geometry 0.7 GB`, `RAM 8.8 GB`, `5,834 pipelines ready`)
   - **Night neon streets & depot:** **`35–41 FPS` native** (`24.3–28.8 ms`, `1% low: 19–20 FPS`)
   - **Optional FSR 3.1.6 Frame Generation `2x`:** scales native `32–41 FPS` smoothly
 
-### Present Performance — `v0.9.0-amd.1` (RX 6600 XT 8 GB, 1080p FSR 3.1.6 Quality, Native / Frame Gen OFF)
+### Present Performance — `v0.9.0-amd.2` Early Build + AnyX (RX 6600 XT 8 GB, 1080p FSR 3.1.6 Quality, Native / Frame Gen OFF)
+
+| Daytime Open World (`36 FPS` native · `27.7 ms` · `5.4 / 6.0 GB VRAM` · `RT 0.4 GB` · `RAM 8.8 GB`) |
+|---|
+| ![Daytime open world 36 FPS native 5.4 GB VRAM AnyX](docs/screenshots/v090-amd2-anyx-36fps-54gb.jpg) |
+
+### AnyX (Experimental) — Architecture & Benchmark Comparison
+
+> **Note:** AnyX is currently shipped inside `Vodka_AMD v0.9.0-amd.2` as an **early experimental preview** (**Launcher → System → Health → AnyX AOT Cache** and **Settings → Advanced → AnyX (Experimental)**). In upcoming builds, **AnyX will move to its own dedicated standalone open-source repository** so other developers and community members can collaborate on it directly.
+
+<p align="center">
+  <img src="docs/screenshots/anyx-architecture.jpg" alt="AnyX Architecture — Offline AOT Shader Pre-Compiler & VRAM Optimizer for AMD RDNA 2" width="100%" />
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/anyx-vs-classic-benchmark.jpg" alt="AnyX vs Classic Vodka — Offline AOT Cache & 8 GB VRAM Optimization Benchmark" width="100%" />
+</p>
+
+### Previous `v0.9.0-amd.1` Screenshots (RX 6600 XT 8 GB, 1080p FSR 3.1.6 Quality, Native / Frame Gen OFF)
 
 | Daytime Open World (`32 FPS` native · `31.6 ms` · `5.8 GB VRAM` · `RT 0.4 GB`) | Night Neon Street (`35 FPS` native · `28.8 ms` · `1% low: 19`) |
 |---|---|
@@ -74,6 +96,23 @@
 </p>
 
 *(Generated directly from a real 116-minute continuous gameplay log via [`scripts/telemetry-chart.ps1`](scripts/telemetry-chart.ps1): `1,203` 5-second windows, `29.6 / 30.2 FPS` avg/median, `51.4% ≥ 30 FPS`, `5.95 GB` avg VRAM, `4.73 ms` avg CPU prep, `0` crashes.)*
+
+## What's New in `v0.9.0-amd.2` (Early Experimental Build + AnyX)
+
+1. **AnyX Offline AOT Shader & AMD PSO Pre-Compiler (`anyx-aot.exe`, `crates/anyx-common`, `crates/anyx-aot`, `larp-gpu::anyx_aot`):**
+   - **Two-Layer AOT Store:**
+     - **Layer A (`aot_dxil`):** Driver-independent pre-translated & signed DXIL packs (`9,835` drawn shaders) keyed by RDNA 2 policy + per-shader `shader-replace` hash, so AMD Adrenalin driver updates do not require re-translating Xbox shaders.
+     - **Layer B (`blobs.anyxpso`):** Packs ~908k tiny AMD driver PSO tokens into a single contiguous binary file with an in-RAM sorted index, eliminating NTFS per-file open bottlenecks (`~2,800×` faster cache reads; verified **4,996/4,996 hits + 50,412 skipped in 2.4 s**).
+   - **Automatic Safety Circuit Breaker:** Validates GPU DeviceID and `amdxc64.dll` UMD version before loading Layer B; retries cleanly with `CachedPSO = null` on any driver rejection and automatically disables Layer B after 16 consecutive rejections while keeping Layer A active.
+   - **Standalone Roadmap:** AnyX is bundled here for early testing and will be spun out into its own standalone open-source project in upcoming builds so the community can contribute directly.
+2. **Launcher Integration (`vodka-launcher.exe`, all 13 locales):**
+   - Added **System → Health → AnyX AOT Cache (`EXPERIMENTAL`)** and **Settings → Advanced → AnyX (Experimental)** controls (`Use AnyX AOT cache`, `8 GB selective mip cap`, `Scope: Drawn/Full`, `Layer B PSO Pack: Pack AMD PSOs / Layer A DXIL only`, live progress bar + ETA, `Verify`, `Cancel`, `Open folder`, `Delete pack`).
+   - Built-in **Windows SSD vs HDD detection** (`IOCTL_STORAGE_QUERY_PROPERTY`) with clear storage guidance (**SSD strongly recommended**; HDD builds take **~4 to 4.5 hours**).
+3. **8 GB VRAM Headroom & Interior Spill Prevention (`pager.rs`, `rt.rs`, `residency.rs`, `resource/idle.rs`, `anyx_mip_cap.rs`):**
+   - **Retuned `< 10 GiB` auto streaming pool (`pager.rs`, `vram.rs`, `vram-model.json`):** Lowered 8 GB auto streaming target from `3/8` (`2,800 MiB` cap) to **`3/10` (`2,150 MiB` cap)** so boot-time transient DXGI budgets (`~7.3 GB`) no longer over-stream past a `6.1–6.4 GB` in-game WDDM budget (verified **`5.4 / 6.0 GB VRAM`** in open world at **`36 FPS` native**).
+   - **Proactive RT Slab Compaction & Churn Guard (`rt.rs`):** Age-gates rapid `< 30`-frame BLAS rebuilds, proactively compacts `own` slabs once `SLABS_BYTES >= 256 MiB` (`largest_first`), and guards against abandoned compaction storms during interior/cutscene transitions.
+   - **WDDM Idle-Low Default & Faster Spill Recovery (`resource/idle.rs`, `residency.rs`):** Enables `LARP_RESIDENCY_IDLE_LOW` by default on `< 10 GiB` GPUs and relaxes post-spill recovery to 2 s / `level <= 1` so transient spikes recover cleanly without sticking at 11 FPS.
+   - **Opt-In 8 GB Selective Mip-Cap (`ANYX_MIP_CAP_8GB=1`, `anyx_mip_cap.rs`):** Optionally skips mip 0 on oversized `>= 2048px` static/streamed BC1/BC3/BC7 textures while strictly protecting UI/HUD, fonts, LUTs, cubemaps, RT/DS/UAV targets, and BC5/BC4 normal & mask maps.
 
 ## What's New in `v0.9.0-amd.1`
 

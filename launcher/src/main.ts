@@ -48,6 +48,12 @@ import {
   runRuntimeAction,
 } from './pages/system'
 import {
+  handleAnyxProgress,
+  runAnyxAction,
+  setAnyxOption,
+  toggleAnyxSetting,
+} from './pages/anyx'
+import {
   CORE_TOKEN_KEYS,
   applyThemeToDocument,
   buildThemeForPreset,
@@ -88,6 +94,7 @@ import { editProfile, profileEditBlocked, showProfileEditor } from './profiles'
 import { state } from './state'
 import { createRuntimeAuto } from './runtime-auto'
 import {
+  type AnyxProgress,
   type Bootstrap,
   type Hardware,
   type LaunchOptions,
@@ -182,6 +189,8 @@ function wireEvents(): void {
         await changePath(button.dataset.clearPath as keyof Paths | 'mfgUnlocker', '')
       } else if (button.dataset.process) {
         await launchProcess(button.dataset.process as ProcessKind)
+      } else if (button.dataset.anyxAction) {
+        await runAnyxAction(button.dataset.anyxAction)
       } else if (button.dataset.runtime) {
         await runRuntimeAction(button.dataset.runtime, button.dataset.package)
       } else if (button.dataset.openRuntimeFolder !== undefined) {
@@ -268,6 +277,10 @@ function wireEvents(): void {
         if (target.id === 'play-profile') selectTab('Settings')
         showProfileEditor('create')
       }
+    } else if (target.dataset.anyxToggle && target instanceof HTMLInputElement) {
+      void toggleAnyxSetting(target.dataset.anyxToggle as 'anyxAot' | 'anyxMipCap8gb', target.checked).catch(error => setNotice(error, true))
+    } else if (target.dataset.anyxOption) {
+      setAnyxOption(target.dataset.anyxOption as 'mode' | 'packBlobs', target.value)
     } else if (target.dataset.runnerField) {
       void editRunner(target.dataset.runnerField, target.value).catch(error => setNotice(error, true))
     } else if (target.dataset.mod && target instanceof HTMLInputElement) {
@@ -588,6 +601,9 @@ async function main(): Promise<void> {
     listen<UpdateProgress>('update-progress', ({ payload }) => {
       state.updateProgress = payload
       drawUpdateUi()
+    }),
+    listen<AnyxProgress>('anyx-progress', ({ payload }) => {
+      handleAnyxProgress(payload)
     }),
   ])
 

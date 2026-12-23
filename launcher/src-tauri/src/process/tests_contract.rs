@@ -552,6 +552,11 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
                 let mut expected: BTreeMap<_, _> = MANAGED
                     .split_whitespace()
                     .map(|key| (format!("LARP_{key}"), None))
+                    .chain(
+                        ["ANYX_AOT_DIR", "ANYX_MIP_CAP_8GB"]
+                            .into_iter()
+                            .map(|key| (key.to_owned(), None)),
+                    )
                     .collect();
                 expected.extend(
                     set.into_iter()

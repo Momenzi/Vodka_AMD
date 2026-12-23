@@ -1,0 +1,22 @@
+[package]
+name = "anyx-aot"
+description = "Offline AMD RDNA 2 (RX 6600 XT) shader and PSO pre-compiler CLI for AnyX."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyx-common = { path = "../anyx-common" }
+larp-shader = { workspace = true }
+anyhow.workspace = true
+blake3.workspace = true
+clap.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

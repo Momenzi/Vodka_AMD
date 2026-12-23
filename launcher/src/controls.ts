@@ -262,6 +262,18 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'anyxAot',
+    label: 'AnyX AOT Cache (Experimental)',
+    description: 'Loads pre-compiled AnyX DXIL shaders and packed AMD PSO blobs to cut startup time. Build the pack in System first. SSD strongly recommended (HDD packing takes ~4 to 4.5 hours).',
+    control: 'toggle',
+  },
+  {
+    key: 'anyxMipCap8gb',
+    label: 'AnyX 8 GB Selective Mip-Cap (Experimental)',
+    description: 'Skips mip 0 on oversized 2K/4K world textures (BC1/BC3/BC7) to widen 8 GB VRAM headroom while protecting UI, HUD, fonts, LUTs, cubemaps, and normal maps.',
+    control: 'toggle',
+  },
+  {
     key: 'subrenderWorkers',
     label: 'Rendering threads',
     description: 'CPU threads for rendering. Leave on Auto unless testing.',

@@ -120,6 +120,10 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+    /// Experimental: use pre-compiled AnyX AOT DXIL + packed AMD PSO blobs (`ANYX_AOT_DIR`).
+    pub anyx_aot: bool,
+    /// Experimental: zero-disk selective 8 GB mip-0 cap on oversized 2K/4K BC1/BC3/BC7 textures (`ANYX_MIP_CAP_8GB`).
+    pub anyx_mip_cap_8gb: bool,
 }
 
 impl LaunchOptions {
@@ -199,6 +203,8 @@ impl Default for LaunchOptions {
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
+            anyx_aot: false,
+            anyx_mip_cap_8gb: false,
         }
     }
 }

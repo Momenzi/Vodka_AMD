@@ -574,7 +574,24 @@ pub(crate) fn cached_dxil_variant(container: &[u8], quad: bool, unpromoted: bool
 
 fn translation(container: &[u8], variant: Variant) -> Result<HostShader, String> {
     let strips = postfx_strips(container);
-    let translate = |c: &[u8]| translate_uncached(c, variant, strips);
+    let translate = |c: &[u8]| {
+        if !strips.any() {
+            match variant {
+                Variant::Base => {
+                    if let Some(aot) = crate::anyx_aot::try_load(c, false) {
+                        return Ok(aot);
+                    }
+                }
+                Variant::Quad => {
+                    if let Some(aot) = crate::anyx_aot::try_load(c, true) {
+                        return Ok(aot);
+                    }
+                }
+                Variant::BaseUnpromoted | Variant::QuadUnpromoted => {}
+            }
+        }
+        translate_uncached(c, variant, strips)
+    };
     let out = loop {
         if CACHE.disk.get().is_none() {
             break translate(container);

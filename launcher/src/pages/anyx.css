@@ -1,0 +1,208 @@
+.anyx-card {
+  margin-top: 22px;
+  padding: 18px 20px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  background: var(--raise);
+  display: grid;
+  gap: 14px;
+}
+
+.anyx-head {
+  align-items: center;
+  gap: 10px;
+}
+
+.anyx-title-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.anyx-tag-exp {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.anyx-tag-ssd {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 45%, transparent);
+}
+
+.anyx-tag-hdd {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 55%, transparent);
+}
+
+.anyx-tag-ssd svg,
+.anyx-tag-hdd svg {
+  width: 13px;
+  height: 13px;
+}
+
+.anyx-advisory {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 13px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid color-mix(in srgb, var(--warn) 35%, var(--line));
+  background: color-mix(in srgb, var(--warn) 9%, transparent);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--fg);
+}
+
+.anyx-advisory.is-hdd {
+  border-color: color-mix(in srgb, var(--warn) 65%, transparent);
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+}
+
+.anyx-advisory-icon {
+  color: var(--warn);
+  flex: none;
+  margin-top: 2px;
+}
+
+.anyx-advisory-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.anyx-advisory p {
+  margin: 0;
+}
+
+.anyx-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm, 6px);
+  background: var(--page);
+  border: 1px solid var(--line);
+}
+
+.anyx-stats dt {
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+.anyx-stats dd {
+  margin: 4px 0 0;
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.anyx-stats dd.ok {
+  color: var(--ok);
+}
+
+.anyx-stats dd.warn {
+  color: var(--warn);
+}
+
+.anyx-toggles {
+  display: grid;
+  gap: 10px;
+}
+
+.anyx-toggle-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.anyx-toggle-row input {
+  margin-top: 3px;
+  flex: none;
+}
+
+.anyx-toggle-row span {
+  display: grid;
+  gap: 2px;
+}
+
+.anyx-toggle-row small {
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.anyx-controls {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.anyx-field {
+  display: grid;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+.anyx-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--warn);
+}
+
+.anyx-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.anyx-progress {
+  display: grid;
+  gap: 6px;
+}
+
+.anyx-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+.anyx-result {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ok);
+}
+
+.anyx-result.is-error {
+  color: var(--danger);
+}
+
+.anyx-dir {
+  font-size: 12px;
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+@media (max-width: 780px) {
+  .anyx-stats,
+  .anyx-controls {
+    grid-template-columns: 1fr;
+  }
+}

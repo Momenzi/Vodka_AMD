@@ -88,6 +88,17 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'Reflections in water and glass look sharper. Costs some FPS.',
     impact: { GPU: 2 },
   },
+  anyxAot: {
+    label: 'AnyX AOT Cache',
+    description: 'Experimental: uses pre-compiled AnyX DXIL shaders and packed AMD PSO blobs (blobs.anyxpso) built in System → AnyX AOT. SSD is strongly recommended; building on an HDD takes ~4 to 4.5 hours.',
+    tag: 'Experimental',
+  },
+  anyxMipCap8gb: {
+    label: 'AnyX 8 GB Selective Mip-Cap',
+    description: 'Experimental: skips mip 0 on oversized 2K/4K world textures (BC1/BC3/BC7) to keep 8 GB GPUs below the WDDM VRAM limit while protecting UI, HUD, fonts, LUTs, cubemaps, and normal maps.',
+    impact: { VRAM: 2 },
+    tag: 'Experimental',
+  },
   draw_scale: {
     label: 'Draw distance',
     description:

@@ -311,7 +311,8 @@ mod tests {
         assert!(is_newer("0.9.0-amd.2", "0.9.0-amd.10"));
         assert!(!is_newer("0.9.0-amd.1", "0.9.0-amd.1"));
         assert!(rollback_version("v0.8.1-amd.5").is_ok());
-        assert!(rollback_version("v0.9.0-amd.1").is_err());
+        assert!(rollback_version("v0.9.0-amd.1").is_ok());
+        assert!(rollback_version(concat!("v", env!("CARGO_PKG_VERSION"))).is_err());
     }
 
     #[test]

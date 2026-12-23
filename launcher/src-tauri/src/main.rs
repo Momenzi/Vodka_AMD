@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod anyx;
 mod benchmark;
 mod bindings;
 mod budget;
@@ -49,6 +50,7 @@ struct Launcher {
     session: Arc<Mutex<quick_play::Session>>,
     runner: process::Runner,
     benchmark: Arc<benchmark::Control>,
+    anyx: Arc<anyx::Controller>,
 }
 
 impl Launcher {
@@ -63,6 +65,7 @@ impl Launcher {
             session: Arc::default(),
             runner: process::Runner::default(),
             benchmark: Arc::default(),
+            anyx: Arc::default(),
         }
     }
 }
@@ -997,12 +1000,15 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event
-                && (window.state::<Launcher>().runner.busy() || updater::busy())
+                && (window.state::<Launcher>().runner.busy()
+                    || window.state::<Launcher>().anyx.busy()
+                    || updater::busy())
             {
                 api.prevent_close();
             }
             if matches!(event, WindowEvent::Destroyed) {
                 window.state::<Launcher>().benchmark.stop();
+                window.state::<Launcher>().anyx.cancel();
             }
             window_state::event(window, event);
         })
@@ -1028,6 +1034,12 @@ fn main() {
             reset_bindings,
             start_process,
             stop_process,
+            anyx_status,
+            anyx_build,
+            anyx_verify,
+            anyx_cancel,
+            anyx_clear,
+            anyx_open_folder,
             benchmark_history,
             open_benchmark_run,
             delete_benchmark_run,
@@ -1180,6 +1192,82 @@ async fn start_benchmark(
 #[tauri::command]
 fn stop_benchmark(state: State<'_, Launcher>) {
     state.benchmark.stop();
+}
+
+#[tauri::command]
+async fn anyx_status(state: State<'_, Launcher>, config: Config) -> Reply<anyx::AnyxStatus> {
+    let anyx = state.anyx.clone();
+    async_runtime::spawn_blocking(move || anyx::inspect_status(&config, &anyx))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn anyx_build(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    config: Config,
+    request: anyx::AnyxBuildRequest,
+) -> Reply<()> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let (_operation, settings) =
+            begin_operation(&state, "Another installation or update is already in progress")?;
+        drop(settings);
+        if state.runner.busy() {
+            return Err("Stop VODKA before building an AnyX AOT pack.".into());
+        }
+        reply(anyx::start_build(app, state.anyx.clone(), config, request))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn anyx_verify(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    config: Config,
+) -> Reply<String> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        if state.runner.busy() {
+            return Err("Stop VODKA before verifying the AnyX AOT pack.".into());
+        }
+        reply(anyx::run_verify(&app, &state.anyx, &config))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn anyx_cancel(state: State<'_, Launcher>) {
+    state.anyx.cancel();
+}
+
+#[tauri::command]
+async fn anyx_clear(state: State<'_, Launcher>, config: Config) -> Reply<()> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let (_operation, settings) =
+            begin_operation(&state, "Another installation or update is already in progress")?;
+        drop(settings);
+        if state.runner.busy() {
+            return Err("Stop VODKA before deleting the AnyX AOT pack.".into());
+        }
+        reply(anyx::clear_pack(&state.anyx, &config))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn anyx_open_folder(config: Config) -> Reply<()> {
+    let dir = anyx::aot_dir(&config.paths.cache_dir);
+    if !dir.is_dir() {
+        return Err("AnyX AOT folder does not exist yet. Build a pack first.".into());
+    }
+    reply(open_directory(&dir))
 }
 
 #[tauri::command]

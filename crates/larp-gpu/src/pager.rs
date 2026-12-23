@@ -522,10 +522,10 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 }
 
 /// The target for scaling streaming categories. Use the explicit target when
-/// present. For an adapter under 10 GiB (e.g. 8 GB RX 6600 XT), use 3/8 of the
-/// lesser of dedicated memory and the process budget, capped at 2800 MiB so
-/// dense downtown scenes keep ~450-650 MB of extra headroom below the WDDM
-/// eviction cliff (Series S native pool is 3977 MiB).
+/// present. For an adapter under 10 GiB (e.g. 8 GB RX 6600 XT), use 3/10 of the
+/// lesser of dedicated memory and the process budget, capped at 2150 MiB so
+/// dense interiors & downtown stay well below a 6.1-6.4 GB WDDM DXGI budget
+/// even when the boot-time splash budget reads ~7.3 GB (Series S native pool is 3977 MiB).
 ///
 /// `nvidia_wine` (a discrete NVIDIA card under Wine/Proton): keep one third
 /// on a card of any size, but at most [`NVIDIA_WINE_MOST`]. There the title's
@@ -547,7 +547,7 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_w
     if physical >= (10 << 30) {
         return 0;
     }
-    ((avail * 3) / 8).min(2800 << 20) & !0xFFFF
+    ((avail * 3) / 10).min(2150 << 20) & !0xFFFF
 }
 
 /// [`auto_category_target`]'s most on a discrete NVIDIA card under Wine.
@@ -2597,7 +2597,7 @@ mod tests {
     fn eight_gb_auto_target_reserves_small_categories_before_scaling() {
         const MIB: u64 = 1 << 20;
         let target = auto_category_target(0, 7200 * MIB, 8 << 30, false);
-        assert_eq!(target, 2700 * MIB);
+        assert_eq!(target, 2150 * MIB);
         // A 6000 MiB native pool leaves 5976 MiB after the small categories.
         with_map_pool(6000 * MIB, 1, |t, _| {
             let mut categories = [3984, 1992, 16, 8, 0, 0, 0, 0, 0, 0].map(|mb| mb * MIB);
@@ -2615,9 +2615,9 @@ mod tests {
     #[test]
     fn eight_gb_auto_target_scales_series_s_without_cutting_small_categories() {
         const MIB: u64 = 1 << 20;
-        // 3/8 of available budget on 8 GB GPUs (capped at 2800 MiB) at 64 KiB granularity.
+        // 3/10 of available budget on 8 GB GPUs (capped at 2150 MiB) at 64 KiB granularity.
         for available in [6629u64, 7200u64] {
-            let expected = (((available * MIB) * 3) / 8).min(2800 * MIB) & !0xFFFF;
+            let expected = (((available * MIB) * 3) / 10).min(2150 * MIB) & !0xFFFF;
             let target = auto_category_target(0, available * MIB, 8 << 30, false);
             assert_eq!(target, expected);
             with_map_pool(3977 * MIB, 1, |t, _| {
@@ -2625,7 +2625,7 @@ mod tests {
                 let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
                 // SAFETY: isolated live counters and category array, no workers.
                 unsafe { scale_categories(&title, target) }.unwrap();
-                assert!(categories[0] < 1029 * MIB && categories[0] > 600 * MIB);
+                assert!(categories[0] < 1029 * MIB && categories[0] > 450 * MIB);
                 assert_eq!(categories[5..], [16, 8, 16, 1, 0].map(|mb| mb * MIB));
                 assert_eq!(t.budget(), 3977 * MIB);
             });
@@ -2808,9 +2808,9 @@ mod tests {
         assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30, false), 2000 * MIB);
         assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30, false), 2000 * MIB);
         assert_eq!(auto_category_target(4000 * MIB, 7200 * MIB, 8 << 30, false), 4000 * MIB);
-        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), 2800 * MIB);
-        assert_eq!(auto_category_target(0, 6000 * MIB, 8 << 30, false), 2250 * MIB);
-        assert_eq!(auto_category_target(0, (6 << 30) + 0x1FFFF, 8 << 30, false), (((6 << 30) + 0x1FFFF) * 3 / 8) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), 2150 * MIB);
+        assert_eq!(auto_category_target(0, 6000 * MIB, 8 << 30, false), 1800 * MIB);
+        assert_eq!(auto_category_target(0, (6 << 30) + 0x1FFFF, 8 << 30, false), (((6 << 30) + 0x1FFFF) * 3 / 10) & !0xFFFF);
         assert_eq!(auto_category_target(0, 0, 8 << 30, false), 0);
         assert_eq!(auto_category_target(0, 8 << 30, 16 << 30, false), 0);
         assert_eq!(auto_category_target(0, 4 << 30, 16 << 30, false), 0);

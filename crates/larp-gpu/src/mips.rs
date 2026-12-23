@@ -854,8 +854,21 @@ pub fn hand_out(range: &Range) -> u64 {
         loaded: None,
     };
     let mips = levels_of(&record);
+    let effective_first = crate::anyx_mip_cap::cap_first_level(
+        &record.key,
+        record.range.cpu_read,
+        record.range.shifted,
+        range.first,
+    )
+    .min(mips.saturating_sub(1));
+    record.target = effective_first;
     with_mips(|m| {
-        open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
+        open_change(
+            &mut m.store,
+            &mut record,
+            effective_first,
+            (effective_first, mips.max(effective_first)),
+        );
         insert(m, record)
     })
 }
@@ -1016,6 +1029,14 @@ pub fn set_levels(handle: u64, first: u32) {
             return premise(kind, || format!("set_levels({handle:#x}, {first})"));
         }
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
+        let mips = levels_of(r);
+        let first = crate::anyx_mip_cap::cap_first_level(
+            &r.key,
+            r.range.cpu_read,
+            r.range.shifted,
+            first,
+        )
+        .min(mips.saturating_sub(1));
         add(if first < r.target { GROWN } else { SHRUNK }, 1);
         let new = level_delta(r, first);
         open_change(&mut m.store, r, first, new);

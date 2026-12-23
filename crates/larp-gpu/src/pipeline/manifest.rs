@@ -435,6 +435,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_COALESCE_SENDS",
     "LARP_DROP_UNBUILT_RT",
     "LARP_TURN_LIMIT",
+    // AnyX isolated runtime-only AOT and selective 8 GB mip-cap switches.
+    "ANYX_AOT_DIR",
+    "ANYX_MIP_CAP_8GB",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];

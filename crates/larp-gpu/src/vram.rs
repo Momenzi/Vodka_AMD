@@ -397,13 +397,13 @@ mod tests {
     #[test]
     fn manual_streaming_cost_is_relative_to_the_pager_target() {
         for (gb, budget, nvidia_wine, stream_budget, delta) in [
-            (8, 7200, false, 3600, 270),
-            (8, 7600, false, 2800, 0),
-            (8, 6800, false, 3400, 255),
-            (8, 6801, false, 2555, 1),
+            (8, 7200, false, 3600, 435),
+            (8, 7600, false, 2150, 0),
+            (8, 6800, false, 3400, 408),
+            (8, 6801, false, 2045, 1),
             (10, 7200, false, 3977, 0),
             (12, 7200, false, 3600, -113),
-            (0, 7200, false, 2700, 0),
+            (0, 7200, false, 2150, 0),
             (0, 11000, false, 3977, 0),
             (8, 7200, true, 2400, 0),
             (8, 7200, true, 3600, 360),

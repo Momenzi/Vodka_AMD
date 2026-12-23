@@ -106,6 +106,8 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
+    "ANYX_AOT_DIR",
+    "ANYX_MIP_CAP_8GB",
 ];
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
@@ -539,6 +541,17 @@ fn build_for_adapter(
     }
     if let Some(cap) = launch.dstorage_cache_gb {
         child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
+    }
+    if kind == Kind::Play {
+        if launch.anyx_aot {
+            let aot_dir = crate::anyx::aot_dir(&paths.cache_dir);
+            if aot_dir.is_dir() {
+                child.env("ANYX_AOT_DIR", aot_dir);
+            }
+        }
+        if launch.anyx_mip_cap_8gb {
+            child.env("ANYX_MIP_CAP_8GB", "1");
+        }
     }
 
     if kind == Kind::Shaders {

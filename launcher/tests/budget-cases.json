@@ -37,10 +37,10 @@
     "flagged": [], "trim": []
   },
   {
-    "name": "8 GiB manual 3600 MiB adds delta above 3/8 native Auto at a 7200 MiB budget",
+    "name": "8 GiB manual 3600 MiB adds delta above 3/10 native Auto at a 7200 MiB budget",
     "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
     "launch": {"streamBudget":3600}, "settings": {},
-    "observed": 7200, "estimate": 5920, "wineEstimate": 6010, "budget": 7200, "verdict": "fits",
+    "observed": 7200, "estimate": 6085, "wineEstimate": 6010, "budget": 7200, "verdict": "fits",
     "flagged": [], "trim": []
   },
   {
@@ -51,10 +51,10 @@
     "flagged": [], "trim": []
   },
   {
-    "name": "Radeon 8 GiB uses 3/8 of the available budget on both platforms",
+    "name": "Radeon 8 GiB uses 3/10 of the available budget on both platforms",
     "gpu": "AMD Radeon RX 6600", "arch": "rdna2", "gb": 8,
     "launch": {"streamBudget":3400}, "settings": {},
-    "observed": 6800, "estimate": 6165, "wineEstimate": 6165, "budget": 6800, "verdict": "fits",
+    "observed": 6800, "estimate": 6318, "wineEstimate": 6318, "budget": 6800, "verdict": "fits",
     "flagged": [], "trim": []
   },
   {
@@ -110,7 +110,7 @@
     "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
     "launch": {"resolution":"1280x720","streamBudget":1200,"keptMipsMb":180},
     "settings": {"upscaler":"off","scaling_mode":"3/4","texture_detail":"1 level down"},
-    "estimate": 4722, "wineEstimate": 4812, "budget": 7209, "verdict": "fits",
+    "estimate": 4888, "wineEstimate": 4812, "budget": 7209, "verdict": "fits",
     "flagged": [], "trim": []
   },
   {

@@ -3,6 +3,8 @@ import type { CurrentSaves, SaveBackup } from './api/saves'
 import { type ModList } from './mods'
 import { ShaderStats } from './shaderStats'
 import {
+  type AnyxProgress,
+  type AnyxStatus,
   type Bindings,
   type BindingsPayload,
   type Bootstrap,
@@ -118,6 +120,13 @@ class LauncherState {
   setupRevision = 0
   passedChecksOpen = false
   setupBusy: string | null = null
+  anyxStatus: AnyxStatus | undefined
+  anyxLoading = false
+  anyxProgress: AnyxProgress | undefined
+  anyxStartedAt: number | null = null
+  anyxMode: 'drawn' | 'full' = 'drawn'
+  anyxPackBlobs: 'all' | 'none' = 'all'
+  anyxResult: { text: string; error: boolean } | undefined
   setupResults: Record<string, string> = {}
   saveOverview?: {
     dataDir: string

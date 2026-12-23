@@ -11,14 +11,21 @@ use windows::core::Interface;
 
 use super::HostTexture;
 
-const IDLE_MS: u64 = 60_000;
+const IDLE_MS: u64 = 30_000;
 const SWEEP_MS: u64 = 5_000;
 const BATCH: usize = 512;
 
 #[inline]
 pub(crate) fn idle_low() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_RESIDENCY_IDLE_LOW").is_ok_and(|s| s.trim() == "1"))
+    *ON.get_or_init(|| match std::env::var("LARP_RESIDENCY_IDLE_LOW").ok().as_deref().map(str::trim) {
+        Some("0") | Some("off") | Some("false") => false,
+        Some("1") | Some("on") | Some("true") => true,
+        _ => crate::host::host().is_some_and(|h| {
+            let mem = h.adapter_memory();
+            mem != 0 && mem < (10 << 30)
+        }),
+    })
 }
 
 pub(super) fn eligible(committed: bool, flags: u32, rest: Option<u32>) -> bool {
@@ -198,11 +205,11 @@ mod tests {
     }
 
     #[test]
-    fn default_off_skips_stamps() {
+    fn explicit_off_skips_stamps() {
         if crate::descriptor::stage::run_isolated_with(
-            "resource::idle::tests::default_off_skips_stamps",
+            "resource::idle::tests::explicit_off_skips_stamps",
             |cmd| {
-                cmd.env_remove("LARP_RESIDENCY_IDLE_LOW");
+                cmd.env("LARP_RESIDENCY_IDLE_LOW", "0");
             },
         ) {
             return;

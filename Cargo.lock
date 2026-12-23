@@ -90,6 +90,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "anyx-aot"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "anyx-common",
+ "blake3",
+ "clap",
+ "larp-shader",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "anyx-common"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "larp-shader",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -241,7 +270,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "larp"
-version = "0.9.0-amd.1"
+version = "0.9.0-amd.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -304,6 +333,7 @@ name = "larp-gpu"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "anyx-common",
  "blake3",
  "cc",
  "larp-formats",

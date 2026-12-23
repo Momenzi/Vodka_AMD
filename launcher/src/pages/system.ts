@@ -24,6 +24,7 @@ import { esc } from '../ui'
 import { type Page, views } from '../views'
 import { clearTrimUndo } from '../vram-fit'
 import { confirmSetupPreview, renderSetupGuide, setupOutcomeText } from './setup-review'
+import { drawAnyxSection, refreshAnyxStatus } from './anyx'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 
@@ -598,6 +599,7 @@ function renderSetup(): string {
           ${passed.map(renderSetupRow).join('')}
         </details>` : ''}
       </section>
+      <div id="anyx-section"></div>
       </div>
       <aside class="side-card">
         <h2>${tx('Need help?')}</h2>
@@ -619,6 +621,8 @@ const systemPage: Page = {
     }
     wireComponentMenus()
     drawRuntimeProgress()
+    drawAnyxSection()
+    if (!state.anyxStatus && !state.anyxLoading) void refreshAnyxStatus()
   },
 }
 
