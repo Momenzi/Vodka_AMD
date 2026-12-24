@@ -3139,6 +3139,13 @@ fn threads() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
         let explicit = std::env::var("LARP_THIN_THREADS").ok().and_then(|s| s.trim().parse().ok());
+        if explicit.is_none()
+            && let Some(physical) = crate::cpucores::smt_off_cores()
+        {
+            let count = crate::cpucores::smt_off_translators(physical);
+            tracing::info!(physical, translators = count, "thin: non-SMT translator sizing");
+            return count;
+        }
         threads_for(translator_logical(), STREAM_TOPOLOGY.get().map_or(0, |t| t.0), explicit, cap_16t())
     })
 }
