@@ -28,6 +28,8 @@ clap.workspace = true
 walkdir.workspace = true
 larp-tracy.workspace = true
 larp-ultrawide.workspace = true
+# Added here rather than root Cargo.toml to preserve the shader cache identity.
+larp-recomp = { path = "../../crates/larp-recomp" }
 tracing.workspace = true
 
 [features]
