@@ -198,6 +198,7 @@ impl Rdna2Policy {
         };
         emit::set_translator_facts(TranslatorFacts {
             wine: self.wine,
+            rdna3: self.amd && !self.rdna2 && (0x7440..=0x74ff).contains(&device_id),
             join_edges: self.join_edges,
             loop_exit: self.loop_exit,
             uniform_first_lane: self.uniform_first_lane,
