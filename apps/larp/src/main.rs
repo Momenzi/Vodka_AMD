@@ -21,6 +21,7 @@ mod run;
 mod shader;
 mod subrender;
 mod shader_manifest;
+mod sim_step_patch;
 mod translate;
 mod weather;
 
