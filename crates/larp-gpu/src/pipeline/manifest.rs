@@ -185,6 +185,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // Scheduling and input switches do not change a PSO (hodenbaer #1201).
     "LARP_PIPELINE_WORKERS",
     "LARP_PIPELINE_RECOVERY",
+    "LARP_SMT_OFF_TUNING",
     // How a submission is split for the queue (`host::sendprep`).
     "LARP_SEND_AS_PREPARED",
     "LARP_SEND_AS_PREPARED_PARTS",
