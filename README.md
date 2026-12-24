@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/screenshots/vodka-amd-banner.jpg" alt="VODKA_AMD — RDNA 2 · DirectX 12 · FSR 3.1" width="100%" />
+  <img src="docs/screenshots/vodka-amd-banner.jpg" alt="VODKA_AMD - GPU Compatibility Runtime & Shader Layer" width="100%" />
 </p>
 
 # Vodka_AMD — Experimental AMD RDNA 2 Fork of VODKA (`v0.9.0-amd.2` · Early Experimental Build)
