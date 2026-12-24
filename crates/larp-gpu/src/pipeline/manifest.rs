@@ -103,6 +103,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RT_ORDER_POSITION_COPIES", "LARP_RT_MAX_BATCH", "LARP_RT_STAGE_POST_BUILD",
     "LARP_INDIRECT_ADAPTIVE_SPLIT",
     "LARP_CLAMP_HOIST",
+    "LARP_SIM_STEP_CAP_MS",
     "LARP_BIND_UNIFIED",
     "LARP_INLINE_COMPUTE_V2", "LARP_INLINE_GRAPHICS_BIND",
     "LARP_TEXTURE_ASYNC_UPLOAD",
@@ -2017,5 +2018,20 @@ mod tests {
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }
+    }
+
+    #[test]
+    fn sim_step_cap_preserves_blob_and_manifest_identity() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        assert!(RUNTIME_ONLY.contains(&"LARP_SIM_STEP_CAP_MS"));
+        assert!(!affects_blobs(OsStr::new("LARP_SIM_STEP_CAP_MS")));
+        assert!(affects_blobs(OsStr::new("LARP_SIM_STEP_CAP_MS_EXTRA")));
+        let mut with_knob = base.clone();
+        with_knob.env.extend(blob_env([
+            (OsString::from("LARP_SIM_STEP_CAP_MS"), OsString::from("150")),
+        ].into_iter()));
+        assert_eq!(base.identity(), with_knob.identity());
+        assert_eq!(decode(&bytes, &with_knob.identity()).unwrap().get(&name(1)), Some(&name(2)));
     }
 }
