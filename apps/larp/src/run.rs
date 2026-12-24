@@ -395,6 +395,12 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // SAFETY: image is mapped, imports bound, and no title thread executes yet.
+    // Opt-in via LARP_RECOMP and gated on the verified build hash.
+    unsafe {
+        let img_size = image.info().size_of_image as usize;
+        larp_recomp::install_from_env(&hash, image.base(), img_size);
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

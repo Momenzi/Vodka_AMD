@@ -438,9 +438,11 @@ const RUNTIME_ONLY: &[&str] = &[
     // AnyX isolated runtime-only AOT and selective 8 GB mip-cap switches.
     "ANYX_AOT_DIR",
     "ANYX_MIP_CAP_8GB",
+    // Pure-CPU title patches: no shader or pipeline changes.
+    "LARP_RECOMP",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
+const RUNTIME_ONLY_PREFIXES: [&str; 4] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP", "LARP_RECOMP_"];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2017,5 +2019,23 @@ mod tests {
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }
+    }
+
+    #[test]
+    fn recomp_switches_preserve_blob_and_manifest_identity() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        assert!(RUNTIME_ONLY.contains(&"LARP_RECOMP"));
+        assert!(!affects_blobs(OsStr::new("LARP_RECOMP")));
+        assert!(!affects_blobs(OsStr::new("LARP_RECOMP_SYNC")));
+        assert!(!affects_blobs(OsStr::new("LARP_RECOMP_ALLOC")));
+        assert!(affects_blobs(OsStr::new("LARP_RECOMPX")));
+        let mut with_knobs = base.clone();
+        with_knobs.env.extend(blob_env([
+            (OsString::from("LARP_RECOMP"), OsString::from("1")),
+            (OsString::from("LARP_RECOMP_SYNC"), OsString::from("0")),
+        ].into_iter()));
+        assert_eq!(base.identity(), with_knobs.identity());
+        assert_eq!(decode(&bytes, &with_knobs.identity()).unwrap().get(&name(1)), Some(&name(2)));
     }
 }
