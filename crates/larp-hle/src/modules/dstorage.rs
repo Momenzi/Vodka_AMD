@@ -846,7 +846,28 @@ fn scheduler() -> Option<&'static Scheduler> {
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|n| n.trim().parse::<usize>().ok());
-        let (workers, burst) = worker_pool(ram_gib, parallelism, ecores, explicit, policy.topology_v2);
+        let (workers, burst) = {
+            let (primary, burst) = worker_pool(ram_gib, parallelism, ecores, explicit, policy.topology_v2);
+            if explicit.is_none() && larp_gpu::cpucores::smt_off_tuning_enabled() {
+                let (physical, logical) = larp_gpu::cpucores::cores();
+                if let Some(cap) = larp_gpu::cpucores::low_core_dstorage_workers(physical, logical) {
+                    let capped_primary = primary.min(cap);
+                    let capped_burst = cap.saturating_sub(capped_primary);
+                    tracing::info!(
+                        physical,
+                        logical,
+                        primary = capped_primary,
+                        burst = capped_burst,
+                        "dstorage: low-core 4C/4T worker cap applied"
+                    );
+                    (capped_primary, capped_burst)
+                } else {
+                    (primary, burst)
+                }
+            } else {
+                (primary, burst)
+            }
+        };
         let guard = starvation_guard(
             std::env::var("LARP_DSTORAGE_STARVATION_GUARD").ok().as_deref(),
             parallelism,
