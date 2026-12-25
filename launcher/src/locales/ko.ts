@@ -2210,6 +2210,7 @@ export default {
   "Drawn (Recommended for 8 GB)": "렌더링된 항목 (8 GB 권장)",
   "Full (All cached shaders)": "전체 (캐시된 모든 셰이더)",
   "Layer B PSO Pack": "Layer B PSO 팩",
+  "Active Drawn PSOs (Fast O(K) · Recommended)": "활성 PSO만 (고속 O(K) · 권장)",
   "Pack AMD PSO Blobs (Fastest startup · SSD recommended)": "AMD PSO 블롭 패킹 (가장 빠른 시작 · SSD 권장)",
   "Layer A DXIL only (Fast · ~1–2 min)": "Layer A DXIL만 (빠름 · 약 1~2분)",
   "Cancel build": "빌드 취소",

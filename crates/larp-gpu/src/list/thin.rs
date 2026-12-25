@@ -957,8 +957,19 @@ fn spin_us() -> u32 {
     *US.get_or_init(|| spin_us_from(std::env::var("LARP_THIN_SPIN_US").ok().as_deref()))
 }
 
+/// Default adaptive spin ceiling (µs) for `LARP_THIN_SPIN_US` when unset.
+/// `Spin` halves on misses, caps at `SPINNERS_MOST = 2` workers, and sleeps
+/// via `Spin::REST` when idle, avoiding Windows Condvar wake latency spikes
+/// on busy 6C/12T frames without burning idle CPU. Set `LARP_THIN_SPIN_US=0`
+/// to disable spinning.
+const DEFAULT_SPIN_US: u32 = 32;
+
 fn spin_us_from(asked: Option<&str>) -> u32 {
-    asked.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0).min(200)
+    match asked.map(str::trim) {
+        None | Some("") => DEFAULT_SPIN_US,
+        Some(v) if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no") => 0,
+        Some(v) => v.parse::<u32>().unwrap_or(0).min(200),
+    }
 }
 
 /// One thread's spin before it sleeps, sized by whether the last ones paid:
@@ -6990,7 +7001,10 @@ mod scheduler_tests {
 
     #[test]
     fn spin_is_off_unless_asked_for_and_bounded() {
-        for asked in [None, Some(""), Some("0"), Some("off"), Some("-5")] {
+        for asked in [None, Some("")] {
+            assert_eq!(spin_us_from(asked), DEFAULT_SPIN_US);
+        }
+        for asked in [Some("0"), Some("off"), Some("-5")] {
             assert_eq!(spin_us_from(asked), 0);
         }
         assert_eq!(spin_us_from(Some(" 50 ")), 50);

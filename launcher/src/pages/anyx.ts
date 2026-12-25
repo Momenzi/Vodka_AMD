@@ -147,6 +147,7 @@ function renderAnyxMarkup(): string {
         <label class="anyx-field">
           <span>${tx('Layer B PSO Pack')}</span>
           <select class="select" data-anyx-option="packBlobs"${busy ? ' disabled' : ''}>
+            <option value="drawn"${state.anyxPackBlobs === 'drawn' ? ' selected' : ''}>${tx('Active Drawn PSOs (Fast O(K) · Recommended)')}</option>
             <option value="all"${state.anyxPackBlobs === 'all' ? ' selected' : ''}>${tx('Pack AMD PSO Blobs (Fastest startup · SSD recommended)')}</option>
             <option value="none"${state.anyxPackBlobs === 'none' ? ' selected' : ''}>${tx('Layer A DXIL only (Fast · ~1–2 min)')}</option>
           </select>
@@ -230,7 +231,7 @@ export async function toggleAnyxSetting(key: 'anyxAot' | 'anyxMipCap8gb', checke
 export function setAnyxOption(option: 'mode' | 'packBlobs', value: string): void {
   if (option === 'mode' && (value === 'drawn' || value === 'full')) {
     state.anyxMode = value
-  } else if (option === 'packBlobs' && (value === 'all' || value === 'none')) {
+  } else if (option === 'packBlobs' && (value === 'drawn' || value === 'all' || value === 'none')) {
     state.anyxPackBlobs = value
   }
   drawAnyxSection()

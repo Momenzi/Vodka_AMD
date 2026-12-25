@@ -2006,6 +2006,7 @@ export default {
   "Drawn (Recommended for 8 GB)": "Desenhados (Recomendado para 8 GB)",
   "Full (All cached shaders)": "Completo (Todos os shaders em cache)",
   "Layer B PSO Pack": "Pacote PSO Camada B",
+  "Active Drawn PSOs (Fast O(K) · Recommended)": "Apenas PSOs ativos (O(K) rápido · Recomendado)",
   "Pack AMD PSO Blobs (Fastest startup · SSD recommended)": "Empacotar Blobs PSO AMD (Início mais rápido · SSD recomendado)",
   "Layer A DXIL only (Fast · ~1–2 min)": "Apenas Camada A DXIL (Rápido · ~1–2 min)",
   "Cancel build": "Cancelar criação",

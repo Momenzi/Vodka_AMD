@@ -66,6 +66,17 @@ pub struct PackBlobsStats {
     pub total_file_bytes: u64,
 }
 
+/// Formats a 16-byte key into a 32-character lowercase hex string.
+pub fn format_hex_16(key: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for &b in key {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 /// Parses a 32-character lowercase/uppercase hex string into a 16-byte key.
 pub fn parse_hex_16(hex: &str) -> Option<[u8; 16]> {
     let bytes = hex.as_bytes();
@@ -292,6 +303,26 @@ pub fn pack_vodka_blobs_dir_with_progress(
     allowed_keys: Option<&HashSet<[u8; 16]>>,
     on_bucket_done: Option<&(dyn Fn(usize, usize, usize) + Sync)>,
 ) -> Result<(PsoBlobPackHeader, PackBlobsStats)> {
+    // Fast O(K) direct-open path when a specific allowed_keys subset is requested:
+    // avoids calling `fs::read_dir` across ~900k NTFS directory entries on HDD/SSD.
+    if let Some(filter) = allowed_keys {
+        if !filter.is_empty() {
+            return pack_vodka_blobs_filtered_direct(
+                blobs_dir,
+                out_path,
+                vendor_id,
+                device_id,
+                driver_version,
+                policy_key,
+                mode,
+                threads,
+                limit,
+                filter,
+                on_bucket_done,
+            );
+        }
+    }
+
     let mut buckets: Vec<(u8, PathBuf)> = Vec::new();
     for entry in fs::read_dir(blobs_dir)
         .with_context(|| format!("reading VODKA blobs directory {}", blobs_dir.display()))?
@@ -385,6 +416,136 @@ pub fn pack_vodka_blobs_dir_with_progress(
                             }
                         }
                         Err(_) => {
+                            local_damaged += 1;
+                        }
+                    }
+                    if batch.len() >= 256 {
+                        flush_batch(&builder, &mut batch, limit, &packed, &duplicates, &first_err);
+                        if first_err.lock().unwrap().is_some() {
+                            break;
+                        }
+                    }
+                }
+                if !batch.is_empty() && first_err.lock().unwrap().is_none() {
+                    flush_batch(&builder, &mut batch, limit, &packed, &duplicates, &first_err);
+                }
+                scanned.fetch_add(local_scanned, Ordering::Relaxed);
+                damaged.fetch_add(local_damaged, Ordering::Relaxed);
+                let done = buckets_done.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(cb) = on_bucket_done {
+                    cb(done, total_buckets, packed.load(Ordering::Relaxed));
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().unwrap() {
+        return Err(err);
+    }
+
+    let builder = builder.into_inner().unwrap();
+    let header = builder.finish()?;
+    let total_file_bytes = fs::metadata(out_path)?.len();
+    let stats = PackBlobsStats {
+        files_scanned: scanned.load(Ordering::Relaxed),
+        packed_entries: header.entry_count as usize,
+        skipped_damaged: damaged.load(Ordering::Relaxed),
+        skipped_duplicate: duplicates.load(Ordering::Relaxed),
+        payload_bytes: header.payload_bytes,
+        total_file_bytes,
+    };
+    Ok((header, stats))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_vodka_blobs_filtered_direct(
+    blobs_dir: &Path,
+    out_path: &Path,
+    vendor_id: u32,
+    device_id: u32,
+    driver_version: &str,
+    policy_key: &str,
+    mode: &str,
+    threads: usize,
+    limit: Option<usize>,
+    filter: &HashSet<[u8; 16]>,
+    on_bucket_done: Option<&(dyn Fn(usize, usize, usize) + Sync)>,
+) -> Result<(PsoBlobPackHeader, PackBlobsStats)> {
+    let mut by_prefix: Vec<Vec<[u8; 16]>> = vec![Vec::new(); 256];
+    for &key in filter {
+        by_prefix[key[0] as usize].push(key);
+    }
+    let active_buckets: Vec<(u8, Vec<[u8; 16]>)> = by_prefix
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, mut keys)| {
+            if keys.is_empty() {
+                None
+            } else {
+                keys.sort_unstable();
+                Some((i as u8, keys))
+            }
+        })
+        .collect();
+
+    let builder = Mutex::new(PsoBlobPackBuilder::create(
+        out_path,
+        vendor_id,
+        device_id,
+        driver_version,
+        policy_key,
+        mode,
+    )?);
+    let next_bucket = AtomicUsize::new(0);
+    let buckets_done = AtomicUsize::new(0);
+    let total_buckets = active_buckets.len().max(1);
+    let scanned = AtomicUsize::new(0);
+    let packed = AtomicUsize::new(0);
+    let damaged = AtomicUsize::new(0);
+    let duplicates = AtomicUsize::new(0);
+    let worker_count = threads.clamp(1, 8).min(total_buckets);
+    let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| loop {
+                if first_err.lock().unwrap().is_some() {
+                    break;
+                }
+                if let Some(max_n) = limit {
+                    if packed.load(Ordering::Relaxed) >= max_n {
+                        break;
+                    }
+                }
+                let bi = next_bucket.fetch_add(1, Ordering::Relaxed);
+                let Some((prefix, keys)) = active_buckets.get(bi) else {
+                    break;
+                };
+                let bucket_dir = blobs_dir.join(format!("{prefix:02x}"));
+                let mut batch: Vec<([u8; 16], Vec<u8>)> = Vec::with_capacity(keys.len().min(256));
+                let mut local_scanned = 0usize;
+                let mut local_damaged = 0usize;
+
+                for &key in keys {
+                    if let Some(max_n) = limit {
+                        if packed.load(Ordering::Relaxed) + batch.len() >= max_n {
+                            break;
+                        }
+                    }
+                    let full_hex = format_hex_16(&key);
+                    let path = bucket_dir.join(&full_hex[2..]);
+                    match fs::read(&path) {
+                        Ok(raw) => {
+                            local_scanned += 1;
+                            if let Some(payload) = extract_vicblob_payload(&raw) {
+                                batch.push((key, payload.to_vec()));
+                            } else {
+                                local_damaged += 1;
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(_) => {
+                            local_scanned += 1;
                             local_damaged += 1;
                         }
                     }
@@ -837,6 +998,64 @@ mod tests {
             reader.get_hex("ab0123456789abcdef0123456789abcd").unwrap(),
             payload
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_filtered_packing_packs_exact_subset_without_scanning_extra_files() {
+        let dir = temp_pack_path("direct-filter").parent().unwrap().to_path_buf();
+        let src_blobs = dir.join("blobs");
+        let b1 = src_blobs.join("11");
+        let b2 = src_blobs.join("22");
+        fs::create_dir_all(&b1).unwrap();
+        fs::create_dir_all(&b2).unwrap();
+
+        let make_blob = |fill: u8| {
+            let payload = vec![fill; 954];
+            let mut file = Vec::with_capacity(VICBLOB_HEADER_LEN + payload.len());
+            file.extend_from_slice(VICBLOB_TAG);
+            file.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            file.extend_from_slice(&blake3::hash(&payload).as_bytes()[..16]);
+            file.extend_from_slice(&payload);
+            (file, payload)
+        };
+        let (f1, p1) = make_blob(0x11);
+        let (f2, _p2) = make_blob(0x22);
+        let (f3, p3) = make_blob(0x33);
+
+        fs::write(b1.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), &f1).unwrap();
+        // Unselected blob in same bucket must NOT be scanned or packed.
+        fs::write(b1.join("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), &f2).unwrap();
+        fs::write(b2.join("cccccccccccccccccccccccccccccc"), &f3).unwrap();
+
+        let k1 = parse_hex_16("11aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        let k3 = parse_hex_16("22cccccccccccccccccccccccccccccc").unwrap();
+        let missing = parse_hex_16("ff000000000000000000000000000000").unwrap();
+        let filter: HashSet<[u8; 16]> = [k1, k3, missing].into_iter().collect();
+
+        let out_path = dir.join(PSO_BLOBS_FILENAME);
+        let (hdr, stats) = pack_vodka_blobs_dir(
+            &src_blobs,
+            &out_path,
+            AMD_VENDOR_ID,
+            RX_6600_XT_DEVICE_ID,
+            DEFAULT_AMD_DRIVER_VERSION,
+            "policy-filter",
+            "drawn",
+            2,
+            None,
+            Some(&filter),
+        )
+        .unwrap();
+        assert_eq!(hdr.entry_count, 2);
+        assert_eq!(stats.files_scanned, 2);
+        assert_eq!(stats.packed_entries, 2);
+        assert_eq!(stats.skipped_damaged, 0);
+
+        let reader = PsoBlobPackReader::open(&out_path, true).unwrap();
+        assert_eq!(reader.get_hex("11aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(), p1);
+        assert_eq!(reader.get_hex("22cccccccccccccccccccccccccccccc").unwrap(), p3);
+        assert!(reader.get_hex("11bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

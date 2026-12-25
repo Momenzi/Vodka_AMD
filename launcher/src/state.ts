@@ -125,7 +125,7 @@ class LauncherState {
   anyxProgress: AnyxProgress | undefined
   anyxStartedAt: number | null = null
   anyxMode: 'drawn' | 'full' = 'drawn'
-  anyxPackBlobs: 'all' | 'none' = 'all'
+  anyxPackBlobs: 'drawn' | 'all' | 'none' = 'drawn'
   anyxResult: { text: string; error: boolean } | undefined
   setupResults: Record<string, string> = {}
   saveOverview?: {

@@ -2195,6 +2195,7 @@ export default {
   "Drawn (Recommended for 8 GB)": "已绘制管线（8 GB 推荐）",
   "Full (All cached shaders)": "完整（全部已缓存着色器）",
   "Layer B PSO Pack": "Layer B PSO 打包",
+  "Active Drawn PSOs (Fast O(K) · Recommended)": "仅活动 PSO（快速 O(K) · 推荐）",
   "Pack AMD PSO Blobs (Fastest startup · SSD recommended)": "打包 AMD PSO 缓存（最快启动 · 推荐 SSD）",
   "Layer A DXIL only (Fast · ~1–2 min)": "仅 Layer A DXIL（快速 · 约 1–2 分钟）",
   "Cancel build": "取消构建",

@@ -2,15 +2,15 @@
   <img src="docs/screenshots/vodka-amd-banner.jpg" alt="VODKA_AMD - GPU Compatibility Runtime & Shader Layer" width="100%" />
 </p>
 
-# Vodka_AMD — Experimental AMD RDNA 2 Fork of VODKA (`v0.9.0-amd.2` · Early Experimental Build)
+# Vodka_AMD — Experimental AMD RDNA 2 Fork of VODKA (`v0.9.0-amd.3` · Early Experimental Build)
 
-> **⚠️ Early, Early Experimental Build — AnyX Preview**
+> **⚠️ Early Experimental Build — AnyX Fast O(K) Packing, 8 GB Heap Tuning & Smoother 1% Lows**
 >
-> **`v0.9.0-amd.2`** is an **early experimental build** introducing **AnyX** — our offline AOT shader & AMD PSO pre-compiler + 8 GB VRAM optimization layer — integrated directly into `vodka.exe` and the `VODKA - AMD` Desktop Launcher (`vodka-launcher.exe`).
+> **`v0.9.0-amd.3`** upgrades the integrated **AnyX** AOT pipeline with fast direct O(K) active PSO packing (`--pack-blobs drawn` + automatic `anyx-used-blobs.txt` tracking), links the new standalone **[Momenzi/AnyX](https://github.com/Momenzi/AnyX)** repository, tightens 8 GB VRAM heap granularity (`16 MiB` D3D12MA texture blocks + `512 KiB` single RT tile heaps by default on 8 GB cards), and enables an adaptive `32 µs` thin-worker spin to trim `thin_wait_ms` wake spikes on 6C/12T CPUs.
 >
 > **Important:**
 > - **Early build notice:** Expect rough edges while AnyX is still under active development. All AnyX features are **opt-in** and fall back silently to classic VODKA compilation on any miss or AMD driver update.
-> - **Standalone project coming soon:** In upcoming builds, **AnyX will be separated into its own standalone open-source repository** so other AMD/RDNA developers and community contributors can inspect, test, and help improve it independently.
+> - **Standalone AnyX Repository:** **AnyX** is now also available as its own standalone open-source repository at **[Momenzi/AnyX](https://github.com/Momenzi/AnyX)** so other AMD/RDNA developers and community contributors can inspect, test, and contribute to it independently.
 > - **Storage recommendation:** Building the AnyX offline pack is **strongly recommended on an SSD**. Running a full Layer B PSO pack on an **HDD takes ~4 to 4.5 hours** due to NTFS metadata overhead across ~900k tiny blob files (paid once offline; in-game reads become single-file O(1) lookups).
 > - Primarily developed and tested on **AMD Radeon RX 6600 XT (8 GB, RDNA 2)** (plus community verification on **RX 6600 8 GB non-XT**). Feedback, `vram-observed.json`, and launcher logs are welcome via [GitHub Issues](https://github.com/Momenzi/Vodka_AMD/issues)!
 >
@@ -96,6 +96,19 @@
 </p>
 
 *(Generated directly from a real 116-minute continuous gameplay log via [`scripts/telemetry-chart.ps1`](scripts/telemetry-chart.ps1): `1,203` 5-second windows, `29.6 / 30.2 FPS` avg/median, `51.4% ≥ 30 FPS`, `5.95 GB` avg VRAM, `4.73 ms` avg CPU prep, `0` crashes.)*
+
+## What's New in `v0.9.0-amd.3` (Early Experimental Build)
+
+1. **Fast O(K) AnyX Layer B Packing + Standalone Repository ([Momenzi/AnyX](https://github.com/Momenzi/AnyX)):**
+   - **Direct O(K) Filtered Blob Packing (`anyx-common::pso_blobs`):** When packing active drawn PSOs (`--pack-blobs drawn`), `anyx-aot` now opens only the active blob files directly instead of enumerating ~908k NTFS directory entries — slashing HDD Layer B build times from **~4–4.5 hours down to a few minutes** (and **< 2 seconds** on SSD).
+   - **Automatic Active Blob Tracker (`larp-gpu::pipeline::blobs`):** `vodka.exe` now records active 32-hex blob keys loaded or compiled during gameplay into `<cache>/pipelines/anyx-used-blobs.txt` so subsequent `--pack-blobs drawn` builds pack only the PSOs your sessions actually use (verified **7,998 / 7,998 hits, 0 misses, 116.4 s saved** on live RX 6600 XT gameplay).
+   - **Launcher Default (`vodka-launcher.exe`, all 13 locales):** Added **`Active Drawn PSOs (Fast O(K) · Recommended)`** as the default Layer B option under **System → Health → AnyX AOT Cache**, alongside full-pack (`all`) and Layer A DXIL-only (`none`) modes.
+   - **Standalone AnyX Repo Live:** AnyX is now published separately at **[https://github.com/Momenzi/AnyX](https://github.com/Momenzi/AnyX)** so community contributors can work on it independently.
+2. **Smoother `1% low` FPS & Lower `thin_wait_ms` Wake Jitter (`crates/larp-gpu/src/list/thin.rs`):**
+   - Enabled a modest **`32 µs`** default adaptive spin ceiling (`LARP_THIN_SPIN_US`, previously `0`) for thin command-list translators (capped at `SPINNERS_MOST = 2` workers, halving on misses and sleeping via `Spin::REST` when idle; set `LARP_THIN_SPIN_US=0` to disable), cutting Windows Condvar wake latency spikes on 6C/12T CPUs.
+3. **Tighter 8 GB VRAM Heap Granularity (`crates/larp-gpu/src/texheap.rs`, `crates/larp-gpu/src/heaps.rs`):**
+   - **`512 KiB` single RT tile heaps by default on `< 10 GiB` GPUs (`heaps.rs`):** Halves stranded free slack inside `CardTilesSmall` heaps (previously ~86 MiB free in 1 MiB heaps on RX 6600 XT; `LARP_RT_SMALL_HEAP_KIB=1024` restores 1 MiB).
+   - **`16 MiB` D3D12MA texture blocks by default on 8 GB DXGI budgets (`texheap.rs`):** Automatically selects `16 MiB` top blocks when `budget < 8 GiB` (leaving 10–16 GB GPUs untouched at `32 / 64 / 128 MiB`; `LARP_TEX_BLOCK_MB=<8..256>` overrides) to reduce empty-block slack inside texture pools.
 
 ## What's New in `v0.9.0-amd.2` (Early Experimental Build + AnyX)
 

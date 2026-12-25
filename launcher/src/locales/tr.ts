@@ -2006,6 +2006,7 @@ export default {
   "Drawn (Recommended for 8 GB)": "Çizilenler (8 GB için önerilen)",
   "Full (All cached shaders)": "Tam (Tüm önbellekteki gölgelendiriciler)",
   "Layer B PSO Pack": "Katman B PSO Paketi",
+  "Active Drawn PSOs (Fast O(K) · Recommended)": "Yalnızca aktif PSO'lar (Hızlı O(K) · Önerilen)",
   "Pack AMD PSO Blobs (Fastest startup · SSD recommended)": "AMD PSO Bloblarını Paketle (En hızlı açılış · SSD önerilir)",
   "Layer A DXIL only (Fast · ~1–2 min)": "Yalnızca Katman A DXIL (Hızlı · ~1–2 dk)",
   "Cancel build": "Oluşturmayı iptal et",

@@ -88,21 +88,28 @@ const COMPACT_RT_HEAP: u64 = 512 << 10;
 
 // The routing cutoff stays at 1 MiB. Only a single 64 KiB RT tile may
 // use the smaller backing, never a larger chunk sharing the same kind.
+// Default to 512 KiB on < 10 GiB GPUs (e.g. 8 GB RX 6600 XT) where 1 MiB
+// heaps stranded ~86 MiB of free slack; explicit `LARP_RT_SMALL_HEAP_KIB=1024`
+// restores 1 MiB.
 fn rt_tile_heap_size(raw: Option<&str>, dedicated: u64) -> u64 {
-    if raw.map(str::trim) == Some("512") && dedicated != 0 && dedicated < SMALL_CARD {
-        COMPACT_RT_HEAP
-    } else {
-        SMALL_TILE_HEAP
+    let small_adapter = dedicated != 0 && dedicated < SMALL_CARD;
+    match raw.map(str::trim) {
+        Some("1024") | Some("0") | Some("off") => SMALL_TILE_HEAP,
+        Some("512") if small_adapter => COMPACT_RT_HEAP,
+        None | Some("") if small_adapter => COMPACT_RT_HEAP,
+        _ => SMALL_TILE_HEAP,
     }
 }
 
 fn rt_tile_heap() -> u64 {
     static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        let Ok(raw) = std::env::var("LARP_RT_SMALL_HEAP_KIB") else { return SMALL_TILE_HEAP };
+        let raw = std::env::var("LARP_RT_SMALL_HEAP_KIB").ok();
         let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
-        let size = rt_tile_heap_size(Some(&raw), dedicated);
-        tracing::info!(kib = size >> 10, "single RT tile heap size (LARP_RT_SMALL_HEAP_KIB)");
+        let size = rt_tile_heap_size(raw.as_deref(), dedicated);
+        if raw.is_some() || size != SMALL_TILE_HEAP {
+            tracing::info!(kib = size >> 10, "single RT tile heap size (LARP_RT_SMALL_HEAP_KIB)");
+        }
         size
     })
 }
@@ -1038,14 +1045,18 @@ mod tests {
 
     #[test]
     fn compact_rt_tile_heaps_require_opt_in_and_known_small_adapter() {
-        for raw in [None, Some(""), Some("0"), Some("1024"), Some("512KB")] {
+        for raw in [None, Some(""), Some("512"), Some(" 512 ")] {
+            assert_eq!(rt_tile_heap_size(raw, 8 << 30), COMPACT_RT_HEAP);
+            assert_eq!(rt_tile_heap_size(raw, SMALL_CARD - 1), COMPACT_RT_HEAP);
+        }
+        for raw in [Some("0"), Some("1024"), Some("off"), Some("512KB")] {
             assert_eq!(rt_tile_heap_size(raw, 8 << 30), SMALL_TILE_HEAP);
         }
         for dedicated in [0, SMALL_CARD, 12 << 30, 24 << 30] {
+            assert_eq!(rt_tile_heap_size(None, dedicated), SMALL_TILE_HEAP);
             assert_eq!(rt_tile_heap_size(Some("512"), dedicated), SMALL_TILE_HEAP);
         }
         assert_eq!(rt_tile_heap_size(Some(" 512 "), 8 << 30), 8 * STEP);
-        assert_eq!(rt_tile_heap_size(Some("512"), SMALL_CARD - 1), COMPACT_RT_HEAP);
     }
 
     #[test]

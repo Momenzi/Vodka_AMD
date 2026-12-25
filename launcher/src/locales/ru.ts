@@ -2248,6 +2248,7 @@ export default {
   "Drawn (Recommended for 8 GB)": "Отрисованные (Рекомендуется для 8 ГБ)",
   "Full (All cached shaders)": "Полный (Все кэшированные шейдеры)",
   "Layer B PSO Pack": "Пакет PSO Слоя B",
+  "Active Drawn PSOs (Fast O(K) · Recommended)": "Только активные PSO (быстрый O(K) · рекомендуется)",
   "Pack AMD PSO Blobs (Fastest startup · SSD recommended)": "Упаковать PSO-блоки AMD (Самый быстрый запуск · рекомендуется SSD)",
   "Layer A DXIL only (Fast · ~1–2 min)": "Только Слой A DXIL (Быстро · ~1–2 мин)",
   "Cancel build": "Отменить сборку",

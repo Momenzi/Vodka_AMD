@@ -758,14 +758,24 @@ fn cmd_build(
 
     if pack_blobs != PackBlobsMode::None && blobs_src_dir.is_dir() {
         let allowed_filter = if pack_blobs == PackBlobsMode::Drawn {
-            let mapped = load_warm_manifest_drawn_blobs(&pipelines_dir, &pipeline_index.drawn_keys);
+            let mut mapped = load_anyx_used_blobs(&pipelines_dir);
+            let used_count = mapped.len();
+            let warm_mapped = load_warm_manifest_drawn_blobs(&pipelines_dir, &pipeline_index.drawn_keys);
+            let warm_count = warm_mapped.len();
+            mapped.extend(warm_mapped);
             if mapped.is_empty() {
                 println!(
-                    "Layer B blobs note: no warm-manifest-v2-*.bin found in {} to filter --pack-blobs drawn; packing all valid blobs instead",
+                    "Layer B blobs note: no anyx-used-blobs.txt or warm-manifest-v2-*.bin found in {} to filter --pack-blobs drawn; packing all valid blobs instead (play one session first to enable fast drawn-only packing)",
                     pipelines_dir.display()
                 );
                 None
             } else {
+                println!(
+                    "Layer B blobs     : fast O(K) filtered mode using {} active blob keys ({} from anyx-used-blobs.txt, {} from warm-manifest)",
+                    mapped.len(),
+                    used_count,
+                    warm_count
+                );
                 Some(mapped)
             }
         } else {
@@ -866,6 +876,24 @@ fn cmd_build(
     );
     println!("  Layer B manifest: {}", manifest_b_path.display());
     Ok(())
+}
+
+/// Loads active 16-byte `blobs::name` keys recorded by live gameplay in
+/// `<cache>/pipelines/anyx-used-blobs.txt` so `--pack-blobs drawn` can pack
+/// only used AMD PSO tokens directly in O(K) without scanning ~900k NTFS files.
+fn load_anyx_used_blobs(pipelines_dir: &Path) -> HashSet<[u8; 16]> {
+    let mut out = HashSet::new();
+    let path = pipelines_dir.join("anyx-used-blobs.txt");
+    let Ok(text) = fs::read_to_string(path) else {
+        return out;
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(key) = anyx_common::pso_blobs::parse_hex_16(trimmed) {
+            out.insert(key);
+        }
+    }
+    out
 }
 
 /// Optional helper for `--pack-blobs drawn`: reads any `warm-manifest-v2-*.bin`

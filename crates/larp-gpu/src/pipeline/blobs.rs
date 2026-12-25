@@ -166,6 +166,75 @@ pub(crate) fn save_created() {
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
         None => {}
     }
+    if let Some(Err(e)) = flush_used_blobs() {
+        tracing::debug!(error = %e, "anyx-aot: failed to flush active blob list");
+    }
+}
+
+/// Active 32-hex blob keys loaded or compiled during gameplay, flushed to
+/// `<pipelines_dir>/anyx-used-blobs.txt` so `anyx-aot build --pack-blobs drawn`
+/// can pack active PSO blobs in O(K) without scanning ~900k NTFS files.
+static USED_BLOBS: Mutex<Option<(HashSet<String>, bool)>> = Mutex::new(None);
+
+fn record_used_blob(name: &str) {
+    if name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return;
+    }
+    let mut guard = USED_BLOBS.lock().unwrap_or_else(|e| e.into_inner());
+    let (set, dirty) = guard.get_or_insert_with(|| (HashSet::new(), false));
+    if set.insert(name.to_ascii_lowercase()) {
+        *dirty = true;
+    }
+}
+
+fn flush_used_blobs() -> Option<std::io::Result<usize>> {
+    let dir = DIR.get()?;
+    let snapshot: Vec<String> = {
+        let mut guard = USED_BLOBS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((set, dirty)) = guard.as_mut() else {
+            return None;
+        };
+        if !*dirty || set.is_empty() {
+            return None;
+        }
+        *dirty = false;
+        set.iter().cloned().collect()
+    };
+    let path = dir.join("anyx-used-blobs.txt");
+    let mut merged: HashSet<String> = HashSet::with_capacity(snapshot.len());
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        for line in existing.lines() {
+            let t = line.trim();
+            if t.len() == 32 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
+                merged.insert(t.to_ascii_lowercase());
+            }
+        }
+    }
+    let before = merged.len();
+    merged.extend(snapshot);
+    if merged.len() == before && path.is_file() {
+        return Some(Ok(merged.len()));
+    }
+    let mut sorted: Vec<String> = merged.into_iter().collect();
+    sorted.sort_unstable();
+    let mut buf = String::with_capacity(sorted.len() * 33);
+    for key in &sorted {
+        buf.push_str(key);
+        buf.push('\n');
+    }
+    let tmp = dir.join(format!("anyx-used-blobs.{}.tmp", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, buf.as_bytes()) {
+        return Some(Err(e));
+    }
+    let res = std::fs::rename(&tmp, &path).or_else(|_| {
+        let _ = std::fs::remove_file(&path);
+        std::fs::rename(&tmp, &path)
+    });
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Some(Err(e));
+    }
+    Some(Ok(sorted.len()))
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
@@ -794,6 +863,7 @@ pub(super) fn pipeline(
                     COUNTS.with_blob[kind].add(elapsed);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     source.accepted(&LOADED, &DISK_LOADED);
+                    record_used_blob(name);
                     if matches!(source, BlobSource::AnyxAot) {
                         crate::anyx_aot::record_pso_blob_accepted(elapsed.as_micros() as u64);
                     }
@@ -850,6 +920,7 @@ pub(super) fn pipeline(
     };
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
+    record_used_blob(name);
     crate::drivercache::uncached_pipeline_created();
     crate::host::trail(|| {
         format!(
