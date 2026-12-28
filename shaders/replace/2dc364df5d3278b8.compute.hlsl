@@ -447,23 +447,76 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const bool noProbeFound  = (risWeightSum == 0.0f);
     const int  selectedProbe = select(risIdx != -1, risIdx, bestFallbackIdx);
 
-    // 5. 5-tap bent-normal cross filter and cone-clamped L2 SH basis.
-    float3 bnR = mad(bentNormTex.Load(int3(pixX + 1u, pixY,      0)).xyz, 2.0f, -1.0f);
-    float3 bnL = mad(bentNormTex.Load(int3(pixX - 1u, pixY,      0)).xyz, 2.0f, -1.0f);
-    float3 bnD = mad(bentNormTex.Load(int3(pixX,      pixY + 1u, 0)).xyz, 2.0f, -1.0f);
-    float3 bnU = mad(bentNormTex.Load(int3(pixX,      pixY - 1u, 0)).xyz, 2.0f, -1.0f);
-    float3 bnC = mad(bentNormTex.Load(int3(pixX,      pixY,      0)).xyz, 2.0f, -1.0f);
+    // 5. Adaptive depth-aware bilateral bent-normal filter (5-tap cross in open areas,
+    //    expanding to 13-tap 9x9 diamond in occluded contact zones to eliminate moving-car AO blotches).
+    int maxPixX = (int)(screenParams.x - 1.0f);
+    int maxPixY = (int)(screenParams.y - 1.0f);
+    float3 bnC  = mad(bentNormTex.Load(int3(pixX, pixY, 0)).xyz, 2.0f, -1.0f);
+    float lenC  = length(bnC);
+    float3 bnAcc    = bnC;
+    float  bnLenAcc = lenC;
+    float  bnWAcc   = 1.0f;
+    float  minLen   = lenC;
 
-    float wR = select(dot(bnR, N) > 0.0f, 0.800000012f, 0.0f);
-    float wL = select(dot(bnL, N) > 0.0f, 0.800000012f, 0.0f);
-    float wD = select(dot(bnD, N) > 0.0f, 0.800000012f, 0.0f);
-    float wU = select(dot(bnU, N) > 0.0f, 0.800000012f, 0.0f);
+    static const int2 INNER_OFF[4] = { int2(2, 0), int2(-2, 0), int2(0, 2), int2(0, -2) };
+    [unroll]
+    for (uint t0 = 0u; t0 < 4u; ++t0)
+    {
+        int sx = clamp((int)pixX + INNER_OFF[t0].x, 0, maxPixX);
+        int sy = clamp((int)pixY + INNER_OFF[t0].y, 0, maxPixY);
+        float nbD = depthTex.Load(int3(sx, sy, 0)).x;
+        float nbZ = cam8.x / ((cam8.y + 1.0f) - nbD);
+        float relDz = abs(nbZ - linearZ) * invLinearZ;
+        if (nbD > 0.0f && relDz < 0.025f)
+        {
+            float3 bnS = mad(bentNormTex.Load(int3(sx, sy, 0)).xyz, 2.0f, -1.0f);
+            float lenS = length(bnS);
+            minLen = min(minLen, lenS);
+            if (dot(bnS, N) > 0.0f)
+            {
+                float wS = 0.85f * saturate(1.0f - relDz * 40.0f);
+                bnAcc    += wS * bnS;
+                bnLenAcc += wS * lenS;
+                bnWAcc   += wS;
+            }
+        }
+    }
 
-    float invBnW   = 1.0f / (1.0f + wR + wL + wD + wU);
-    float3 bnAvg   = (bnC + wR * bnR + wL * bnL + wD * bnD + wU * bnU) * invBnW;
-    float bnLenAvg = (length(bnC) + wR * length(bnR) + wL * length(bnL) + wD * length(bnD) + wU * length(bnU)) * invBnW;
-    float3 bentVec = normalize(bnAvg) * bnLenAvg;
-    float  bentLen = length(bentVec);
+    if (minLen < 0.94f)
+    {
+        static const int2 OUTER_OFF[8] = {
+            int2( 2,  2), int2(-2,  2), int2( 2, -2), int2(-2, -2),
+            int2( 4,  0), int2(-4,  0), int2( 0,  4), int2( 0, -4)
+        };
+        static const float OUTER_W[8] = { 0.65f, 0.65f, 0.65f, 0.65f, 0.42f, 0.42f, 0.42f, 0.42f };
+        [unroll]
+        for (uint t1 = 0u; t1 < 8u; ++t1)
+        {
+            int sx = clamp((int)pixX + OUTER_OFF[t1].x, 0, maxPixX);
+            int sy = clamp((int)pixY + OUTER_OFF[t1].y, 0, maxPixY);
+            float nbD = depthTex.Load(int3(sx, sy, 0)).x;
+            float nbZ = cam8.x / ((cam8.y + 1.0f) - nbD);
+            float relDz = abs(nbZ - linearZ) * invLinearZ;
+            if (nbD > 0.0f && relDz < 0.025f)
+            {
+                float3 bnS = mad(bentNormTex.Load(int3(sx, sy, 0)).xyz, 2.0f, -1.0f);
+                if (dot(bnS, N) > 0.0f)
+                {
+                    float wS = OUTER_W[t1] * saturate(1.0f - relDz * 40.0f);
+                    bnAcc    += wS * bnS;
+                    bnLenAcc += wS * length(bnS);
+                    bnWAcc   += wS;
+                }
+            }
+        }
+    }
+
+    float  invBnW   = 1.0f / bnWAcc;
+    float3 bnAvg    = bnAcc * invBnW;
+    float  bnLenAvg = bnLenAcc * invBnW;
+    float  bnAvgLen = length(bnAvg);
+    float3 bentVec  = select(bnAvgLen > 1e-5f, (bnAvg / max(bnAvgLen, 1e-5f)) * bnLenAvg, N * bnLenAvg);
+    float  bentLen  = length(bentVec);
 
     float4 cbMain224 = asfloat(cbMain_d[14]);
     float3 shDir   = N;
@@ -474,14 +527,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float camScale = asfloat(cbCam_d[5].y); // +80 .y
         float distT    = saturate(0.0500000007f * camScale * cam68.y * invLinearZ);
         float pExp     = lerp(cbMain224.x, select(isFoliage, cbMain224.y, bentPowDefault), distT);
-        aoFinal        = exp2(pExp * log2(bentLen));
+        aoFinal        = exp2(pExp * log2(max(bentLen, 1e-4f)));
 
         float aoWeight = asfloat(cbMain_d[13].w); // +208 .w
         float aoBlend  = mad(aoWeight, aoFinal - 1.0f, 1.0f);
         coneCos        = saturate(1.0f - aoBlend);
         if (aoBlend > 0.0f)
         {
-            float3 bentUnit = bentVec / aoFinal;
+            float3 bentUnit = bentVec / max(aoFinal, 1e-4f);
             shDir = normalize(lerp(bentUnit, N, aoBlend));
         }
     }
