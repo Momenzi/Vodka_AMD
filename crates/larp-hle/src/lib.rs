@@ -12,6 +12,7 @@
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
 pub mod beer;
+pub mod cash;
 pub mod firstperson;
 mod host;
 pub mod mapmark;

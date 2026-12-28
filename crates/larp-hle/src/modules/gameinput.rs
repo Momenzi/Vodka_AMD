@@ -824,8 +824,57 @@ fn hotkeys_and_menu(
     chord: bool,
 ) -> (Option<PadState>, Vec<KeyState>, u32) {
     let keys = perf_key(keys, crate::settings::cycle_overlay);
+    if crate::cash::is_open() {
+        let (pad, keys) = cash_input(pad, keys);
+        return (pad, alert_key(keys), 0);
+    }
     let (pad, keys, menu_block) = menu_input(pad, keys, back, chord);
+    let (pad, keys) = match pad {
+        Some(pad) => cash_input(pad, keys),
+        None => (None, keys),
+    };
     (pad, alert_key(keys), menu_block)
+}
+
+fn cash_input(mut pad: PadState, mut keys: Vec<KeyState>) -> (Option<PadState>, Vec<KeyState>) {
+    use crate::cash::{PAD_BACK, PAD_CONFIRM, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_UP};
+    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    let mut pad_bits = 0u8;
+    if pad.buttons & UP != 0 || pad.left_y > 0.5 {
+        pad_bits |= PAD_UP;
+    }
+    if pad.buttons & DOWN != 0 || pad.left_y < -0.5 {
+        pad_bits |= PAD_DOWN;
+    }
+    if pad.buttons & LEFT != 0 || pad.left_x < -0.5 {
+        pad_bits |= PAD_LEFT;
+    }
+    if pad.buttons & RIGHT != 0 || pad.left_x > 0.5 {
+        pad_bits |= PAD_RIGHT;
+    }
+    if pad.buttons & A != 0 {
+        pad_bits |= PAD_CONFIRM;
+    }
+    if pad.buttons & B != 0 {
+        pad_bits |= PAD_BACK;
+    }
+
+    let out = crate::cash::poll_input(&raw_vks, pad_bits);
+    if out.open {
+        mnk::set_menu_open(true);
+        larp_gpu::framewarp::set_menu_locked(true);
+        return (None, Vec::new());
+    }
+    if let Some(vk) = out.suppress_vk {
+        keys.retain(|k| k.virtual_key != vk);
+    }
+    if out.suppress_pad_back {
+        pad.buttons &= !B;
+    }
+    mnk::set_menu_open(false);
+    let holding = larp_gpu::pipeline::holding_input();
+    larp_gpu::framewarp::set_menu_locked(holding);
+    ((!holding).then_some(pad), keys)
 }
 
 fn alert_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {

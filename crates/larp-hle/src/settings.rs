@@ -1662,6 +1662,7 @@ pub unsafe fn updating(manager: usize) {
 /// update's condition. `world_lod` points to the title's readable world
 /// scale at this frame boundary.
 pub unsafe fn asking(manager: usize, world_lod: *const f32) {
+    crate::cash::tick_on_game_thread(world_drawn());
     if CHECK_DRAW.load(Ordering::Acquire) && world_drawn() {
         let guard = state();
         if let Some(s) = guard.as_ref()
