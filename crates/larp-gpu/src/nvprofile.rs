@@ -26,7 +26,7 @@
 //!   `NvAPI_DRS_SetSetting` to a user without them with
 //!   `NVAPI_INVALID_USER_PRIVILEGE` (-137, `nvapi_lite_common.h`), and the
 //!   game is not started as administrator. So the steps are also the
-//!   command `vodka.exe nvprofile` ([`command`]). If it exits with code 2,
+//!   command `vodka-continued.exe nvprofile` ([`command`]). If it exits with code 2,
 //!   run it once as administrator. At each start the game checks the same
 //!   setting ([`apply`]) and only writes it if needed.
 //!
@@ -388,7 +388,7 @@ pub(crate) fn apply() {
             bit = format_args!("{BIT:#010x}"),
             why,
             "NVIDIA driver profile: the shader heap setting is not set, and writing it needs administrator rights: \
-             run `vodka.exe nvprofile` as administrator once, or set \
+             run `vodka-continued.exe nvprofile` as administrator once, or set \
              it by hand in this program's profile (NVIDIA Profile Inspector)"
         ),
         Outcome::Refused { why, needs_administrator: false } => tracing::warn!(
@@ -401,7 +401,7 @@ pub(crate) fn apply() {
     }
 }
 
-/// `vodka.exe nvprofile`: [`ensure`], said in one line on standard output. The
+/// `vodka-continued.exe nvprofile`: [`ensure`], said in one line on standard output. The
 /// exit code: 0 the setting is set (now or before), 1 a step failed, 2 the
 /// write needs administrator rights, 3 nothing to do here (no NVIDIA
 /// driver settings).

@@ -5,9 +5,6 @@ use crate::text::TextStyle;
 use crate::theme::Rgb;
 use std::ops::Range;
 
-/// How far the launcher's slabs lean: `skewX(-12deg)`.
-pub const SLANT: f32 = 0.212_556_56;
-
 /// A panel drawn: `width` x `height` pixels, rows top to bottom.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Picture {
@@ -189,27 +186,43 @@ impl Canvas {
     /// A card, graph background or selected row, at the panel's opacity.
     pub fn surface(&mut self, rect: Rect, radius: f32, colour: Rgb) {
         let colour = Rgb(premultiply(colour, self.opacity));
-        self.draw_rect(rect, radius, 0.0, 0.0, colour, colour, self.opacity);
+        self.draw_rect(rect, radius, 0.0, colour, colour, self.opacity);
     }
 
     pub fn rounded(&mut self, rect: Rect, radius: f32, colour: Rgb) {
-        self.draw_rect(rect, radius, 0.0, 0.0, colour, colour, 255);
+        self.draw_rect(rect, radius, 0.0, colour, colour, 255);
     }
 
     /// A line `width` thick just inside the rectangle's edge.
     pub fn outline(&mut self, rect: Rect, radius: f32, width: f32, colour: Rgb) {
         if width.is_finite() && width > 0.0 {
-            self.draw_rect(rect, radius, (width * self.scale).max(1.0), 0.0, colour, colour, 255);
+            self.draw_rect(rect, radius, (width * self.scale).max(1.0), colour, colour, 255);
         }
     }
 
-    /// The launcher's leaning slab: `rect` skewed by [`SLANT`] about its
-    /// middle, its corners rounded, shaded from `top` to `bottom`.
-    pub fn slab(&mut self, rect: Rect, radius: f32, top: Rgb, bottom: Rgb) {
-        self.draw_rect(rect, radius, 0.0, SLANT, top, bottom, 255);
+    /// `rect` shaded from `left` to `right`, the launcher's mark of what is chosen.
+    pub fn gradient(&mut self, rect: Rect, radius: f32, left: Rgb, right: Rgb) {
+        if !(rect.width > 0.0 && rect.x.is_finite() && rect.width.is_finite()) {
+            return;
+        }
+        let first = ((rect.x * self.scale).floor() as i32).max(self.columns.start);
+        let last = ((rect.right() * self.scale).ceil() as i32).min(self.columns.end);
+        let columns = self.columns.clone();
+        for x in first..last {
+            self.columns = x..x + 1;
+            let t = ((x as f32 + 0.5) / self.scale - rect.x) / rect.width;
+            self.rounded(rect, radius, left.mix(right, t.clamp(0.0, 1.0)));
+        }
+        self.columns = columns;
     }
 
-    fn draw_rect(&mut self, rect: Rect, radius: f32, stroke: f32, skew: f32, top: Rgb, bottom: Rgb, alpha: u8) {
+    /// A background shaded from `top` to `bottom`, at the panel's opacity.
+    pub fn sky(&mut self, rect: Rect, top: Rgb, bottom: Rgb) {
+        let [top, bottom] = [top, bottom].map(|colour| Rgb(premultiply(colour, self.opacity)));
+        self.draw_rect(rect, 0.0, 0.0, top, bottom, self.opacity);
+    }
+
+    fn draw_rect(&mut self, rect: Rect, radius: f32, stroke: f32, top: Rgb, bottom: Rgb, alpha: u8) {
         let s = self.scale;
         let (l, r) = (rect.x * s, rect.right() * s);
         let (t, b) = (rect.y * s, rect.bottom() * s);
@@ -228,8 +241,7 @@ impl Canvas {
         let hollow = stroke > 0.0 && stroke * 2.0 < (r - l).min(b - t);
         for y in self.rows.start.max(t.floor() as i32)..self.rows.end.min(b.ceil() as i32) {
             let py = y as f32;
-            let shift = ((t + b) * 0.5 - (py + 0.5)) * skew;
-            let (left, right) = (l + shift, r + shift);
+            let (left, right) = (l, r);
             let start = self.columns.start.max(left.floor() as i32);
             let end = self.columns.end.min(right.ceil() as i32);
             if start >= end {
@@ -238,7 +250,7 @@ impl Canvas {
             let colour = if top == bottom {
                 top
             } else {
-                top.mix(bottom, ((py + 0.5 - t) / ((b - t) * 0.6)).clamp(0.0, 1.0))
+                top.mix(bottom, ((py + 0.5 - t) / (b - t)).clamp(0.0, 1.0))
             };
             let row = y as usize * self.width as usize;
             let pixels = &mut self.pixels[row..row + self.width as usize];
@@ -493,7 +505,7 @@ mod tests {
         const BOX: Rect = Rect::new(8.25, 9.75, 32.0, 20.0);
         check(BOX.width * BOX.height, |c| c.fill(BOX, WHITE));
         check(area, |c| c.rounded(BOX, 6.0, WHITE));
-        check(area, |c| c.slab(BOX, 6.0, WHITE, WHITE));
+        check(area, |c| c.gradient(BOX, 6.0, WHITE, WHITE));
         check(area - rounded(28.0, 16.0, 4.0), |c| c.outline(BOX, 6.0, 2.0, WHITE));
         check(PI * 81.0, |c| c.circle(Point::new(28.25, 28.75), 9.0, WHITE));
         check(50.0 * 1.32, |c| c.polygon(&[

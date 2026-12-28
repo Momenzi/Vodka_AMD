@@ -100,7 +100,7 @@ impl<J: Send + 'static> Workers<J> {
         if config.timing
             && let Some(tx) = reporter()
         {
-            let queues = spawn(name, count, |worker| {
+            let queues = spawn(name, count, std::thread::Builder::new, |worker| {
                 let mut window = Window::default();
                 move |(sent, job)| {
                     let start = Instant::now();
@@ -112,7 +112,7 @@ impl<J: Send + 'static> Workers<J> {
             });
             return Self::Timed(queues.into_iter().map(Mutex::new).collect());
         }
-        Self::Plain(spawn(name, count, |_| run))
+        Self::Plain(spawn(name, count, std::thread::Builder::new, |_| run))
     }
 
     /// A stream always maps to one FIFO. Timestamp after taking the sender
@@ -132,7 +132,15 @@ impl<J: Send + 'static> Workers<J> {
     }
 }
 
-fn spawn<J, F>(name: &'static str, count: usize, init: impl Fn(usize) -> F) -> Queues<J>
+/// One queue per worker. Where Windows refuses a thread (the system is out of
+/// commit memory), the queue has no receiver: [`Workers::send`] gives its jobs
+/// back, and the caller runs them itself.
+fn spawn<J, F>(
+    name: &'static str,
+    count: usize,
+    thread: impl Fn() -> std::thread::Builder,
+    init: impl Fn(usize) -> F,
+) -> Queues<J>
 where
     J: Send + 'static,
     F: FnMut(J) + Send + 'static,
@@ -142,15 +150,17 @@ where
         .map(|i| {
             let (tx, rx) = channel();
             let mut run = init(i);
-            std::thread::Builder::new()
+            let started = thread()
                 .name(format!("larp-{name}-{i}"))
                 .spawn(move || {
                     let _audio = placement::audio_thread(Some(THREAD_PRIORITY_HIGHEST), name, placement::audio_mmcss());
                     while let Ok(job) = rx.recv() {
                         run(job);
                     }
-                })
-                .expect("audio worker thread");
+                });
+            if let Err(error) = started {
+                tracing::warn!(name, worker = i, %error, "audio: no worker thread, its work runs on the title's threads");
+            }
             tx
         })
         .collect()
@@ -252,6 +262,25 @@ fn reporter() -> Option<&'static SyncSender<Report>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jobs_come_back_from_a_worker_windows_refused() {
+        // No address space holds this stack, so the thread is refused as it
+        // is when the system is out of commit memory.
+        let refused = || std::thread::Builder::new().stack_size(1 << 47);
+        let queues = spawn("test", 2, refused, |_| |_: u32| unreachable!("no thread runs this"));
+        let workers = Workers::Plain(queues);
+        assert_eq!(workers.send(0, 7), Err(7));
+        assert_eq!(workers.send(1, 8), Err(8));
+
+        let (tx, rx) = channel();
+        let workers = Workers::Plain(spawn("test", 1, std::thread::Builder::new, |_| {
+            let tx = tx.clone();
+            move |job: u32| tx.send(job).unwrap()
+        }));
+        assert_eq!(workers.send(5, 9), Ok(()));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(9));
+    }
 
     #[test]
     fn pool_sizes_follow_host_unless_capped() {

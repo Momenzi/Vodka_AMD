@@ -34,11 +34,6 @@ pub fn skip_task_yield_at(place: usize) {
     TASK_YIELD_PLACE.store(place, Relaxed);
 }
 
-/// The `Sleep(0)` calls skipped so far.
-pub fn task_yields_skipped() -> u64 {
-    TASK_YIELDS_SKIPPED.load(Relaxed)
-}
-
 /// The calling thread runs a recording task of the title until this is
 /// dropped: the only time [`skip_task_yield_at`]'s place is honoured.
 pub struct RecordingTask {
@@ -155,8 +150,7 @@ mod tests {
 
     // The only test that arms the process-wide place or skips a yield.
     #[test]
-    fn skipped_yields_are_counted_and_the_scope_ends_with_the_task() {
-        let before = task_yields_skipped();
+    fn yields_are_skipped_only_within_the_task() {
         {
             let _task = RecordingTask::enter();
             assert!(!skip_task_yield(0, AT), "not armed");
@@ -179,11 +173,9 @@ mod tests {
             assert!(!std::thread::spawn(|| skip_task_yield(0, AT)).join().unwrap());
         }
         assert!(!skip_task_yield(0, AT), "the task is over");
-        assert_eq!(task_yields_skipped(), before + 4);
 
         skip_task_yield_at(0);
         let _task = RecordingTask::enter();
         assert!(!skip_task_yield(0, AT), "turned off");
-        assert_eq!(task_yields_skipped(), before + 4);
     }
 }

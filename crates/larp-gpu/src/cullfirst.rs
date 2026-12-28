@@ -1,6 +1,7 @@
 //! The title's culling on the card never runs without its pipelines
-//! (`LARP_CULL_FIRST`, on; `=0` or `=off` disables it). Ported from DILIH's
-//! `DILIH_CULL_FIRST` (`cullwatch`).
+//! (`LARP_CULL_FIRST`, on; `=0` or `=off` disables it). Ported on 2026-12-07
+//! from RicerBoy/DropItLikeItsHot (DILIH, GPL-3.0-or-later). VODKA uses
+//! `LARP_CULL_FIRST` for DILIH's `DILIH_CULL_FIRST` (`cullwatch`).
 //!
 //! Each frame the title builds a depth pyramid (`CS_InitDepthPyramid3x3`,
 //! `CS_DepthPyramid2`/`4`, `PS_DownsampleMinDepth`), resets its counts
@@ -54,6 +55,9 @@ pub(crate) fn in_chain(name: &str) -> bool {
         || has("BatchNoCull")
         || has("CullMaskPass")
         || n == "CS_Visibility"
+        // Distant windows read the counts and instances this dispatch writes.
+        // Identified by crsN in crsn-nightlight-fix (#139).
+        || n == "CS_DistanceWindowEmissivesCulling"
 }
 
 /// Whether a `stage` shader with `container` is part of the culling chain
@@ -83,6 +87,15 @@ mod tests {
             Some("billboard_nobump:CS_RaytracingResolve_a56bfb9c")
         );
         assert_eq!(program_name(b"nothing here"), None);
+    }
+
+    #[test]
+    fn distant_window_culling_is_protected_by_name() {
+        let cull = b"\0g:CS_DistanceWindowEmissivesCulling_0123abcd_Wrapped\0";
+        assert!(of_container("compute", cull));
+        assert!(!of_container("vertex", cull));
+        assert!(!of_container("compute", b"CS_DistanceWindowEmissivesCullingExtra_0123abcd_Wrapped"));
+        assert!(!of_container("pixel", b"PS_DistantWindowEmissivesDeferred_0123abcd_Wrapped"));
     }
 
     #[test]

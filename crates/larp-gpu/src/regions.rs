@@ -336,8 +336,8 @@ impl OwnedFast {
 
 // In a disjoint table the last range starting before the query end
 // answers both containment and overlap. It stays the predecessor for
-// any end in (start, max(range_end, queried_end)], including the gap
-// already searched above it. No table references escape the read lock.
+// any end in (start, through], including any gap proven above it.
+// No table references escape the read lock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Predecessor {
     seq: u64,
@@ -385,7 +385,8 @@ impl OwnedIndex {
 
     #[inline]
     fn predecessor_with(&self, seq: u64, end: usize, last: &std::cell::Cell<Option<Predecessor>>) -> Option<Predecessor> {
-        if let Some(p) = last.get()
+        let prior = last.get();
+        if let Some(p) = prior
             && p.seq == seq && p.start < end && end <= p.through
         {
             return Some(p);
@@ -395,6 +396,30 @@ impl OwnedIndex {
         // snapshot. Let the original exact lookup handle a changed epoch.
         if self.fast.seq.load(Relaxed) != seq {
             return None;
+        }
+        // For increasing ends in a gap, search forward from the last
+        // proven end. The next start itself is safe since ..end excludes it.
+        // Limit this to steps within one kernel page and no longer
+        // than the gap already seen. Large jumps can cross many buffers.
+        const KERNEL_PAGE: usize = 4096;
+        if let Some(mut p) = prior
+            && p.seq == seq && p.through > p.end
+            && end > p.through && end - p.through <= (p.through - p.end).min(KERNEL_PAGE)
+        {
+            let mut ahead = table.map.range(p.through..);
+            // Cover short clusters too, but bound work on a sparse-to-dense jump.
+            for _ in 0..4 {
+                match ahead.next() {
+                    Some((&start, &(stop, owner))) if start < end => {
+                        p = Predecessor { seq, start, end: stop, through: stop, owner };
+                    }
+                    next => {
+                        p.through = next.map_or(usize::MAX, |(&s, _)| s);
+                        last.set(Some(p));
+                        return Some(p);
+                    }
+                }
+            }
         }
         let (&start, &(range_end, owner)) = table.map.range(..end).next_back()?;
         let p = Predecessor { seq, start, end: range_end, through: end.max(range_end), owner };
@@ -975,6 +1000,12 @@ const COMMITTED_FAST_CAP: usize = 16;
 static COMMITTED_FAST: [(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize); COMMITTED_FAST_CAP] =
     [const { (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)) }; COMMITTED_FAST_CAP];
 static COMMITTED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The title's heaps committed at their reservation, with the write-combined
+/// one: (start, length).
+pub(crate) fn committed_heaps() -> Vec<(usize, usize)> {
+    COMMITTED.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 /// Whether all of `[at, at + len)` lies in one of the title's heaps
 /// committed at their reservation; a `len` of 0 asks about the byte at
@@ -2308,6 +2339,16 @@ mod tests {
         for end in [11, 20, 21, 35] {
             assert_eq!(query(end), Some(first));
         }
+        let gap = query(36).unwrap();
+        assert_eq!((gap.start, gap.through), (10, 40));
+        assert_eq!(query(40), Some(gap));
+        assert_eq!(query(41).unwrap().start, 40);
+        assert_eq!(query(51).unwrap().through, usize::MAX);
+        assert_eq!(query(usize::MAX).unwrap().start, 40);
+
+        // An insertion invalidates the extended gap even with unchanged bounds.
+        assert_eq!(query(21).unwrap().through, 21);
+        assert_eq!(query(22).unwrap().through, 40);
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let mut table = idx.write();
@@ -2326,6 +2367,23 @@ mod tests {
             idx.fast.publish(&table);
         }
         assert_eq!(query(30).unwrap().start, 10);
+
+        // A short step can also cross multiple starts. Fall back to
+        // the full predecessor search when the bounded scan runs out.
+        {
+            let mut table = idx.write();
+            table.map.insert(32, (33, Owner::Pool));
+            assert!(table.insert_taken(34, 35));
+            assert!(table.insert_taken(36, 37));
+            assert!(table.insert_taken(38, 39));
+            table.recompute_bounds();
+            idx.fast.publish(&table);
+        }
+        assert_eq!(query(31).unwrap().start, 10);
+        assert_eq!(query(39).unwrap().start, 38);
+        assert_eq!(query(31).unwrap().start, 10);
+        assert_eq!(query(35).unwrap().start, 34);
+        assert_eq!(query(34).unwrap().owner, Owner::Pool);
     }
 
     #[test]

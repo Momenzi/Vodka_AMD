@@ -714,16 +714,17 @@ const LIST_SLOTS: u32 = (1 << 17) + (1 << 18);
 /// (`crate::memory`). A list holds the slots it took until its submissions
 /// have run, or it is reset or released.
 ///
-/// Keep the long-standing split until peak use in demanding scenes is
-/// measured ([`note_singles_peak`]): moving slots from the staged region
-/// trades staged views for bundle room.
-const SINGLES: u32 = 1 << 17;
+/// Half of [`LIST_SLOTS`]. With a third (131,072) a busy city scene used them
+/// all within 0.2 s and dropped draws, and other runs reached 75%
+/// ([`note_singles_peak`]). The staged region never filled up in those runs.
+/// If it does, its views take single slots.
+const SINGLES: u32 = 3 << 16;
 
 /// The slots of the view heap made first that hold the staged views
 /// (`super::stage`), past the single slots.
 const STAGED: u32 = LIST_SLOTS - SINGLES;
 
-const _: () = assert!(SINGLES == 131_072 && STAGED == 262_144);
+const _: () = assert!(SINGLES == 196_608 && STAGED == 196_608);
 
 /// The most single slots any view heap had taken at once since the start
 /// (fixed slots included), for headroom reports.
@@ -1965,13 +1966,68 @@ impl HostHeap {
         true
     }
 
+    // Diagnostic worker only. Filter empty slots with the existing mirrors.
+    // Copy a live reference under the same locks as publication. Neither a
+    // driver query nor the view table lookup runs under those locks.
+    pub(super) fn alias_holders(
+        &self, ordinal: usize, heap: usize, candidates: &std::collections::HashSet<usize>,
+        report: &mut super::AliasHolders,
+    ) {
+        use std::sync::atomic::Ordering::Acquire;
+        use windows::core::Interface;
+        let mut inspect = |index: u32, title: bool| {
+            let Some(slot) = self.kept.get(index as usize) else { return };
+            let made = if title {
+                let Some(lock) = self.made.try_lock(index) else {
+                    report.busy += 1;
+                    return;
+                };
+                Some(lock)
+            } else {
+                None
+            };
+            let Ok(kept) = slot.try_lock() else {
+                report.busy += 1;
+                return;
+            };
+            let Some(entry) = kept.as_ref() else { return };
+            if !candidates.contains(&(entry.resource.as_raw() as usize)) {
+                return;
+            }
+            let resource = entry.resource.clone();
+            let key = made.as_ref().map(|m| {
+                let ready = self.made_ready[index as usize].load(Acquire);
+                if ready == m.get() { ready } else { 0 }
+            });
+            drop(kept);
+            drop(made);
+            if crate::poolheap::held_heap(&resource) == Some(heap) {
+                report.note(ordinal, index, key, |i, g| view_at(i, g).is_none());
+            }
+        };
+        for (i, (raw, _)) in self.kept_raw.iter().enumerate() {
+            let value = raw.load(Acquire);
+            if value != 0 && candidates.contains(&value) {
+                inspect(i as u32, true);
+            }
+        }
+        for (word, mask) in self.kept_dynamic.iter().enumerate() {
+            let mut bits = mask.load(Acquire);
+            while bits != 0 {
+                inspect(self.dynamic_base + word as u32 * 64 + bits.trailing_zeros(), false);
+                bits &= bits - 1;
+            }
+        }
+    }
+
     /// Only a published title slot made from an expired object view can
     /// qualify. Dynamic slots, address-only records and registry holds have
     /// independent lifetimes. The caller has drained the host queues.
     pub(super) fn unmake_reset_views(
         &self, start: u64, step: u64, keys: &std::collections::HashSet<u64>, retry: &mut std::collections::HashSet<u64>,
-    ) -> u32 {
+    ) -> (u32, u32) {
         let mut cleared = 0;
+        let mut deferred = 0;
         for (i, ready) in self.made_ready.iter().enumerate() {
             let key = ready.load(std::sync::atomic::Ordering::Acquire);
             if key == 0 || !keys.contains(&key) {
@@ -1990,6 +2046,7 @@ impl HostHeap {
                 ResetSlot::Retry => {
                     drop(made);
                     retry.insert(key);
+                    deferred += 1;
                 }
                 ResetSlot::Clear => {
                     self.clear_stale(&mut made, index);
@@ -1997,7 +2054,7 @@ impl HostHeap {
                 }
             }
         }
-        cleared
+        (cleared, deferred)
     }
 
     /// Invalidate the draw fast path before replacing the descriptor.
@@ -2625,24 +2682,6 @@ impl HostHeap {
         self.set_shift(index, 0);
         self.set_slot_shape(index, recorded_shape);
         self.keep(index, None);
-    }
-
-    /// Copies the view of slot `from` to slot `to` (a dynamic one a list
-    /// holds), with what the heap's tables say of it.
-    #[allow(dead_code)]
-    pub(crate) fn copy_slot(&self, to: u32, from: u32) {
-        let Some(host) = host() else { return };
-        let Some(shadow) = &self.shadow else { return };
-        // SAFETY: the dynamic destination is distinct from the source. Publish
-        // from the copied CPU slot so it can itself be a later source.
-        unsafe {
-            host.device.CopyDescriptorsSimple(
-                1, shadow.at(to), shadow.at(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            );
-        }
-        self.publish_slot(to);
-        self.set_shift(to, u32::from(self.slot_shift(from)));
-        self.set_slot_shape(to, self.slot_shape(from));
     }
 
     /// Copies `from_slots` directly from the CPU shadow into consecutive dynamic
@@ -4465,6 +4504,8 @@ fn buffer_srv_on(
                 once!(
                     offset,
                     element,
+                    fed = shadow.fed(),
+                    has_grids = shadow.has_grids(),
                     "buffer view: not on an element of its host copy, left null"
                 );
                 let why = match () {
@@ -4536,6 +4577,29 @@ fn buffer_srv_on(
     );
     let shape = srv_desc_shape(Some(&desc), None);
     Some((on_grid, shift, shape))
+}
+
+#[cfg(test)]
+pub(crate) fn check_rgb32_view(shadow: &crate::shadow::Shadow, address: u64) {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32_FLOAT;
+    let device = &host().expect("host").device;
+    let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        NumDescriptors: 1,
+        ..Default::default()
+    };
+    // SAFETY: the descriptor heap owns one CPU slot until the check finishes.
+    let heap: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&heap_desc) }.unwrap();
+    let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+    let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32G32B32_FLOAT,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        ..Default::default()
+    };
+    desc.Anonymous.Buffer = D3D12_BUFFER_SRV { NumElements: 1, ..Default::default() };
+    let (resource, shift, _) = buffer_srv_on(shadow, address, 12, desc, at).expect("RGB32 SRV");
+    assert!(resource.is_some(), "expected a placed alias");
+    assert_eq!(shift, 0);
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -6726,7 +6790,7 @@ mod tests {
 
     #[test]
     fn default_split_keeps_the_long_standing_staged_region() {
-        assert_eq!((SINGLES, STAGED), (131_072, 262_144));
+        assert_eq!((SINGLES, STAGED), (196_608, 196_608));
         assert_eq!(SINGLES + STAGED, LIST_SLOTS);
     }
 
@@ -6974,5 +7038,106 @@ mod tests {
         assert_eq!(buffers.collect_from(4096, 16), expected_live.iter().copied().filter(|&s| s >= 4096).take(16).collect::<Vec<_>>());
         assert!(changed.is_empty());
         assert!(drain_buffer_changes(&changed).is_empty());
+    }
+
+    /// A list's own view of one 64-byte record ends with it, as the title's does: a shader reads
+    /// zeros past it, though other records follow in the same copy. A view of two of them is the
+    /// control: it reads those bytes, as a word naming the record by its bytes' place does
+    /// (`crate::pipeline::host` `ended_entries`, `LARP_HIT_RECORD_ENDS`).
+    ///
+    /// Adapted from LarpCity `#1150` (`gamingwithhomie`, idea: `ZakME (clubsandwich)`,
+    /// `GPL-3.0-or-later`).
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated D3D12 device and buffer registry"]
+    fn a_lists_view_of_one_record_reads_zeros_past_it() {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        const RECORD: usize = 16;
+        const READ: usize = 2 * RECORD;
+        let Some(host) = host() else {
+            eprintln!("skipped: no host GPU here");
+            return;
+        };
+        // Every dword of the title's buffer tells its place; none is zero.
+        let source: Vec<u32> = (0..1 << 14).map(|i| 0x5000_0000 | i).collect();
+        let base = source.as_ptr() as u64;
+        let len = size_of_val(&source[..]);
+        crate::shadow::register(1, base, len as u64);
+        let copy = crate::shadow::find(base, len as u64).expect("the buffer's copy");
+        // Its records from the third on, `count` of them.
+        let records = |count| {
+            let mut resource = [0; 14];
+            resource[0] = 1;
+            resource[4] = len as u32;
+            let mut desc = [0; 16];
+            (desc[1], desc[2], desc[4], desc[6], desc[7]) = (1, 0x1688, 2, count, 4 * RECORD as u32);
+            (desc[10], desc[11]) = (base as u32, (base >> 32) as u32);
+            View::Placed(false, resource, desc)
+        };
+        let heap = HostHeap::new(false, 2).expect("a host view heap");
+        let shown = [1, 2].map(|count| {
+            let (kept, kind) = heap.make_held(count - 1, &records(count)).expect("a view of the copy");
+            assert_eq!(kind, HeldViewKind::Made);
+            kept.expect("a view of the copy")
+        });
+        assert!(shown.iter().all(|kept| kept.matches(&copy.buffer, copy.direct_lease())));
+
+        let range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 2,
+            ..Default::default()
+        };
+        let root = crate::host::root_signature_from_params(&host.device, &[
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+        ])
+        .expect("a root signature");
+        let shader = b"ByteAddressBuffer one : register(t0); ByteAddressBuffer two : register(t1);
+            RWByteAddressBuffer dst : register(u0);
+            [numthreads(32, 1, 1)] void main(uint i : SV_DispatchThreadID) {
+                dst.Store(i * 4, one.Load(i * 4)); dst.Store(128 + i * 4, two.Load(i * 4)); }";
+        let bytes = 2 * READ * 4;
+        let out = host.uav_buffer(crate::hostmem::Pool::FedHeap, bytes as u64).expect("a buffer to write");
+        let back = host.read_back_buffer(crate::hostmem::Pool::FedHeap, bytes as u64).expect("a buffer to read back");
+        let mut read = [[0xffff_ffffu32; READ]; 2];
+        let list = host.new_list().expect("a list");
+        list.defer_refresh(&copy, base as usize, len, crate::askwhy::Ask::sized(crate::askwhy::Who::HeapViews, len as u64));
+        // SAFETY: the views, the signature and the shader match; the dispatch writes exactly
+        // `out`; everything lives until the read back, which `execute` waits for.
+        unsafe {
+            let mut code = None;
+            D3DCompile(shader.as_ptr().cast(), shader.len(), windows::core::s!("records"), None, None,
+                windows::core::s!("main"), windows::core::s!("cs_5_1"), 0, 0, &mut code, None).expect("the shader");
+            let code = code.expect("the shader");
+            let pipeline: ID3D12PipelineState = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.GetBufferPointer(), BytecodeLength: code.GetBufferSize() },
+                ..Default::default()
+            }).expect("a pipeline");
+            list.list.SetPipelineState(&pipeline);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+            list.list.SetComputeRootDescriptorTable(0, heap.heap.GetGPUDescriptorHandleForHeapStart());
+            list.list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+            list.list.Dispatch(1, 1, 1);
+            list.list.ResourceBarrier(&[crate::host::transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.list.CopyBufferRegion(&back, 0, &out, 0, bytes as u64);
+            list.defer_read_back(back, read.as_mut_ptr().cast(), [bytes, 1, bytes]);
+            list.close();
+            host.execute(&[&list]);
+            drop(pipeline);
+        }
+        let [one, two] = read;
+        assert_eq!(two[..], source[2 * RECORD..][..READ], "the control: both records are in the copy");
+        assert_eq!(one[..RECORD], source[2 * RECORD..][..RECORD], "the record itself");
+        assert_eq!(one[RECORD..], [0; RECORD], "past the view's end");
+        list.release();
+        crate::shadow::unregister(1, base);
     }
 }

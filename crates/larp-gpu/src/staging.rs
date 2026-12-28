@@ -5,7 +5,8 @@
 //! An arena rewinds only once nothing waits in it and the highest submission
 //! that took a piece of it has finished. A piece of more than
 //! [`ARENA_PIECE_MOST`] bytes is an upload buffer of its own, which the
-//! caller retires once its copy is on a queue.
+//! caller retires once its copy is on a queue. A smaller piece can also
+//! get its own buffer if a full arena cannot be allocated.
 //!
 //! Each user keeps its own [`Staging`] behind its own lock (the buffer
 //! objects' uploads, `crate::shadow`; the fed heap, `crate::heapfeed`): the
@@ -35,6 +36,9 @@ const ARENA_PIECE_MOST: u64 = 4 << 20;
 /// Maximum number of idle spare arenas retained per [`Staging`] after each sweep (#1403).
 const MAX_IDLE_ARENAS: usize = 4;
 const IDLE_MS: u64 = 5_000;
+/// Give the last arena a longer grace period between bursts, matching
+/// the ten seconds used for an idle upload heap under RAM pressure.
+const CURRENT_IDLE_MS: u64 = 10_000;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -83,8 +87,9 @@ impl Usage {
         self.waiting == 0 && self.sent_in <= finished
     }
 
-    fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+    fn expired(&mut self, finished: u64, now: u64, idle_ms: u64) -> bool {
+        self.reusable(finished)
+            && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= idle_ms
     }
 }
 
@@ -94,6 +99,8 @@ pub(crate) struct Staging<B = ID3D12Resource> {
     arenas: Vec<Option<Arena<B>>>,
     /// The arena pieces are cut from now.
     current: Option<usize>,
+    /// After two small dedicated uploads, probe once per eight misses.
+    small_dedicated: u8,
     /// The name its arenas are given on the host.
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
@@ -151,11 +158,21 @@ impl<B> Staging<B> {
             let tails = *TAILS
                 .get_or_init(|| std::env::var_os("LARP_UPLOAD_TAILS").is_some_and(|v| v == "1"));
             let Some(i) = self.next_arena(piece, crate::host::finished(), tails) else {
-                return Err(want(false));
+                // Reuse and busy tails still win. A single refusal may be
+                // transient, so only back off after a second one.
+                return Err(want(self.small_dedicated >= 2));
             };
             self.current = Some(i);
         }
         Ok(piece)
+    }
+
+    fn accepted_dedicated(&mut self, bytes: u64) {
+        // A larger request always needed its own buffer. It says nothing
+        // about arena availability, even if the caller now cuts less.
+        if bytes <= ARENA_PIECE_MOST {
+            self.small_dedicated = if self.small_dedicated == 8 { 1 } else { self.small_dedicated + 1 };
+        }
     }
 
     /// Submission `number` takes one piece of `arena`. Only the highest
@@ -169,25 +186,37 @@ impl<B> Staging<B> {
     }
 
     /// Takes spare arenas beyond [`MAX_IDLE_ARENAS`] or unused for [`IDLE_MS`].
-    /// Keeps the current arena ready for the next cut. The caller drops the
-    /// returned buffers outside its lock.
+    /// Under RAM pressure the current arena can expire after [`CURRENT_IDLE_MS`].
+    /// Drop the returned buffers outside the lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
+        self.trim_idle(finished, now, crate::heaps::low_ram())
+    }
+
+    fn trim_idle(&mut self, finished: u64, now: u64, low_ram: bool) -> Vec<B> {
         let mut idle = 0usize;
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) == self.current {
-                continue;
-            }
             let Some(arena) = slot.as_mut() else {
                 continue;
             };
-            if arena.usage.reusable(finished) {
-                if arena.usage.expired(finished, now) || idle >= MAX_IDLE_ARENAS {
-                    released.push(slot.take().unwrap().buffer);
-                } else {
-                    idle += 1;
+            if self.current == Some(i) {
+                // Keep the last arena warm through short pauses. The spare
+                // count alone must never evict it.
+                if !low_ram {
+                    arena.usage.idle_since = None;
+                    continue;
                 }
+                if !arena.usage.expired(finished, now, CURRENT_IDLE_MS) {
+                    continue;
+                }
+                self.current = None;
+            } else if !arena.usage.reusable(finished) {
+                continue;
+            } else if idle < MAX_IDLE_ARENAS && !arena.usage.expired(finished, now, IDLE_MS) {
+                idle += 1;
+                continue;
             }
+            released.push(slot.take().unwrap().buffer);
         }
         while self.arenas.last().is_some_and(Option::is_none) {
             self.arenas.pop();
@@ -203,7 +232,7 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging { arenas: Vec::new(), current: None, small_dedicated: 0, name, made }
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -228,11 +257,13 @@ impl Staging {
             if made.len < len {
                 return Err(made);
             }
+            self.accepted_dedicated(made.len);
             return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
         }
         if len > ARENA_PIECE_MOST {
             return Err(made);
         }
+        self.small_dedicated = 0;
         let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
         let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
         if i == self.arenas.len() {
@@ -286,31 +317,39 @@ impl Want {
         if self.own { self.len } else { ARENA }
     }
 
-    /// A close must capture the bytes now, before the caller reuses them.
-    /// If a whole arena failed, try just this piece, still outside the lock.
+    /// Make upload memory outside the staging lock. After trimming, a
+    /// small write may fit even when the host refuses a whole new arena.
+    pub(crate) fn make(self) -> Option<Made> {
+        self.make_with(Self::allocate)
+    }
+
+    /// Keep the close-specific allocation fault scoped to close uploads.
     pub(crate) fn make_for_close(self) -> Option<Made> {
-        self.make_for_close_with(|want| {
+        self.make_with(|want| {
             #[cfg(all(test, windows))]
             if !want.own && crate::shadow::first_upload_tests::refuse_close_arena() {
                 return None;
             }
-            want.make()
+            want.allocate()
         })
     }
 
-    fn make_for_close_with<T>(self, mut make: impl FnMut(Self) -> Option<T>) -> Option<T> {
-        if self.own {
+    fn make_with<T>(self, mut make: impl FnMut(Self) -> Option<T>) -> Option<T> {
+        if self.len > ARENA_PIECE_MOST {
             return make(self);
         }
-        let dedicated = Self { own: true, ..self };
-        make(self).or_else(|| make(dedicated))
+        // During backoff still try the arena if the exact request fails.
+        let retry = Self { own: !self.own, ..self };
+        make(self).or_else(|| make(retry))
     }
 
-    /// Makes it on the host, with no lock of the user's held (the host's
-    /// call may wait). `None` if the host made no upload buffer.
-    pub(crate) fn make(self) -> Option<Made> {
-        let host = host()?;
+    fn allocate(self) -> Option<Made> {
         let bytes = self.bytes();
+        #[cfg(test)]
+        if tests::refuse(bytes) {
+            return None;
+        }
+        let host = host()?;
         let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
         if !self.own {
             let name = self.name;
@@ -333,6 +372,58 @@ pub(crate) struct Made {
 mod tests {
     use super::*;
 
+    thread_local! {
+        static REFUSED: std::cell::RefCell<Option<Vec<u64>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn refuse(bytes: u64) -> bool {
+        REFUSED.with_borrow_mut(|log| {
+            let Some(log) = log else { return false };
+            log.push(bytes);
+            true
+        })
+    }
+
+    #[test]
+    fn ordinary_make_retries_the_exact_size_without_a_device() {
+        let mut staging = Staging::new("ordinary", |_, _| panic!("refused"));
+        let want = staging.prepare_cut(4099).unwrap_err();
+        REFUSED.set(Some(Vec::new()));
+        let result = want.make();
+        assert_eq!(REFUSED.take().unwrap(), [ARENA, 4099]);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn repeated_refusals_back_off_per_queue_and_probe_again() {
+        let mut staging = Staging::new("busy", |_, _| {});
+        for cut in 0..26 {
+            let mut attempts = Vec::new();
+            let want = staging.prepare_cut(17).unwrap_err();
+            let bytes = want.make_with(|request| {
+                attempts.push(request.bytes());
+                request.own.then_some(request.bytes())
+            }).unwrap();
+            if matches!(cut, 0 | 1 | 9 | 17 | 25) {
+                assert_eq!(attempts, [ARENA, 17]);
+            } else {
+                assert_eq!(attempts, [17]);
+            }
+            staging.accepted_dedicated(bytes);
+            staging.accepted_dedicated(ARENA_PIECE_MOST + 1);
+        }
+        let mut other = Staging::new("other", |_, _| {});
+        assert_eq!(other.prepare_cut(17).unwrap_err().bytes(), ARENA);
+        let mut attempts = Vec::new();
+        let want = staging.prepare_cut(17).unwrap_err();
+        let recovered = want.make_with(|request| {
+            attempts.push(request.bytes());
+            (!request.own).then_some(request.bytes())
+        });
+        assert_eq!(attempts, [17, ARENA]);
+        assert_eq!(recovered, Some(ARENA));
+    }
+
     fn arena(id: usize, left: u64, waiting: u32, sent_in: u64) -> Option<Arena<usize>> {
         Some(Arena {
             buffer: id,
@@ -347,6 +438,7 @@ mod tests {
         let mut staging = Staging {
             arenas: vec![arena(0, 0, 0, 8), None, arena(2, 128, 1, 7), arena(3, 48, 0, 10)],
             current: Some(0),
+            small_dedicated: 0,
             name: "tail test",
             made: |_, _| {},
         };
@@ -369,6 +461,7 @@ mod tests {
         let mut staging = Staging {
             arenas: vec![None, arena(1, 8, 0, 2), arena(2, 32, 0, 4), arena(3, 64, 0, 1), arena(4, 32, 1, 0)],
             current: None,
+            small_dedicated: 0,
             name: "tail selection",
             made: |_, _| {},
         };
@@ -386,6 +479,7 @@ mod tests {
         let mut staging = Staging {
             arenas: vec![arena(0, 32, 1, 12)],
             current: None,
+            small_dedicated: 0,
             name: "tail test",
             made: |_, _| {},
         };
@@ -411,12 +505,13 @@ mod tests {
         let mut staging = Staging {
             arenas: vec![arena(0, 0, 1, 0), arena(1, 16, 1, 0)],
             current: Some(0),
+            small_dedicated: 0,
             name: "tail test",
             made: |_, _| {},
         };
         let want = staging.prepare_cut(17).unwrap_err();
         let mut attempts = Vec::new();
-        let size = want.make_for_close_with(|request| {
+        let size = want.make_with(|request| {
             attempts.push(request.bytes());
             request.own.then_some(request.bytes())
         });
@@ -427,7 +522,7 @@ mod tests {
     }
 
     #[test]
-    fn close_upload_retries_only_a_failed_arena_at_exact_size() {
+    fn upload_retries_only_a_failed_arena_at_exact_size() {
         const SMALL: u64 = 4099;
         const LARGE: u64 = ARENA_PIECE_MOST + 1;
         for (len, succeeds_on, expected) in [
@@ -437,12 +532,12 @@ mod tests {
             (LARGE, Some(1), &[(true, LARGE)][..]),
             (LARGE, None, &[(true, LARGE)][..]),
         ] {
-            let mut staging = Staging::new("close test", |_, _| {});
+            let mut staging = Staging::new("upload test", |_, _| {});
             let Err(want) = staging.cut(len) else {
                 panic!("empty staging needs backing");
             };
             let mut attempts = Vec::new();
-            let made = want.make_for_close_with(|request| {
+            let made = want.make_with(|request| {
                 attempts.push((request.own, request.bytes()));
                 (Some(attempts.len()) == succeeds_on).then_some(request.bytes())
             });
@@ -454,12 +549,113 @@ mod tests {
     #[test]
     fn a_spare_waits_for_every_piece_and_its_last_submission() {
         let mut usage = Usage { waiting: 1, sent_in: 12, idle_since: None };
-        assert!(!usage.expired(12, 0));
+        assert!(!usage.expired(12, 0, IDLE_MS));
         usage.waiting = 0;
-        assert!(!usage.expired(11, 0));
-        assert!(!usage.expired(12, 100));
-        assert!(!usage.expired(12, 100 + IDLE_MS - 1));
-        assert!(usage.expired(12, 100 + IDLE_MS));
+        assert!(!usage.expired(11, 0, IDLE_MS));
+        assert!(!usage.expired(12, 100, IDLE_MS));
+        assert!(!usage.expired(12, 100 + IDLE_MS - 1, IDLE_MS));
+        assert!(usage.expired(12, 100 + IDLE_MS, IDLE_MS));
+    }
+
+    #[test]
+    fn pressure_releases_the_current_arena_only_after_its_last_piece_finishes() {
+        let mut staging = Staging {
+            arenas: vec![arena(0, 16, 2, 0)],
+            current: Some(0),
+            small_dedicated: 0,
+            name: "current",
+            made: |_, _| {},
+        };
+        staging.taken(Some(0), 12);
+        assert!(staging.trim_idle(12, 0, true).is_empty());
+        assert!(staging.trim_idle(12, CURRENT_IDLE_MS, true).is_empty());
+        staging.taken(Some(0), 14);
+        assert!(staging.trim_idle(13, 2 * CURRENT_IDLE_MS, true).is_empty());
+        assert!(staging.trim_idle(14, 3 * CURRENT_IDLE_MS, true).is_empty());
+        let expires = 4 * CURRENT_IDLE_MS;
+        assert!(staging.trim_idle(14, expires - 1, true).is_empty());
+        assert_eq!(staging.trim_idle(14, expires, true), [0]);
+        assert_eq!(staging.current, None);
+        assert!(staging.arenas.is_empty());
+        assert!(staging.prepare_cut(1).is_err());
+    }
+
+    #[test]
+    fn restart_after_pressure_can_use_a_dedicated_buffer() {
+        let mut staging = Staging {
+            arenas: vec![arena(0, 1 << 20, 0, 1)],
+            current: Some(0),
+            small_dedicated: 0,
+            name: "restart",
+            made: |_, _| {},
+        };
+        let len = 128 * 1024 + 1;
+        assert!(staging.trim_idle(1, 0, true).is_empty());
+        assert_eq!(staging.trim_idle(1, CURRENT_IDLE_MS, true), [0]);
+
+        let want = staging.prepare_cut(len).unwrap_err();
+        let mut attempts = Vec::new();
+        let size = want.make_with(|request| {
+            attempts.push(request.bytes());
+            request.own.then_some(request.bytes())
+        });
+        assert_eq!(attempts, [ARENA, len]);
+        assert_eq!(size, Some(len));
+        assert_eq!(staging.current, None);
+    }
+
+    #[test]
+    fn new_cuts_and_pressure_recovery_restart_the_idle_period() {
+        let mut staging = Staging {
+            arenas: vec![arena(0, 32, 0, 0)],
+            current: Some(0),
+            small_dedicated: 0,
+            name: "current",
+            made: |_, _| {},
+        };
+        assert!(staging.trim_idle(0, 0, true).is_empty());
+        staging.arenas[0].as_mut().unwrap().append(16);
+        staging.taken(Some(0), 1);
+        assert!(staging.trim_idle(1, CURRENT_IDLE_MS, true).is_empty());
+        assert!(staging.trim_idle(1, 2 * CURRENT_IDLE_MS, false).is_empty());
+        assert!(staging.trim_idle(1, 3 * CURRENT_IDLE_MS, true).is_empty());
+        assert!(staging.has_room(16));
+        assert_eq!(staging.trim_idle(1, 4 * CURRENT_IDLE_MS, true), [0]);
+    }
+
+    #[test]
+    fn a_full_spare_allowance_does_not_evict_a_warm_current_arena() {
+        let mut staging = Staging {
+            arenas: (0..=MAX_IDLE_ARENAS).map(|i| arena(i, 16, 0, 0)).collect(),
+            current: Some(MAX_IDLE_ARENAS),
+            small_dedicated: 0,
+            name: "current",
+            made: |_, _| {},
+        };
+        assert!(staging.trim_idle(0, 0, true).is_empty());
+        let spares = staging.trim_idle(0, IDLE_MS, true);
+        assert_eq!(spares, (0..MAX_IDLE_ARENAS).collect::<Vec<_>>());
+        assert!(staging.has_room(16));
+        let current = staging.trim_idle(0, CURRENT_IDLE_MS, true);
+        assert_eq!(current, [MAX_IDLE_ARENAS]);
+    }
+
+    #[test]
+    fn expiring_the_current_arena_keeps_other_slots_stable() {
+        let mut staging = Staging {
+            arenas: vec![arena(0, 16, 0, 2), arena(1, 16, 1, 0)],
+            current: Some(0),
+            small_dedicated: 0,
+            name: "current",
+            made: |_, _| {},
+        };
+        assert!(staging.trim_idle(2, 0, true).is_empty());
+        assert_eq!(staging.trim_idle(2, CURRENT_IDLE_MS, true), [0]);
+        assert_eq!(staging.current, None);
+        assert!(!staging.has_room(16));
+        staging.taken(Some(1), 3);
+        assert_eq!(staging.next_arena(16, 2, false), None);
+        assert_eq!(staging.next_arena(16, 3, false), Some(1));
     }
 
     #[test]
@@ -488,10 +684,11 @@ mod tests {
                 None,
             ],
             current: Some(3),
+            small_dedicated: 0,
             name: "test upload",
             made: |_, _| {},
         };
-        let released = staging.trim(10, IDLE_MS + 1);
+        let released = staging.trim_idle(10, IDLE_MS + 1, false);
         assert_eq!(released, vec![4, 9, 10]);
         assert_eq!(staging.arenas.len(), 9);
         assert!(staging.arenas[0].is_none());

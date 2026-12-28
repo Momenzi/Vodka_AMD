@@ -155,7 +155,7 @@ impl State {
         if writes {
             inputs.invalidate();
         }
-        let batch = inputs.gather(self, list, compute, Some(heap), uses);
+        let batch = inputs.gather(self, compute, Some(heap), uses);
         for (i, view) in views.iter().enumerate() {
             // A missing or overflowed shared input takes the ordinary
             // promotion path, including typed nulls and checked allocation.
@@ -204,9 +204,9 @@ impl State {
         // groups. Only share transient reads, never the result of a UAV action.
         inputs.invalidate();
         if self.flags.unified && !plan.reads.is_empty() {
-            inputs.scope = Some(ResolveOnce::scope(self, list));
+            inputs.scope = Some(PromotedStageEpoch::default());
         }
-        let batch = inputs.gather(self, list, true, Some(heap), &plan.reads);
+        let batch = inputs.gather(self, true, Some(heap), &plan.reads);
         let ok = fill(&plan.views, words, |i, view| {
             let input = if i < plan.reads.len() {
                 batch.and_then(|b| b.input(i))

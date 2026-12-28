@@ -6,7 +6,8 @@ use crate::text::{self, Face, TextStyle};
 use crate::theme::{Rgb, Theme};
 use crate::{KeyHint, Vram};
 
-const CONTROL_RADIUS: f32 = 7.0;
+/// Half the height of every control, so their ends are round.
+const CONTROL_RADIUS: f32 = 17.0;
 const BORDER: f32 = 1.0;
 const WHITE: Rgb = Rgb::hex(0xffffff);
 
@@ -18,64 +19,82 @@ fn centered(canvas: &mut Canvas, rect: Rect, label: &str, style: TextStyle, colo
     canvas.text(Point::new(x, y), &label, style, colour);
 }
 
-/// The VODKA mark, a rounded square `size` wide.
-pub fn logo(canvas: &mut Canvas, theme: &Theme, at: Point, size: f32) {
-    // Keep the two closed paths in the original SVG's coordinates.
+/// The project's icon, `size` wide: the logo and its plus on an evening sky.
+/// It keeps its own colours in every theme.
+pub fn logo(canvas: &mut Canvas, at: Point, size: f32) {
+    // `launcher/public/brand/icon.svg`. The logo keeps its own coordinates there.
     enum Edge {
         Line(i16, i16),
         Quad(i16, i16, i16, i16),
     }
     use Edge::{Line, Quad};
-    const SQUARE: &[Edge] = &[
-        Line(588, 630), Quad(588, 545, 673, 545), Line(863, 545), Quad(948, 545, 948, 630),
-        Line(948, 823), Quad(948, 908, 863, 908), Line(673, 908), Quad(588, 908, 588, 823),
-    ];
-    const GLYPH: &[Edge] = &[
+    const LETTER: &[Edge] = &[
         Line(622, 644), Quad(615, 621, 636, 621), Line(690, 621), Quad(708, 621, 715, 640),
         Line(766, 780), Line(825, 655), Quad(852, 585, 916, 612), Quad(929, 619, 922, 632),
         Quad(858, 618, 835, 671), Quad(882, 637, 907, 666), Quad(868, 655, 814, 716),
         Quad(865, 681, 893, 696), Quad(853, 696, 798, 766), Quad(830, 734, 875, 732),
         Line(818, 841), Quad(807, 861, 790, 861), Line(749, 861), Quad(721, 861, 708, 831),
     ];
+    // The plus is a little larger than in the picture, so it survives at 20 pixels.
+    const PLUS: [(f32, f32); 12] = [
+        (200.0, 158.0), (222.0, 158.0), (222.0, 178.0), (242.0, 178.0), (242.0, 200.0), (222.0, 200.0),
+        (222.0, 220.0), (200.0, 220.0), (200.0, 200.0), (180.0, 200.0), (180.0, 178.0), (200.0, 178.0),
+    ];
+    const SKY: [Rgb; 3] = [Rgb::hex(0xffb64d), Rgb::hex(0xff5b7f), Rgb::hex(0x7a2a93)];
+    const INK: Rgb = Rgb::hex(0xfff4e8);
     const STEPS: usize = 8;
     if !size.is_finite() || size <= 0.0 {
         return;
     }
-    // viewBox="588 545 360 363", centred in a square viewport.
-    let scale = size / 363.0;
-    let point = |x, y| Point::new(at.x + (f32::from(x) - 586.5) * scale, at.y + (f32::from(y) - 545.0) * scale);
-    let mut points = Vec::with_capacity(GLYPH.len() * STEPS);
-    for (path, colour) in [(SQUARE, theme.accent), (GLYPH, theme.on_accent)] {
-        points.clear();
-        let mut start = at;
-        for edge in path {
-            match *edge {
-                Line(x, y) => {
-                    start = point(x, y);
-                    points.push(start);
+    // The square leaves no margin here, unlike in the 256-unit picture.
+    let unit = size / 240.0;
+    let place = |x: f32, y: f32| Point::new(at.x + (x - 8.0) * unit, at.y + (y - 8.0) * unit);
+    let square = Rect::new(at.x, at.y, size, size);
+    let scale = canvas.scale();
+    for row in (at.y * scale).floor() as i32..((at.y + size) * scale).ceil() as i32 {
+        let y = row as f32 / scale;
+        let t = ((y + 0.5 / scale - at.y) / size).clamp(0.0, 1.0);
+        let colour = if t < 0.48 { SKY[0].mix(SKY[1], t / 0.48) } else { SKY[1].mix(SKY[2], (t - 0.48) / 0.52) };
+        let strip = Rect::new(at.x, y, size, 1.0 / scale);
+        canvas.clipped(strip, |canvas| canvas.rounded(square, 56.0 * unit, colour));
+    }
+    let point = |x: i16, y: i16| place(f32::from(x) * 0.6667 - 388.0, f32::from(y) * 0.6667 - 359.5);
+    let mut points = Vec::with_capacity(LETTER.len() * STEPS);
+    let mut start = at;
+    for edge in LETTER {
+        match *edge {
+            Line(x, y) => {
+                start = point(x, y);
+                points.push(start);
+            }
+            Quad(cx, cy, x, y) => {
+                let control = point(cx, cy);
+                let end = point(x, y);
+                for i in 1..=STEPS {
+                    let t = i as f32 / STEPS as f32;
+                    let u = 1.0 - t;
+                    let quad = |a, b, c| u * u * a + 2.0 * u * t * b + t * t * c;
+                    points.push(Point::new(quad(start.x, control.x, end.x), quad(start.y, control.y, end.y)));
                 }
-                Quad(cx, cy, x, y) => {
-                    let control = point(cx, cy);
-                    let end = point(x, y);
-                    for i in 1..=STEPS {
-                        let t = i as f32 / STEPS as f32;
-                        let u = 1.0 - t;
-                        let quad = |a, b, c| u * u * a + 2.0 * u * t * b + t * t * c;
-                        points.push(Point::new(quad(start.x, control.x, end.x), quad(start.y, control.y, end.y)));
-                    }
-                    start = end;
-                }
+                start = end;
             }
         }
-        canvas.polygon(&points, colour);
     }
+    canvas.polygon(&points, INK);
+    canvas.polygon(&PLUS.map(|(x, y)| place(x, y)), INK);
+}
+
+/// `theme` for what lies on the pills of the evening sky.
+pub fn on_sky(theme: &Theme) -> Theme {
+    let line = theme.night.mix(theme.day, 0.45);
+    Theme { fg: theme.day, muted: theme.day, line_strong: line, surface: theme.night, hover: theme.night.mix(theme.day, 0.16), ..*theme }
 }
 
 const CAP_STYLE: TextStyle = TextStyle::new(Face::SemiBold, 12.0);
 const CAP_HEIGHT: f32 = 20.0;
 const CAP_MIN: f32 = 22.0;
 const CAP_PADDING: f32 = 6.0;
-const CAP_RADIUS: f32 = 4.0;
+const CAP_RADIUS: f32 = 6.0;
 const ARROW_LENGTH: f32 = 10.0;
 const ARROW_HEAD: f32 = 2.2;
 const ARROW_STROKE: f32 = 1.1;
@@ -139,12 +158,9 @@ pub fn key_hint_width(hint: &KeyHint) -> f32 {
     caps + text::measure(&text::fit(&hint.action, HINT_STYLE, ACTION_MAX), HINT_STYLE)
 }
 
-const SLAB_RADIUS: f32 = 5.0;
-const SLAB_HIGHLIGHT: f32 = 0.24;
-
-/// A leaning accent slab, the mark of what is chosen.
-pub fn accent_slab(canvas: &mut Canvas, theme: &Theme, rect: Rect) {
-    canvas.slab(rect, SLAB_RADIUS, theme.accent.mix(WHITE, SLAB_HIGHLIGHT), theme.accent);
+/// The accent's gradient, the mark of what is chosen or active.
+fn chosen(canvas: &mut Canvas, theme: &Theme, rect: Rect, radius: f32) {
+    canvas.gradient(rect, radius, theme.accent, theme.glow);
 }
 
 const STEP_ARROW: f32 = 34.0;
@@ -238,7 +254,11 @@ const SWITCH_INSET: f32 = 3.0;
 pub fn switch(canvas: &mut Canvas, theme: &Theme, rect: Rect, on: bool) {
     let end = rect.height.min(rect.width).max(0.0) / 2.0;
     let x = if on { rect.right() - end } else { rect.x + end };
-    canvas.rounded(rect, end, if on { theme.accent } else { theme.line_strong });
+    if on {
+        chosen(canvas, theme, rect, end);
+    } else {
+        canvas.rounded(rect, end, theme.line_strong);
+    }
     let knob = Point::new(x, rect.center().y);
     canvas.circle(knob, (end - SWITCH_INSET).max(0.0), if on { theme.on_accent } else { WHITE });
 }
@@ -265,7 +285,7 @@ pub fn slider(canvas: &mut Canvas, theme: &Theme, rect: Rect, fraction: f32) {
     let track = Rect::new(rect.x, middle - height / 2.0, rect.width, height);
     canvas.rounded(track, height / 2.0, theme.line_strong);
     let filled = Rect { width: x - rect.x, ..track };
-    canvas.rounded(filled, height / 2.0, theme.accent);
+    chosen(canvas, theme, filled, height / 2.0);
     canvas.circle(Point::new(x, middle), THUMB_RADIUS.min(rect.width.min(rect.height).max(0.0) / 2.0), theme.fg);
 }
 
@@ -288,27 +308,12 @@ pub enum ButtonLook {
 const BUTTON_STYLE: TextStyle = TextStyle::new(Face::SemiBold, 15.5);
 const BUTTON_PADDING: f32 = 14.0;
 const KEY_PADDING: f32 = 12.0;
-const SLAB_STOP: f32 = 0.6;
-
-fn listening(canvas: &mut Canvas, theme: &Theme, rect: Rect) {
-    // The listening key has the same highlight as a tab, without the lean.
-    let scale = canvas.scale();
-    let top = theme.accent.mix(WHITE, SLAB_HIGHLIGHT);
-    let first = (rect.y * scale).floor() as i32;
-    let last = (rect.bottom() * scale).ceil() as i32;
-    for row in first..last {
-        let y = row as f32 / scale;
-        let t = (y + 0.5 / scale - rect.y) / (rect.height * SLAB_STOP);
-        let strip = Rect::new(rect.x, y, rect.width, 1.0 / scale);
-        canvas.clipped(strip, |canvas| canvas.rounded(rect, CONTROL_RADIUS, top.mix(theme.accent, unit(t))));
-    }
-}
 
 pub fn button(
     canvas: &mut Canvas, theme: &Theme, rect: Rect, label: &str, look: ButtonLook, hover: bool, selected: bool,
 ) {
     let colour = if look == ButtonLook::Listening {
-        listening(canvas, theme, rect);
+        chosen(canvas, theme, rect, CONTROL_RADIUS);
         theme.on_accent
     } else {
         let bg = if hover { theme.hover } else if selected { theme.bg } else { theme.surface };
@@ -329,10 +334,14 @@ const METER_RADIUS: f32 = 2.5;
 pub fn meter(canvas: &mut Canvas, theme: &Theme, rect: Rect, fraction: f32, accent: bool) {
     canvas.rounded(rect, METER_RADIUS, theme.line_strong);
     let filled = Rect { width: rect.width * unit(fraction), ..rect };
-    canvas.rounded(filled, METER_RADIUS, if accent { theme.accent } else { theme.fg });
+    if accent {
+        chosen(canvas, theme, filled, METER_RADIUS);
+    } else {
+        canvas.rounded(filled, METER_RADIUS, theme.fg);
+    }
 }
 
-const SEGMENT_RADIUS: f32 = 3.0;
+const SEGMENT_RADIUS: f32 = 4.0;
 const SEGMENT_GAP: f32 = 1.0;
 const MARK_WIDTH: f32 = 3.0;
 const MARK_EXTRA: f32 = 3.0;

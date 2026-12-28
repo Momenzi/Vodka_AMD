@@ -113,6 +113,10 @@ fn ranked(samples: &[u32], index: usize) -> u32 {
     *window.select_nth_unstable(index).1
 }
 
+fn engagement_threshold(title_us: u32) -> f64 {
+    f64::from(title_us) * 1.06
+}
+
 /// Leave the title in control until the median gap exceeds its interval
 /// by 6%. Bound the mean by 120% of the median to limit the influence of
 /// a few slow frames on the initial target.
@@ -121,7 +125,7 @@ fn engage(gaps: &[u32], title_us: u32) -> Option<u32> {
         return None;
     }
     let median = f64::from(ranked(gaps, gaps.len() / 2));
-    if median <= f64::from(title_us) * 1.06 {
+    if median <= engagement_threshold(title_us) {
         return None;
     }
     let mean = gaps.iter().map(|&us| f64::from(us)).sum::<f64>() / gaps.len() as f64;
@@ -224,6 +228,9 @@ pub(super) struct Pacer {
     run: u32,
     recent: VecDeque<bool>,
     since_look: u32,
+    /// While a recovered title is building a fresh window, bound a return
+    /// to pacing by the interval we would have used without deferral.
+    recovery_limit_us: Option<u32>,
     /// Late arrivals since the last rise or clean window.
     lates: u32,
     since_rise: u32,
@@ -257,6 +264,7 @@ impl Default for Pacer {
             run: 0,
             recent: VecDeque::with_capacity(RECENT),
             since_look: 0,
+            recovery_limit_us: None,
             lates: 0,
             since_rise: u32::MAX,
             quiet: 0,
@@ -285,6 +293,7 @@ impl Pacer {
         self.recent.clear();
         self.run = 0;
         self.since_look = 0;
+        self.recovery_limit_us = None;
     }
 
     fn reset_adaptation(&mut self) {
@@ -297,19 +306,57 @@ impl Pacer {
         self.wait = REST;
     }
 
-    /// Periodically check whether the title still keeps its own cap.
-    fn unheld(&mut self, title_us: u32) {
+    /// A slow start can still dominate the median after twelve releases at
+    /// the title cap. Discard the mixed window before starting a hold.
+    fn next_hold(&mut self, title_us: u32) -> Option<u32> {
         self.since_look = self.since_look.saturating_add(1);
-        if self.since_look < LOOK || self.gaps.len() < GAPS {
-            return;
+        if self.gaps.len() < GAPS {
+            // If the fast stretch was brief, don't wait another full window.
+            // Require a sustained slowdown and use only fresh release times.
+            let limit = self.recovery_limit_us?;
+            let slow = self
+                .gaps
+                .make_contiguous()
+                .last_chunk::<{ RUN as usize }>()?;
+            if slow
+                .iter()
+                .all(|&us| f64::from(us) > engagement_threshold(title_us))
+            {
+                return Some(ranked(slow, slow.len() / 2).min(limit));
+            }
+            return None;
+        }
+        if self.since_look < LOOK {
+            return None;
         }
         self.since_look = 0;
-        if let Some(interval) = engage(self.gaps.make_contiguous(), title_us)
+        self.recovery_limit_us = None;
+        let gaps = self.gaps.make_contiguous();
+        let interval = engage(gaps, title_us)?;
+        let recent = &gaps[GAPS - QUICK_FRAMES..];
+        if recent
+            .iter()
+            .all(|&us| f64::from(us) <= engagement_threshold(title_us))
+        {
+            self.recovery_limit_us = Some(interval);
+            self.gaps.clear();
+            self.natural.clear();
+            return None;
+        }
+        Some(interval)
+    }
+
+    /// Periodically check whether the title still keeps its own cap.
+    fn unheld(&mut self, title_us: u32) {
+        if let Some(interval) = self.next_hold(title_us)
             && holds(interval, title_us)
         {
             self.interval_us = interval;
-            // Estimate submit work afresh once the producer has some slack.
-            self.natural.clear();
+            // Start estimating submit work at the original decision. A
+            // deferred hold already has fresh arrivals from that point.
+            if self.recovery_limit_us.take().is_none() {
+                self.natural.clear();
+            }
             self.recent.clear();
             self.reset_adaptation();
             tracing::debug!(
@@ -525,6 +572,13 @@ impl Pacer {
             self.late_frames += 1;
         }
         Some(Duration::ZERO)
+    }
+
+    /// The gate already resolved timer noise and missed deadlines. Do
+    /// not apply the legacy phase correction a second time.
+    pub(super) fn presented(&mut self, anchor: Instant) {
+        self.target = None;
+        self.released(anchor);
     }
 
     /// Anchor to the actual release after a hitch or a truncated wait.
@@ -873,6 +927,120 @@ mod tests {
         (22_000.0, 0.1, 16_000.0),
         (27_000.0, 0.15, 6_000.0),
     ];
+
+    #[test]
+    fn a_single_gap_over_six_percent_breaks_the_recovery_streak() {
+        for (first, should_hold) in [(17_667, false), (17_668, true)] {
+            let mut e = Pacer {
+                since_look: LOOK - 1,
+                ..Pacer::default()
+            };
+            e.gaps.extend([38_000; GAPS - QUICK_FRAMES]);
+            e.gaps.push_back(first);
+            e.gaps.extend([16_667; QUICK_FRAMES - 1]);
+            e.unheld(16_667);
+            assert_eq!(e.holding(), should_hold);
+        }
+    }
+
+    fn recovered() -> Pacer {
+        let mut e = Pacer {
+            since_look: LOOK - 1,
+            ..Pacer::default()
+        };
+        e.gaps.extend([38_000; GAPS - QUICK_FRAMES]);
+        e.gaps.extend([16_667; QUICK_FRAMES]);
+        e.unheld(16_667);
+        assert!(!e.holding());
+        e
+    }
+
+    #[test]
+    fn only_a_sustained_slowdown_can_restart_a_deferred_hold() {
+        for (gap, expected) in [(24_000, 24_000), (45_000, 30_350)] {
+            let mut e = recovered();
+            for us in [90_000, 16_667].into_iter().chain([gap; RUN as usize - 1]) {
+                e.gaps.push_back(us);
+                e.unheld(16_667);
+                assert!(!e.holding());
+            }
+            e.gaps.push_back(gap);
+            e.unheld(16_667);
+            assert_eq!(e.interval_us, expected);
+        }
+    }
+
+    #[test]
+    fn a_fresh_window_or_loading_gap_ends_recovery() {
+        for loading in [false, true] {
+            let mut e = recovered();
+            let mut now = Instant::now();
+            e.released(now);
+            if loading {
+                now += Duration::from_micros(HITCH_US + 1);
+                assert_eq!(e.arrived(now, 16_667), None);
+                e.released(now);
+            } else {
+                for _ in 0..GAPS {
+                    now += Duration::from_micros(16_667);
+                    assert_eq!(e.arrived(now, 16_667), None);
+                    e.released(now);
+                }
+            }
+            // Normal learning resumes. Six slower releases alone no longer suffice.
+            for _ in 0..=RUN {
+                now += Duration::from_micros(38_000);
+                assert_eq!(e.arrived(now, 16_667), None);
+                e.released(now);
+                assert!(!e.holding());
+            }
+        }
+    }
+
+    #[test]
+    fn a_brief_return_to_heavy_frames_cannot_seed_a_full_slow_hold() {
+        for pulse in [5, 6, 7, 24] {
+            let mut c = Chain::new();
+            let mut e = Pacer::default();
+            c.scene(&mut e, 19, 38_000.0, 0.0, 17_000.0, 0, 0.0);
+            c.scene(&mut e, 13, 16_000.0, 0.0, 6_000.0, 0, 0.0);
+            c.scene(&mut e, pulse, 38_000.0, 0.0, 17_000.0, 0, 0.0);
+            c.scene(&mut e, 60, 16_000.0, 0.0, 6_000.0, 0, 0.0);
+            // Five slow releases never restart the hold. After 24 the
+            // controller has enough history to spot the second recovery.
+            let bound = match pulse {
+                5 => 16_667.0,
+                24 => 21_000.0,
+                _ => 27_000.0,
+            };
+            let (mean, _) = c.last(60);
+            assert!(mean <= bound, "pulse {pulse}, mean {mean}");
+        }
+    }
+
+    #[test]
+    fn a_slow_start_cannot_hold_frames_already_at_the_cap() {
+        let mut c = Chain::new();
+        let mut e = Pacer::default();
+        // The first release anchors the clock. The next 18 gaps are slow,
+        // then the title keeps its own interval for the last 12 of 30.
+        for _ in 0..19 {
+            c.frame(&mut e, 38_000.0, 17_000.0);
+        }
+        for _ in 0..QUICK_FRAMES {
+            c.frame(&mut e, 16_000.0, 6_000.0);
+        }
+        assert_eq!(e.gaps.len(), GAPS);
+        assert!(c.gaps[19..].iter().all(|&gap| gap == 16_667.0));
+        // The decision on this arrival first affects the following frame.
+        c.frame(&mut e, 16_000.0, 6_000.0);
+        for _ in 0..60 {
+            c.frame(&mut e, 16_000.0, 6_000.0);
+        }
+        let (mean, step) = c.last(60);
+        assert_eq!((mean, step), (16_667.0, 0.0));
+        assert!(!e.holding());
+    }
 
     #[test]
     fn the_pacer_finds_the_interval_a_scene_keeps_and_follows_it() {

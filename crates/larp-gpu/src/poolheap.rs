@@ -60,7 +60,9 @@
 //! last resource in it.
 //!
 //! Sharing is for a card that has no room for a host copy each
-//! (`crate::cardmem::share_pool`); with room, nothing here is used.
+//! (`crate::cardmem::share_pool`); with room, nothing here is used but the
+//! clearing of the view slots that still hold a target the title let go
+//! ([`gone`]).
 //! Even when sharing, the previous scene colour sampled by water gets
 //! disjoint memory by default where the budget permits ([`AliasPolicy`]).
 //!
@@ -82,11 +84,11 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
-    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESOURCE_DESC,
+    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
     D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE,
-    D3D12_TILED_RESOURCES_TIER_2, D3D12_TILED_RESOURCES_TIER_3, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+    D3D12_TILED_RESOURCES_TIER_2, D3D12_TILED_RESOURCES_TIER_3, ID3D12Heap, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -145,6 +147,19 @@ struct Layout {
     released: HashSet<u64>,
 }
 
+impl Drop for Layout {
+    fn drop(&mut self) {
+        // Retired layouts drop outside STATE, with a live heap reference.
+        // Lists can still name them even after the last title object goes.
+        if !self.heaps.is_empty() && let Some(host) = crate::host::host() {
+            for heap in &self.heaps {
+                crate::residency::heap_priority(&host.device, heap, false);
+            }
+        }
+        crate::hostmem::alias_layout_gone(self.id, &self.heaps);
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// By address.
@@ -169,6 +184,12 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 fn let_go() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::enabled_by_default("LARP_ALIAS_LET_GO"))
+}
+
+// Standalone targets can outlive a reset through slots the title never rewrites.
+fn reset_targets() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_RESET_TARGET_VIEWS"))
 }
 
 impl State {
@@ -232,59 +253,178 @@ impl State {
     }
 }
 
-/// Keys from retired layouts only. As in slotfree, allow three submit
+/// The bytes of targets outside a layout let go before their slots are
+/// cleared. A clearing drains both queues and walks every slot, so a small
+/// target let go in play must not cause one; a frame reset lets go of far more.
+const LOOSE_LEAST: u64 = 128 << 20;
+
+/// Keys from retired layouts, and of targets outside a layout once they are
+/// worth a clearing. Allow three submit
 /// frames for lists recorded before a reset to reach the queues. The host
 /// must still drain those queues before changing any shader-visible slot.
 #[derive(Default)]
 struct ResetViews {
     after: u64,
     keys: HashSet<u64>,
+    // Throttle the drain itself, including retries preempted by a reset
+    // and attempts that find new work during the queue wait.
+    last_drain: Option<u64>,
+    interval: u64,
+    // After eight fruitless drains, retain the keys with after == 0.
+    // Only a real batch with new keys can wake a parked retry.
+    without_clear: u8,
+    /// Of targets outside a layout, not yet [`LOOSE_LEAST`] together.
+    loose: HashSet<u64>,
+    loose_bytes: u64,
 }
 
 impl ResetViews {
-    fn enqueue(&mut self, keys: impl IntoIterator<Item = u64>, frame: u64) {
-        let mut keys = keys.into_iter();
-        if let Some(first) = keys.next() {
-            self.keys.insert(first);
-            self.keys.extend(keys);
-            // Even a duplicate arrival needs its full recording grace period.
-            self.after = self.after.max(frame.saturating_add(3));
+    /// A target of `bytes` outside a layout is gone. Its slots wait until
+    /// what they may hold together is worth a clearing, or go with one that
+    /// is coming in the same frame. Later arrivals must not indefinitely
+    /// postpone a drain already scheduled for a retired layout.
+    fn enqueue_loose(&mut self, keys: impl IntoIterator<Item = u64>, bytes: u64, frame: u64) {
+        self.loose.extend(keys);
+        self.loose_bytes = self.loose_bytes.saturating_add(bytes);
+        let join = self.after == frame.saturating_add(3);
+        if join || (self.loose_bytes >= LOOSE_LEAST && self.after == 0) {
+            let keys = std::mem::take(&mut self.loose);
+            self.enqueue(keys, frame);
         }
     }
 
+    fn enqueue(&mut self, keys: impl IntoIterator<Item = u64>, frame: u64) {
+        let mut keys = keys.into_iter();
+        if let Some(first) = keys.next() {
+            let before = self.keys.len();
+            self.keys.insert(first);
+            self.keys.extend(keys);
+            self.keys.extend(self.loose.drain());
+            if self.keys.len() > before {
+                self.without_clear = 0;
+            }
+            self.loose_bytes = 0;
+            self.schedule(frame);
+        }
+    }
+
+    fn schedule(&mut self, frame: u64) {
+        if self.without_clear >= 8 {
+            self.after = 0;
+            return;
+        }
+        let earliest = self.last_drain.map_or(0, |last| last.saturating_add(self.interval));
+        self.after = self.after.max(frame.saturating_add(3)).max(earliest);
+    }
+
+    fn retry(&mut self, keys: HashSet<u64>, frame: u64, cleared: u32) {
+        if cleared != 0 {
+            self.without_clear = 0;
+        }
+        let retry = !keys.is_empty();
+        self.keys.extend(keys);
+        if retry || (self.after == 0 && !self.keys.is_empty()) {
+            self.schedule(frame);
+        }
+    }
+
+    fn drained(&mut self, frame: u64, submissions: (u64, u64)) -> Option<HashSet<u64>> {
+        const MAX_WAIT: u64 = 96;
+        self.interval = match self.last_drain {
+            Some(last) if frame.saturating_sub(last) <= 2 * MAX_WAIT => (self.interval * 2).min(MAX_WAIT),
+            _ => 3,
+        };
+        self.last_drain = Some(frame);
+        // Count even a drain that lost the race with another submission.
+        // A successful walk or a new batch arriving during it resets this.
+        self.without_clear = self.without_clear.saturating_add(1);
+        let batch = self.take(frame, submissions);
+        if !self.keys.is_empty() {
+            self.schedule(frame);
+        }
+        batch
+    }
+
     fn take(&mut self, frame: u64, (started, finished): (u64, u64)) -> Option<HashSet<u64>> {
-        if self.keys.is_empty() || frame < self.after || started != finished {
+        if self.after == 0 || self.keys.is_empty() || frame < self.after || started != finished {
             return None;
         }
-        Some(std::mem::take(self).keys)
+        self.after = 0;
+        let batch = std::mem::take(&mut self.keys);
+        if self.loose_bytes >= LOOSE_LEAST {
+            let keys = std::mem::take(&mut self.loose);
+            self.enqueue(keys, frame);
+        }
+        Some(batch)
     }
+}
+
+/// A layout can still have live title objects after its reservation
+/// changes. These counts describe outstanding work, not bytes freed.
+pub(crate) fn waiting_counts() -> Option<[usize; 4]> {
+    let g = STATE.try_lock().ok()?;
+    Some(g.as_ref().map_or([0; 4], |s| [
+        s.layouts.len(), s.late.len(), s.reset.keys.len(), s.reset.loose.len(),
+    ]))
 }
 
 /// Fast negative check at each submission. Only written under STATE.
 static RESET_AFTER: AtomicU64 = AtomicU64::new(0);
 
+// The submission thread calls reset_due immediately before settling the
+// queues and reset_views on return. Do not hold a timer lock across the wait.
+thread_local! {
+    static DRAIN_START: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    static DRAIN_TIME: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) fn reset_due() -> bool {
     let after = RESET_AFTER.load(Acquire);
-    after != 0 && crate::frame::current() >= after
+    if after == 0 || crate::frame::current() < after {
+        return false;
+    }
+    DRAIN_START.set(Some(std::time::Instant::now()));
+    true
+}
+
+pub(crate) fn log_reset(slots: u32, retry_slots: u32, walk: std::time::Duration) {
+    if let Some(elapsed) = DRAIN_TIME.take() {
+        tracing::info!(
+            slots, retry_slots, drain_ms = elapsed.as_secs_f64() * 1000.0, walk_ms = walk.as_secs_f64() * 1000.0,
+            "view slots: cleared of the targets the title let go"
+        );
+    }
 }
 
 /// Under the submission lock after settling. Another reset may have
 /// extended the wait since reset_due, so recheck while taking the keys.
 pub(crate) fn reset_views() -> Option<HashSet<u64>> {
+    DRAIN_TIME.set(DRAIN_START.take().map(|start| start.elapsed()));
     let mut g = state();
-    let keys = g.as_mut()?.reset.take(crate::frame::current(), crate::host::submissions())?;
-    RESET_AFTER.store(0, Release);
-    Some(keys)
+    let reset = &mut g.as_mut()?.reset;
+    let keys = reset.drained(crate::frame::current(), crate::host::submissions());
+    RESET_AFTER.store(reset.after, Release);
+    drop(g);
+    if keys.is_none() {
+        log_reset(0, 0, std::time::Duration::ZERO);
+    }
+    keys
+}
+
+/// The keys waiting for a clearing, taken without its waits.
+#[cfg(test)]
+pub(crate) fn waiting_views() -> HashSet<u64> {
+    state().as_mut().map(|s| std::mem::take(&mut s.reset.keys)).unwrap_or_default()
 }
 
 /// Called only after releasing every heap's slot locks.
-pub(crate) fn retry_views(keys: HashSet<u64>) {
-    if keys.is_empty() {
+pub(crate) fn retry_views(keys: HashSet<u64>, cleared: u32) {
+    if keys.is_empty() && cleared == 0 {
         return;
     }
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
-    s.reset.enqueue(keys, crate::frame::current());
+    s.reset.retry(keys, crate::frame::current(), cleared);
     RESET_AFTER.store(s.reset.after, Release);
 }
 
@@ -341,15 +481,31 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
 }
 
 /// Resource::drop calls us before descriptor::forget invalidates the views.
-pub(crate) fn gone(object: usize, address: usize) {
-    let id = state().as_mut().and_then(|s| s.remove_member(object, address));
-    let Some(id) = id.filter(|_| let_go()) else { return };
+/// `address`: of an object at one. `target`: the bytes of its host copy, if it
+/// is a texture shaders or draws write.
+///
+/// A slot keeps the host copy it shows until the title writes another view
+/// there. After a frame reset it writes some slots of its old targets no more,
+/// and those would keep them on the card. (Slots of views of an address,
+/// `View::Placed`, have no object to end with and are not cleared here.)
+pub(crate) fn gone(object: usize, address: Option<usize>, target: Option<u64>) {
+    let id = address.and_then(|at| state().as_mut().and_then(|s| s.remove_member(object, at)));
+    if (id.is_none() && (target.is_none() || !reset_targets())) || !let_go() {
+        return;
+    }
     // Never take the view table lock under STATE.
     let keys = crate::descriptor::pool_view_keys(object);
-    if !keys.is_empty() && let Some(s) = state().as_mut() {
-        s.release_views(id, keys, crate::frame::current());
-        RESET_AFTER.store(s.reset.after, Release);
+    if keys.is_empty() {
+        return;
     }
+    let mut g = state();
+    let frame = crate::frame::current();
+    let s = g.get_or_insert_with(State::default);
+    match id {
+        Some(id) => s.release_views(id, keys, frame),
+        None => s.reset.enqueue_loose(keys, target.unwrap_or(0), frame),
+    }
+    RESET_AFTER.store(s.reset.after, Release);
 }
 
 /// Where the host copy of the texture at `address`, of host description
@@ -378,15 +534,49 @@ pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
+const HEAP_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
+pub(crate) fn hold_alias(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
+    if !hold(resource, heap) {
+        return false;
+    }
+    crate::hostmem::note_alias(resource, heap);
+    true
+}
+
+/// Diagnostic only. Validate a candidate under a live resource reference:
+/// its address may have been reused since the layout was placed.
+pub(crate) fn held_heap(resource: &ID3D12Resource) -> Option<usize> {
+    let mut heap: Option<windows::core::IUnknown> = None;
+    let mut bytes = std::mem::size_of_val(&heap) as u32;
+    // SAFETY: HEAP_KEY only stores an ID3D12Heap interface. GetPrivateData
+    // adds a reference on success, released by the local Option.
+    unsafe { resource.GetPrivateData(&HEAP_KEY, &mut bytes, Some((&raw mut heap).cast())) }.ok()?;
+    heap.map(|h| h.as_raw() as usize)
+}
+
+pub(crate) fn fallback_counts() -> [u64; 6] {
+    [BUSY, LATE, UNLIKE, REFUSED, NO_HEAP, MORE_TILES].map(|i| COUNT[i].load(Relaxed))
+}
+
+pub(crate) fn late_objects(layout: u64) -> Option<usize> {
+    let g = STATE.try_lock().ok()?;
+    Some(g.as_ref()?.late.values().filter(|&&id| id == layout).count())
+}
+
+pub(crate) fn revisit_expired(keys: HashSet<u64>) {
+    if reset_targets() && let_go() && !keys.is_empty() {
+        retry_views(keys, 0);
+    }
+}
+
 /// `resource`, placed in `heap`, holds it until the host destroys it.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
-    match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
+    match unsafe { resource.SetPrivateDataInterface(&HEAP_KEY, heap) } {
         Ok(()) => true,
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -564,7 +754,7 @@ pub(crate) fn map(resource: &ID3D12Resource, heap: &ID3D12Heap, tiles: &[u32]) -
     // SAFETY: a plain query on a live reserved resource; only the count is
     // asked for.
     unsafe { host.device.GetResourceTiling(resource, Some(&mut count), None, None, None, 0, std::ptr::null_mut()) };
-    if count == 0 || count as usize > tiles.len() || !hold(resource, heap) {
+    if count == 0 || count as usize > tiles.len() || !hold_alias(resource, heap) {
         COUNT[MORE_TILES].fetch_add(1, Relaxed);
         return false;
     }
@@ -615,8 +805,12 @@ pub(crate) fn send(host: &crate::host::Host) {
     // waits for both the tile mappings and any earlier graphics flights using
     // those physical tiles before copying into a newly mapped tiled buffer.
     host.geometry_tiles_sent();
+    // The queue may not have run the mappings yet, and these can be the last
+    // references to a resource and its heap (as `crate::sparse::send`).
+    crate::host::retire(mappings);
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Why {
     Busy,
     NoHeap,
@@ -636,7 +830,16 @@ struct AliasPolicy {
     whole: Vec<i32>,
     min: f64,
     automatic: bool,
+    /// Those of `own` that are there for raw reflections alone ([`AliasPolicy::for_raw_reflections`]).
+    raw: Vec<i32>,
 }
+
+/// What the title's reflection trace writes: colour, distances, owners.
+const RAW_REFLECTIONS: [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT; 3] = [
+    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT,
+    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16_FLOAT,
+    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+];
 
 impl AliasPolicy {
     fn new(own: Option<&str>, whole: Option<&str>, min: Option<&str>) -> Self {
@@ -652,10 +855,12 @@ impl AliasPolicy {
             // Do not raise the global overlap threshold on tight budgets.
             min: min.and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(TILED_MIN).clamp(0.0, 1.0),
             automatic: own.is_none(),
+            raw: Vec::new(),
         }
     }
 
-    fn current() -> &'static Self {
+    /// What the player's settings ask for.
+    fn player() -> &'static Self {
         static POLICY: std::sync::LazyLock<AliasPolicy> = std::sync::LazyLock::new(|| {
             AliasPolicy::new(
                 std::env::var("LARP_ALIAS_OWN").ok().as_deref(),
@@ -664,6 +869,20 @@ impl AliasPolicy {
             )
         });
         &POLICY
+    }
+
+    /// This policy for a pool raw reflections read from: they read what the trace made after the
+    /// title is done with it, so no other texture may lie over the memory of its formats, whatever
+    /// else is asked for.
+    fn for_raw_reflections(&self) -> Self {
+        let raw = RAW_REFLECTIONS.iter().map(|format| format.0).filter(|format| !self.own.contains(format));
+        let raw: Vec<_> = raw.collect();
+        Self { own: self.own.iter().chain(&raw).copied().collect(), raw, ..self.clone() }
+    }
+
+    /// Without the formats kept apart by default.
+    fn sharing_all(&self) -> Self {
+        Self { own: Vec::new(), raw: Vec::new(), automatic: false, ..self.clone() }
     }
 
     /// Count distinct shared guest pages against the smaller member's
@@ -741,8 +960,16 @@ impl AliasPolicy {
         members.filter_map(|(format, size)| self.own.contains(&format).then_some(size)).sum()
     }
 
-    fn fits(&self, memory: Option<crate::cardmem::Figures>, bytes: u64) -> bool {
-        !self.automatic || memory.is_some_and(|f| {
+    /// The bytes of those kept apart only where the card has room for it: not the formats the
+    /// player asks for, which are kept apart whatever it costs.
+    fn optional_bytes(&self, members: impl Iterator<Item = (i32, u64)>) -> u64 {
+        let optional = if self.automatic { &self.own } else { &self.raw };
+        members.filter_map(|(format, size)| optional.contains(&format).then_some(size)).sum()
+    }
+
+    /// Whether `bytes` more leave the streaming its reserve.
+    fn fits(memory: Option<crate::cardmem::Figures>, bytes: u64) -> bool {
+        bytes == 0 || memory.is_some_and(|f| {
             bytes <= f.target().saturating_sub(f.used).saturating_sub(f.reserve())
         })
     }
@@ -763,20 +990,71 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
-    let policy = AliasPolicy::current();
-    match try_layout(members, range, placement, policy) {
-        Err(Why::NoHeap) if policy.automatic
-            && members.range(range.0..range.1)
-                .any(|(_, m)| m.fits(placement, range.1) && policy.own.contains(&m.desc.Format.0)) =>
-        {
+    by_policy(
+        AliasPolicy::player(),
+        crate::rrraw::state::isolating(),
+        |formats| {
+            members.range(range.0..range.1).any(|(_, m)| m.fits(placement, range.1) && formats.contains(&m.desc.Format.0))
+        },
+        |policy| try_layout(members, range, placement, policy),
+        || crate::rrraw::state::refuse_reads("too little video memory for their textures"),
+    )
+}
+
+/// Lays a pool out, nothing of it published before the last try. `raw`: raw reflections read from
+/// it. Where the card has no room to keep their formats apart too, `end_raw` stops every read of
+/// theirs first, and the pool is the player's own again. `holds`: whether a member has one of
+/// these formats.
+fn by_policy<T>(
+    player: &AliasPolicy,
+    raw: bool,
+    holds: impl Fn(&[i32]) -> bool,
+    lay: impl Fn(&AliasPolicy) -> Result<T, Why>,
+    end_raw: impl FnOnce(),
+) -> Result<T, Why> {
+    if raw {
+        let policy = player.for_raw_reflections();
+        match lay(&policy) {
+            Err(Why::NoHeap) if holds(&RAW_REFLECTIONS.map(|format| format.0)) => {
+                tracing::warn!("alias pool: no room for raw reflections, whose formats need memory of their own");
+                end_raw();
+            }
+            result => return result,
+        }
+    }
+    match lay(player) {
+        Err(Why::NoHeap) if player.automatic && holds(&player.own) => {
             // Retry before publishing any places. Never fall straight to
             // a committed allocation for *every* member on an 8 GiB card.
-            tracing::warn!("alias pool: retrying without automatic R11G11B10 isolation");
-            let fallback = AliasPolicy { own: Vec::new(), automatic: false, ..policy.clone() };
-            try_layout(members, range, placement, &fallback)
+            tracing::warn!("alias pool: retrying without automatic isolation");
+            lay(&player.sharing_all())
         }
         result => result,
     }
+}
+
+/// Record each physical page once per member in first-address order.
+/// Members arrive one at a time, so any earlier occurrence in this member
+/// is already the last entry for that page.
+fn index_pages(
+    by_page: &mut HashMap<[usize; 2], Vec<usize>>,
+    member: usize,
+    mapped: &[(usize, [usize; 2])],
+) -> Vec<[usize; 2]> {
+    let mut pages = Vec::new();
+    for &(_, page) in mapped {
+        // A long run showing the same few pages is cheaper to check
+        // locally than to hash on every occurrence.
+        if pages.len() <= 40 && pages.contains(&page) {
+            continue;
+        }
+        let owners = by_page.entry(page).or_default();
+        if owners.last() != Some(&member) {
+            owners.push(member);
+            pages.push(page);
+        }
+    }
+    pages
 }
 
 fn try_layout(
@@ -787,11 +1065,6 @@ fn try_layout(
 ) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
-    // (The pages come in address order.)
-    let under = |from: usize, to: usize| {
-        let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
-        pages[first..].iter().take_while(move |p| p.0 < to).map(|p| p.1)
-    };
     struct One {
         address: usize,
         desc: D3D12_RESOURCE_DESC,
@@ -800,7 +1073,7 @@ fn try_layout(
         heap: usize,
         /// Console byte span and per-page sub-ranges (`larpcity/larp#1816`).
         bytes: u64,
-        spans: Vec<([usize; 2], usize, usize)>,
+        spans: Vec<PageSpan>,
     }
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: a plain query into a structure of the size given.
@@ -826,13 +1099,10 @@ fn try_layout(
             continue;
         }
         // One the title gave no pages has no memory of the pool's.
-        let mut its: Vec<[usize; 2]> = Vec::new();
-        for page in under(address, m.end) {
-            if !its.contains(&page) {
-                its.push(page);
-            }
-        }
-        if its.is_empty() {
+        let first = pages.partition_point(|p| p.0 < address & !(PAGE - 1));
+        let tail = &pages[first..];
+        let mapped = &tail[..tail.partition_point(|p| p.0 < m.end)];
+        if mapped.is_empty() {
             continue;
         }
         let (size, alignment) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
@@ -852,14 +1122,9 @@ fn try_layout(
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
             )
         };
-        for &page in &its {
-            by_page.entry(page).or_default().push(ones.len());
-        }
-        pages_of.push(its);
-        let first = pages.partition_point(|p| p.0 < address & !(PAGE - 1));
-        let spans = pages[first..]
-            .iter()
-            .take_while(|p| p.0 < m.end)
+        // Publish membership only after the host size checks succeeded.
+        pages_of.push(index_pages(&mut by_page, ones.len(), mapped));
+        let spans = mapped.iter()
             .map(|p| (p.1, address.max(p.0) - p.0, m.end.min(p.0 + PAGE) - p.0))
             .collect();
         ones.push(One {
@@ -886,29 +1151,23 @@ fn try_layout(
     // native layouts when only partially overlapping. Keep them disjoint on both
     // the tiled (#5693) and placed packers.
     let limit_overlap = !tiled && alias_overlap_limit();
-    let common_bytes = |a: &One, b: &One| -> u64 {
-        let mut total = 0u64;
-        for &(pa, a0, a1) in &a.spans {
-            for &(pb, b0, b1) in &b.spans {
-                if pa == pb && a1.min(b1) > a0.max(b0) {
-                    total += (a1.min(b1) - a0.max(b0)) as u64;
-                }
-            }
-        }
-        total
-    };
     let mut tiled_conflicts = Vec::new();
     for i in 0..ones.len() {
         for j in (i + 1)..ones.len() {
             if !shares[i][j] {
                 continue;
             }
-            let (a, b) = (&ones[i], &ones[j]);
+            let (left, right) = ones.split_at_mut(j);
+            let (a, b) = (&mut left[i], &mut right[0]);
             let conflict = if tiled {
-                incompatible_tiled_2d_pair((&a.desc, a.bytes), (&b.desc, b.bytes), || common_bytes(a, b))
+                incompatible_tiled_2d_pair((&a.desc, a.bytes), (&b.desc, b.bytes), || {
+                    common_bytes(&mut a.spans, &mut b.spans)
+                })
             } else {
                 is_shoreline_float_pair(&a.desc, &b.desc)
-                    && incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common_bytes(a, b))
+                    && incompatible_float_alias(
+                        (&a.desc, a.bytes), (&b.desc, b.bytes), common_bytes(&mut a.spans, &mut b.spans),
+                    )
             };
             if !conflict {
                 continue;
@@ -930,27 +1189,6 @@ fn try_layout(
     if isolated != 0 {
         tracing::info!(isolated, "alias pool: separated partially overlapping HDR textures in the tiled heap");
     }
-    let common: Vec<Vec<u64>> = if limit_overlap {
-        let mut on_page: HashMap<[usize; 2], Vec<(usize, usize, usize)>> = HashMap::new();
-        for (i, one) in ones.iter().enumerate() {
-            for &(page, lo, hi) in &one.spans {
-                on_page.entry(page).or_default().push((i, lo, hi));
-            }
-        }
-        let mut c = vec![vec![0u64; ones.len()]; ones.len()];
-        for there in on_page.values() {
-            for &(i, a0, a1) in there {
-                for &(j, b0, b1) in there {
-                    if i != j && a1.min(b1) > a0.max(b0) {
-                        c[i][j] += (a1.min(b1) - a0.max(b0)) as u64;
-                    }
-                }
-            }
-        }
-        c
-    } else {
-        Vec::new()
-    };
     let heaps_n = if one_heap { 1 } else { 3 };
     let mut tile_maps: Vec<Option<Arc<[u32]>>> = vec![None; ones.len()];
     let (offsets, placed) = if tiled {
@@ -975,12 +1213,13 @@ fn try_layout(
         placed.push((0, top * PAGE as u64, usize::MAX));
         (offsets, vec![placed])
     } else if limit_overlap {
+        let common = SharedBytes::new(ones.iter().map(|one| one.spans.as_slice()));
         // Largest first, each at the lowest offset (0, or the end of one
         // placed) where everything placed that it would overlap shares a page
         // with it, by no more than the common-byte limit above.
         let allow = |i: usize, j: usize| -> u64 {
             let (a, b) = (&ones[i], &ones[j]);
-            let common = common[i][j];
+            let common = common.get(i, j);
             if incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common) {
                 return 0;
             }
@@ -994,17 +1233,9 @@ fn try_layout(
         for &i in &order {
             let one = &ones[i];
             let there = &mut placed[one.heap];
-            let at = ends[one.heap]
-                .iter()
-                .map(|&end| end.next_multiple_of(one.alignment))
-                .find(|&at| {
-                    there.iter().all(|&(from, to, j)| {
-                        to <= at
-                            || from >= at + one.size
-                            || (shares[i][j] && to.min(at + one.size) - from.max(at) <= allow(i, j))
-                    })
-                })
-                .unwrap_or(0);
+            let at = greedy_offset(one.size, one.alignment, &ends[one.heap], there, |j, overlap| {
+                shares[i][j] && overlap <= allow(i, j)
+            });
             offsets[i] = at;
             there.push((at, at + one.size, i));
             let end = at + one.size;
@@ -1060,10 +1291,11 @@ fn try_layout(
         [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
     };
     let protected_bytes = policy.protected_bytes(ones.iter().map(|o| (o.desc.Format.0, o.size)));
-    if protected_bytes != 0 && policy.automatic {
+    let optional_bytes = policy.optional_bytes(ones.iter().map(|o| (o.desc.Format.0, o.size)));
+    if optional_bytes != 0 {
         let memory = crate::cardmem::fresh_figures();
-        if !policy.fits(memory, protected_bytes) {
-            tracing::info!(protected_bytes, ?memory, "alias pool: isolated layout cannot confirm streaming headroom");
+        if !AliasPolicy::fits(memory, optional_bytes) {
+            tracing::info!(optional_bytes, ?memory, "alias pool: isolated layout cannot confirm streaming headroom");
             return Err(Why::NoHeap);
         }
     }
@@ -1100,15 +1332,7 @@ fn try_layout(
         // 25.9 -> 7.7 fps without it, 26.5 -> 18-20 fps with it). Keep it at HIGH, as
         // LarpCity does since v1.3.1-rc.2 (`LARP_RESIDENCY_ALIAS_POOL`, default on, `0`
         // turns it off).
-        if alias_pool_high()
-            && let Ok(dev1) = host.device.cast::<ID3D12Device1>()
-            && let Ok(pageable) = heap.cast::<ID3D12Pageable>()
-        {
-            let objects = [Some(pageable)];
-            let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
-            // SAFETY: single valid heap pageable and matching priority pointer.
-            let _ = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
-        }
+        crate::residency::heap_priority(&host.device, &heap, true);
         held += desc.SizeInBytes;
         heaps.push(heap);
     }
@@ -1166,37 +1390,86 @@ fn tile_layout(
     // Only whole members need a placement search. After that, the first
     // occurrence of a page is its canonical tile for reserved resources.
     let mut index: HashMap<[usize; 2], u32> = HashMap::new();
-    let mut on: Vec<Vec<usize>> = Vec::new();
+    // Whole members occupy contiguous intervals. Keep them in start
+    // order so a search can retire a prefix as its candidate advances.
+    let mut placed: Vec<(usize, usize, usize)> = Vec::new();
+    let mut high: usize = 0;
+    let mut dense = true;
+    let mut free = 0;
     let mut offsets = vec![0u64; n];
     let mut wholes: Vec<usize> = (0..n).filter(|&i| whole[i]).collect();
     wholes.sort_by_key(|&i| (std::cmp::Reverse(sizes[i].0), i));
+    let longest = wholes.first().map_or(0, |&i| tiles_of(i));
     for i in wholes {
         let (count, step) = (tiles_of(i), (sizes[i].1 / tile).max(1) as usize);
+        if count == 0 {
+            continue;
+        }
         let pages = &pages_of[i];
-        let takes = |at: usize| {
-            (0..count).all(|k| {
-                let t = at + k;
-                on.get(t).is_none_or(|there| {
-                    there.iter().all(|&j| {
-                        // Two missing pages are private tails, never a match.
-                        let other = t - (offsets[j] / tile) as usize;
-                        shares[i][j] && pages.get(k).is_some_and(|p| pages_of[j].get(other) == Some(p))
-                    })
-                })
-            })
+        // Until the first alignment hole, each tile below high has
+        // always been occupied. An overlapping first tile must match
+        // its exact page, whose first occurrence is then the earliest.
+        let lower = match pages.first().and_then(|p| index.get(p)) {
+            None => free,
+            Some(&t) if dense => t as usize,
+            Some(_) => 0,
         };
-        let mut at = 0;
-        while !takes(at) {
-            at += step;
-        }
-        if on.len() < at + count {
-            on.resize(at + count, Vec::new());
-        }
-        for k in 0..count {
-            on[at + k].push(i);
-            if let Some(&page) = pages.get(k) {
-                index.entry(page).or_insert((at + k) as u32);
+        let mut at = lower.next_multiple_of(step);
+        // No interval starting a full maximum length earlier can reach at.
+        let mut first = if at < high && at >= longest {
+            placed.partition_point(|&(start, _, _)| start <= at - longest)
+        } else {
+            0
+        };
+        'search: while at < high {
+            while first < placed.len() && placed[first].1 <= at {
+                first += 1;
             }
+            for &(start, end, j) in &placed[first..] {
+                if start >= at + count {
+                    break;
+                }
+                if end <= at {
+                    continue;
+                }
+                // No later start before this member ends can avoid it.
+                if !shares[i][j] || pages.is_empty() || pages_of[j].is_empty() {
+                    at = if step == 1 { end } else { end.next_multiple_of(step) };
+                    continue 'search;
+                }
+                // A shift may align the pages. Match the entire overlap,
+                // never two missing private tails, and recheck earlier
+                // overlaps whenever the candidate moves.
+                let lo = at.max(start);
+                let hi = (at + count).min(end);
+                if !pages.get(lo - at..hi - at).is_some_and(|p| pages_of[j].get(lo - start..hi - start) == Some(p)) {
+                    at += step;
+                    // Inside j, our first tile must match its page at the new start.
+                    while at >= start && at < end && pages_of[j].get(at - start) != pages.first() {
+                        at += step;
+                    }
+                    continue 'search;
+                }
+            }
+            break;
+        }
+        let slot = placed.partition_point(|&(start, _, _)| start <= at);
+        placed.insert(slot, (at, at + count, i));
+        // An unseen first page needs a free tile. If this placement
+        // covers the first hole, follow touching intervals to the next.
+        if at <= free && free < at + count {
+            free = at + count;
+            for &(start, end, _) in &placed[slot + 1..] {
+                if start > free {
+                    break;
+                }
+                free = free.max(end);
+            }
+        }
+        dense &= at <= high;
+        high = high.max(at + count);
+        for (k, &page) in pages.iter().take(count).enumerate() {
+            index.entry(page).or_insert((at + k) as u32);
         }
         offsets[i] = at as u64 * tile;
     }
@@ -1209,7 +1482,7 @@ fn tile_layout(
     }
     rest.sort_unstable();
     rest.dedup();
-    let mut top = on.len() as u32;
+    let mut top = high as u32;
     for page in rest {
         index.insert(page, top);
         top += 1;
@@ -1235,6 +1508,35 @@ struct Packed {
     address: usize,
 }
 
+/// Test the same aligned heap ends in ascending order. A range ending
+/// before this candidate cannot conflict again. Placement order need not
+/// follow address order, so only drop a consecutive prefix of such ranges.
+fn greedy_offset(
+    size: u64,
+    alignment: u64,
+    ends: &[u64],
+    mut placed: &[(u64, u64, usize)],
+    allowed: impl Fn(usize, u64) -> bool,
+) -> u64 {
+    let mut previous = None;
+    for &end in ends {
+        let at = end.next_multiple_of(alignment);
+        if previous == Some(at) {
+            continue;
+        }
+        previous = Some(at);
+        while let Some(&(_, to, _)) = placed.first() && to <= at {
+            placed = &placed[1..];
+        }
+        if placed.iter().all(|&(from, to, j)| {
+            to <= at || from >= at + size || allowed(j, to.min(at + size) - from.max(at))
+        }) {
+            return at;
+        }
+    }
+    0
+}
+
 /// The offsets of `ones` in `heaps_n` heaps, and each heap's members (from,
 /// to, member): largest first, each at the lowest offset (0, or the end of
 /// one placed) where everything placed that it would overlap shares a page
@@ -1248,11 +1550,7 @@ fn pack(ones: &[Packed], shares: &[Vec<bool>], heaps_n: usize) -> (Vec<u64>, Vec
     for &i in &order {
         let one = &ones[i];
         let there = &mut placed[one.heap];
-        let at = ends[one.heap]
-            .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
-            .unwrap_or(0);
+        let at = greedy_offset(one.size, one.alignment, &ends[one.heap], there, |j, _| shares[i][j]);
         offsets[i] = at;
         there.push((at, at + one.size, i));
         let end = at + one.size;
@@ -1327,13 +1625,33 @@ fn multi_order_pack(
     let mut run = |order: &[usize], hinted: bool| -> (Vec<u64>, Heaps) {
         let mut placed: Heaps = vec![Vec::new(); heaps_n];
         let mut offsets = vec![0u64; n];
+        let mut reordered = false;
         for &i in order {
             let one = &ones[i];
             let there = &mut placed[one.heap];
             let hint = hinted.then(|| phys_hint[i]);
             let at = pack_offset(one.size, one.alignment, hint, there, &mut candidates, |j| shares[i][j], |j| allow(i, j));
             offsets[i] = at;
-            there.push((at, at + one.size, i));
+            // Visit lower offsets first so the next search can discard
+            // blocked starts while walking the heap.
+            let entry = (at, at + one.size, i);
+            if there.last().is_some_and(|&(from, _, _)| from > at) {
+                let pos = there.partition_point(|&(from, _, _)| from <= at);
+                there.insert(pos, entry);
+                reordered = true;
+            } else {
+                there.push(entry);
+            }
+        }
+        // Keep the original trial order for validation and publication.
+        if reordered {
+            for heap in &mut placed {
+                heap.clear();
+            }
+            for &i in order {
+                let one = &ones[i];
+                placed[one.heap].push((offsets[i], offsets[i] + one.size, i));
+            }
         }
         (offsets, placed)
     };
@@ -1419,17 +1737,27 @@ fn pack_offset(
     }
     // Each placed [from, to) excludes one interval of starts: the overlap
     // passes `a` exactly when both lengths pass `a`, start + size > from + a
-    // and start < to - a. One sweep over those intervals, sorted, finds
-    // the first aligned start in none of them.
+    // and start < to - a. Every aligned start below at is already
+    // blocked. Grow that prefix as we go and sort only intervals that
+    // start beyond it. A later interval can still bridge an earlier gap.
     candidates.clear();
+    let mut at = 0;
     for &(from, to, j) in there {
+        if to <= at {
+            continue;
+        }
         let a = if shares(j) { allow(j) } else { 0 };
         if a < size && a < to - from {
-            candidates.push(((from + a + 1).saturating_sub(size), to - a));
+            let start = (from + a + 1).saturating_sub(size);
+            let end = to - a;
+            if start > at {
+                candidates.push((start, end));
+            } else if end > at {
+                at = end.next_multiple_of(align);
+            }
         }
     }
     candidates.sort_unstable();
-    let mut at = 0;
     for &(start, end) in candidates.iter() {
         if at < start {
             break;
@@ -1515,19 +1843,6 @@ pub(crate) fn live_heaps() -> Vec<ID3D12Heap> {
     };
     state.layouts.iter().flat_map(|l| l.heaps.iter().cloned()).collect()
 }
-
-/// Whether the alias pool's heaps are kept at `D3D12_RESIDENCY_PRIORITY_HIGH`
-/// (`LARP_RESIDENCY_ALIAS_POOL`: unset or anything but `0` is on), on every card.
-fn alias_pool_high() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_RESIDENCY_ALIAS_POOL")
-            .is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
-        tracing::info!(on, "alias pool: heaps at HIGH residency priority (LARP_RESIDENCY_ALIAS_POOL)");
-        on
-    })
-}
-
 /// Whether alias-pool host overlaps are bounded to each pair's common console bytes
 /// (`LARP_ALIAS_OVERLAP_LIMIT`: unset or anything but `0` is on; issue #215 / larpcity #1816).
 fn alias_overlap_limit() -> bool {
@@ -1538,6 +1853,42 @@ fn alias_overlap_limit() -> bool {
         tracing::info!(on, "alias pool: common-byte overlap limit (LARP_ALIAS_OVERLAP_LIMIT)");
         on
     })
+}
+
+type PageSpan = ([usize; 2], usize, usize);
+
+/// Count every pair of intersecting byte ranges on the same physical page.
+/// Only these private spans may be reordered. The tile map uses pages_of
+/// in address order, and later span consumers only sum or take a minimum.
+fn common_bytes(a: &mut [PageSpan], b: &mut [PageSpan]) -> u64 {
+    let mut total = 0u64;
+    if a.len().min(b.len()) < 32 {
+        for &(pa, a0, a1) in a.iter() {
+            for &(pb, b0, b1) in b.iter() {
+                if pa == pb {
+                    total += a1.min(b1).saturating_sub(a0.max(b0)) as u64;
+                }
+            }
+        }
+        return total;
+    }
+
+    a.sort_unstable_by_key(|s| s.0);
+    b.sort_unstable_by_key(|s| s.0);
+    let mut rest = &b[..];
+    for &(pa, a0, a1) in a.iter() {
+        while rest.first().is_some_and(|s| s.0 < pa) {
+            rest = &rest[1..];
+        }
+        // Repeated pages on the left need all the same matches again.
+        for &(pb, b0, b1) in rest {
+            if pa != pb {
+                break;
+            }
+            total += a1.min(b1).saturating_sub(a0.max(b0)) as u64;
+        }
+    }
+    total
 }
 
 /// Quick format/dimension/flag check for the shoreline RGBA32F UAV and
@@ -1640,6 +1991,42 @@ fn isolate_tiled_conflicts(
     isolated
 }
 
+/// Shared console bytes are symmetric. Row i holds pairs with j <= i,
+/// including a zero diagonal for spans belonging to the same member.
+struct SharedBytes(Vec<u64>);
+
+impl SharedBytes {
+    fn new<'a>(members: impl ExactSizeIterator<Item = &'a [([usize; 2], usize, usize)]>) -> Self {
+        let mut on_page: HashMap<[usize; 2], Vec<(usize, usize, usize)>> = HashMap::new();
+        let n = members.len();
+        let cells = n.checked_mul(n + 1).expect("alias pool pair count overflow") / 2;
+        let mut rows = vec![0; cells];
+        let mut remaining = rows.as_mut_slice();
+        for (i, spans) in members.enumerate() {
+            let (row, rest) = remaining.split_at_mut(i + 1);
+            remaining = rest;
+            for &(page, a0, a1) in spans {
+                let there = on_page.entry(page).or_default();
+                // Visit each earlier span once, including repeated mappings
+                // of the same page. Never count a member against itself.
+                for &(j, b0, b1) in there.iter() {
+                    if i != j {
+                        row[j] += a1.min(b1).saturating_sub(a0.max(b0)) as u64;
+                    }
+                }
+                there.push((i, a0, a1));
+            }
+        }
+        Self(rows)
+    }
+
+    fn get(&self, i: usize, j: usize) -> u64 {
+        // Rows before this one contain 1 + ... + row entries.
+        let row = i.max(j);
+        self.0[row * (row + 1) / 2 + i.min(j)]
+    }
+}
+
 /// Maximum host byte overlap allowed between two alias-pool members that share `common`
 /// console bytes, scaled to the smaller of each member's host size fraction.
 fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b: u64) -> u64 {
@@ -1671,6 +2058,29 @@ mod alias_policy_tests {
         }
         let shares = policy.sharing(&[26, 10, 28, 28], &mut pages, &by_page, tiled);
         (pages, shares)
+    }
+
+    #[test]
+    fn page_index_keeps_first_address_order_for_each_member() {
+        let mut owners = HashMap::new();
+        let (a, b, c) = ([2, 0], [1, 1], [1, 0]);
+        let mapped = [(0, a), (PAGE, b), (2 * PAGE, a), (5 * PAGE, c), (6 * PAGE, c)];
+        assert_eq!(index_pages(&mut owners, 0, &mapped), [a, b, c]);
+        assert_eq!(index_pages(&mut owners, 1, &mapped[1..]), [b, a, c]);
+        for page in [a, b, c] {
+            assert_eq!(owners[&page], [0, 1]);
+        }
+
+        // Cross the small-list cutoff, then revisit the same pages.
+        for n in [39, 40, 41, 256] {
+            let mut owners = HashMap::new();
+            let mapped: Vec<_> = (0..2 * n).map(|i| (i * PAGE, [0, i % n])).collect();
+            let expected: Vec<_> = (0..n).map(|i| [0, i]).collect();
+            for member in 0..2 {
+                assert_eq!(index_pages(&mut owners, member, &mapped), expected);
+            }
+            assert!(owners.values().all(|ids| ids == &[0, 1]));
+        }
     }
 
     #[test]
@@ -1731,6 +2141,98 @@ mod alias_policy_tests {
     }
 
     #[test]
+    fn raw_reflections_add_their_formats_to_whatever_is_asked_for() {
+        for (asked, own) in [(None, vec![26, 34, 42]), (Some(""), vec![26, 34, 42]), (Some("10,34"), vec![10, 34, 26, 42])] {
+            let player = AliasPolicy::new(asked, None, None);
+            let policy = player.for_raw_reflections();
+            assert_eq!((policy.own, policy.automatic), (own, player.automatic));
+            assert!(player.raw.is_empty() && player.own.len() < 3, "the player's own stays as it was");
+        }
+    }
+
+    /// Lays a pool of `members` (format, bytes) out as [`lay_out`] does: `heaps` says which of the
+    /// tries find a heap. The formats kept apart at each try and at the last, and whether raw
+    /// reflections were ended, ahead of which try.
+    fn tries(player: &AliasPolicy, raw: bool, memory: Figures, members: &[(i32, u64)], heaps: &[bool])
+        -> (Vec<Vec<i32>>, Result<Vec<i32>, Why>, Option<usize>)
+    {
+        let tried = std::cell::RefCell::new(Vec::new());
+        let ended = std::cell::Cell::new(None);
+        let result = by_policy(
+            player, raw,
+            |formats| members.iter().any(|(format, _)| formats.contains(format)),
+            |policy| {
+                let n = tried.borrow().len();
+                tried.borrow_mut().push(policy.own.clone());
+                let room = AliasPolicy::fits(Some(memory), policy.optional_bytes(members.iter().copied()));
+                if room && heaps[n] { Ok(policy.own.clone()) } else { Err(Why::NoHeap) }
+            },
+            || ended.set(Some(tried.borrow().len())),
+        );
+        (tried.into_inner(), result, ended.get())
+    }
+
+    /// A pass of theirs failed, with memory to spare: they read on until the title's frame reset,
+    /// and a pool laid out meanwhile still keeps their formats apart.
+    #[test]
+    fn raw_reflections_keep_their_own_memory_until_the_title_filters_itself() {
+        use crate::rrraw::state::{frame_begins, frame_reset, isolating, stand_down, tests};
+        if !tests::alone("LARP_TEST_RR_RAW_POOL", &[]) {
+            return;
+        }
+        tests::arm_beer();
+        let roomy = Figures { system: 8 << 30, budget: 7 << 30, used: 4 << 30 };
+        let members = [(26, 40 << 20), (34, 40 << 20), (42, 40 << 20)];
+        let auto = AliasPolicy::new(None, None, None);
+        let laid_out = || tries(&auto, isolating(), roomy, &members, &[true]).1;
+        assert_eq!(laid_out(), Ok(vec![26, 34, 42]));
+        stand_down("a pass");
+        assert_eq!(laid_out(), Ok(vec![26, 34, 42]));
+        assert!(!frame_reset() && frame_begins(true));
+        assert_eq!(laid_out(), Ok(vec![26, 34, 42]));
+        assert!(frame_reset());
+        assert_eq!(laid_out(), Ok(vec![26]));
+    }
+
+    #[test]
+    fn raw_reflections_end_before_their_textures_share_memory() {
+        let member = 40 << 20;
+        let members = [(26, member), (34, member), (42, member), (28, 1 << 30)];
+        let roomy = Figures { system: 8 << 30, budget: 7 << 30, used: 4 << 30 };
+        let room = roomy.target() - roomy.used - roomy.reserve();
+        // Room for the one kept apart by default, not for all three.
+        let tight = Figures { used: roomy.used + room - 2 * member, ..roomy };
+        let (own, raw, none) = (vec![26], vec![26, 34, 42], Vec::<i32>::new());
+        let auto = AliasPolicy::new(None, None, None);
+
+        assert_eq!(tries(&auto, true, roomy, &members, &[true]), (vec![raw.clone()], Ok(raw.clone()), None));
+        assert_eq!(tries(&auto, false, roomy, &members, &[true]), (vec![own.clone()], Ok(own.clone()), None));
+        assert_eq!(
+            tries(&auto, true, tight, &members, &[true; 2]), (vec![raw.clone(), own.clone()], Ok(own.clone()), Some(1)),
+            "a heap could be had, but it would take the streaming's reserve",
+        );
+        assert_eq!(
+            tries(&auto, true, roomy, &members, &[false, false, true]),
+            (vec![raw.clone(), own.clone(), none.clone()], Ok(none.clone()), Some(1)),
+        );
+        let (tried, result, ended) = tries(&auto, true, roomy, &members, &[false; 3]);
+        assert_eq!((tried.len(), result, ended), (3, Err(Why::NoHeap), Some(1)));
+        // What the player asks for is kept apart whatever happens to raw reflections.
+        let asked = AliasPolicy::new(Some("28 34"), None, None);
+        let tighter = Figures { used: tight.used + member, ..roomy };
+        assert_eq!(
+            tries(&asked, true, tighter, &members, &[true; 2]),
+            (vec![vec![28, 34, 26, 42], vec![28, 34]], Ok(vec![28, 34]), Some(1)),
+        );
+        let (tried, result, _) = tries(&asked, true, roomy, &members, &[false; 2]);
+        assert_eq!((tried.last(), result), (Some(&vec![28, 34]), Err(Why::NoHeap)));
+        // The next pool, at another size, is the player's from the first try.
+        assert_eq!(tries(&auto, false, tight, &members, &[true]), (vec![own.clone()], Ok(own), None));
+        // One without any of them says nothing about them.
+        assert_eq!(tries(&auto, true, roomy, &[(28, 1 << 30)], &[false]), (vec![raw], Err(Why::NoHeap), None));
+    }
+
+    #[test]
     fn whole_and_fraction_thresholds_use_the_original_guest_page_counts() {
         let (pages, shares) = fixture(AliasPolicy::new(Some(""), Some("26"), None), true);
         assert!(shares[0][1] && !shares[0][2] && shares[1][2]);
@@ -1752,15 +2254,18 @@ mod alias_policy_tests {
         let members = [(28, 2 << 30), (26, 32 << 20), (10, 1 << 30), (26, 16 << 20)];
         let protected = auto.protected_bytes(members.into_iter());
         assert_eq!(protected, 48 << 20);
-        assert!(auto.fits(Some(memory), protected));
-        assert!(!auto.fits(Some(memory), members.iter().map(|m| m.1).sum()));
-        assert!(!auto.fits(Some(Figures { used: memory.used + room - protected + 1, ..memory }), protected));
-        assert!(auto.fits(Some(memory), room));
-        assert!(!auto.fits(Some(memory), room + 1));
-        assert!(!auto.fits(Some(Figures { used: 8 << 30, ..memory }), 1));
-        assert!(!auto.fits(None, 1));
+        assert_eq!(auto.optional_bytes(members.into_iter()), protected);
+        let fits = AliasPolicy::fits;
+        assert!(fits(Some(memory), protected));
+        assert!(!fits(Some(memory), members.iter().map(|m| m.1).sum()));
+        assert!(!fits(Some(Figures { used: memory.used + room - protected + 1, ..memory }), protected));
+        assert!(fits(Some(memory), room));
+        assert!(!fits(Some(memory), room + 1));
+        assert!(!fits(Some(Figures { used: 8 << 30, ..memory }), 1));
+        assert!(!fits(None, 1));
         let forced = AliasPolicy::new(Some("26"), None, None);
-        assert!(forced.fits(None, 1));
+        assert_eq!(forced.optional_bytes(members.into_iter()), 0);
+        assert!(fits(None, 0));
     }
 }
 
@@ -1781,6 +2286,13 @@ mod reset_tests {
             object, placement: 1, layout: Some(id), end: PAGE,
             desc: buffer_desc(PAGE as u64), casts: Box::default(),
         }
+    }
+
+    #[test]
+    fn reset_timer_is_consumed_once_on_the_submission_thread() {
+        DRAIN_TIME.set(Some(std::time::Duration::from_millis(3)));
+        log_reset(0, 2, std::time::Duration::from_millis(1));
+        assert!(DRAIN_TIME.take().is_none());
     }
 
     #[test]
@@ -1805,6 +2317,127 @@ mod reset_tests {
         reset.enqueue([11], u64::MAX - 1);
         assert!(reset.take(u64::MAX - 1, (61, 61)).is_none());
         assert_eq!(reset.take(u64::MAX, (61, 61)), Some(HashSet::from([11])));
+    }
+
+    #[test]
+    fn continuous_releases_cannot_postpone_a_ready_layout_or_shorten_grace() {
+        let mut reset = ResetViews::default();
+        reset.enqueue([1], 10);
+        for frame in 11..=13 {
+            reset.enqueue_loose([frame], LOOSE_LEAST, frame);
+        }
+        assert_eq!(reset.take(13, (4, 4)), Some(HashSet::from([1])));
+        reset.retry(HashSet::from([1]), 13, 0);
+        assert!(reset.take(15, (4, 4)).is_none());
+        assert!(reset.take(16, (5, 4)).is_none());
+        assert_eq!(reset.take(16, (5, 5)), Some(HashSet::from([1, 11, 12, 13])));
+    }
+
+    #[test]
+    fn slots_left_for_another_try_wait_longer_each_time() {
+        let mut reset = ResetViews::default();
+        reset.enqueue([1], 0);
+        let mut frame = 3;
+        for wait in [3, 6, 12, 24, 48, 96, 96, 96] {
+            let keys = reset.drained(frame, (5, 5)).unwrap();
+            reset.retry(keys, frame, 0);
+            reset.enqueue([2], frame);
+            assert!(reset.take(frame + wait - 1, (5, 5)).is_none());
+            frame += wait;
+        }
+        assert_eq!(reset.drained(frame, (5, 5)), Some(HashSet::from([1, 2])));
+        reset.enqueue([3], frame + 200);
+        assert_eq!(reset.drained(frame + 203, (6, 6)), Some(HashSet::from([3])));
+        assert_eq!(reset.interval, 3);
+    }
+
+    #[test]
+    fn fruitless_drains_park_keys_until_the_next_real_batch() {
+        for loose in [false, true] {
+            let mut reset = ResetViews::default();
+            reset.enqueue([1], 0);
+            for attempt in 1..=8 {
+                let frame = reset.after;
+                let keys = reset.drained(frame, (5, 5)).unwrap();
+                reset.retry(keys, frame, 0);
+                assert_eq!(reset.after == 0, attempt == 8);
+            }
+            let later = reset.last_drain.unwrap() + 200;
+            // A delayed inspection and a duplicate release cannot rearm it.
+            reset.retry(HashSet::from([1]), later, 0);
+            reset.enqueue([1], later);
+            assert_eq!(reset.after, 0);
+            assert!(reset.take(later, (5, 5)).is_none());
+            assert_eq!(reset.keys, HashSet::from([1]));
+            if loose {
+                reset.enqueue_loose([2], LOOSE_LEAST, later);
+            } else {
+                reset.enqueue([2], later);
+            }
+            assert_eq!(reset.after, later + 3);
+            assert_eq!(reset.drained(later + 3, (6, 6)), Some(HashSet::from([1, 2])));
+        }
+    }
+
+    #[test]
+    fn a_clear_restarts_the_attempt_count_and_a_late_frame_keeps_backoff() {
+        let mut reset = ResetViews::default();
+        reset.enqueue([1, 2], 0);
+        for _ in 0..7 {
+            let frame = reset.after;
+            let keys = reset.drained(frame, (5, 5)).unwrap();
+            reset.retry(keys, frame, 0);
+        }
+        let late = reset.after + 1;
+        assert_eq!(reset.drained(late, (5, 5)), Some(HashSet::from([1, 2])));
+        reset.retry(HashSet::from([2]), late, 1);
+        assert_eq!(reset.after, late + 96);
+        assert_eq!(reset.without_clear, 0);
+        assert!(reset.drained(late + 96, (6, 5)).is_none());
+        assert_eq!(reset.after, late + 192);
+        assert_eq!(reset.without_clear, 1);
+    }
+
+    #[test]
+    fn drains_back_off_even_when_new_batches_or_incomplete_fences_race_the_walk() {
+        let mut reset = ResetViews::default();
+        reset.enqueue([1], 0);
+        assert!(reset.drained(3, (6, 5)).is_none());
+        assert_eq!(reset.after, 6);
+        reset.enqueue([2], 6);
+        assert!(reset.drained(6, (6, 6)).is_none());
+        assert_eq!(reset.after, 12);
+        assert_eq!(reset.drained(12, (6, 6)), Some(HashSet::from([1, 2])));
+        reset.enqueue_loose([3], LOOSE_LEAST, 13);
+        assert_eq!(reset.after, 24);
+        assert!(reset.drained(24, (6, 6)).is_some());
+        reset.enqueue_loose([4], LOOSE_LEAST, 24);
+        assert_eq!(reset.after, 48);
+    }
+
+    #[test]
+    fn targets_outside_a_layout_wait_until_they_are_worth_a_clearing() {
+        let mut reset = ResetViews::default();
+        reset.enqueue_loose([1, 2], LOOSE_LEAST - 1, 10);
+        assert_eq!(reset.after, 0);
+        assert!(reset.take(20, (50, 50)).is_none());
+        reset.enqueue_loose([3], 1, 30);
+        // The rest of the same reset goes along, after its own grace.
+        reset.enqueue_loose([4], 1, 30);
+        assert!(reset.take(32, (70, 70)).is_none());
+        assert_eq!(reset.take(33, (70, 70)), Some(HashSet::from([1, 2, 3, 4])));
+        assert_eq!((reset.after, reset.loose_bytes), (0, 0));
+        // A layout's clearing takes them too.
+        reset.enqueue_loose([5], 1, 40);
+        reset.enqueue([7], 41);
+        let keys = reset.take(44, (80, 80)).unwrap();
+        assert_eq!(keys, HashSet::from([5, 7]));
+        assert_eq!(reset.loose_bytes, 0);
+        // One let go while slots wait for another try does not hurry it.
+        reset.retry(keys, 44, 0);
+        reset.enqueue_loose([6], 1, 45);
+        assert_eq!(reset.take(47, (90, 90)), Some(HashSet::from([5, 7])));
+        assert_eq!(reset.loose, HashSet::from([6]));
     }
 
     #[test]
@@ -1880,6 +2513,21 @@ mod reset_tests {
 #[cfg(test)]
 mod overlap_tests {
     use super::{allowed_overlap, incompatible_float_alias, incompatible_tiled_2d_pair, isolate_tiled_conflicts, tile_layout, PAGE};
+
+    #[test]
+    fn common_spans_count_all_repeated_pages_and_clip_both_ends() {
+        for n in [31, 32, 33, 512] {
+            let mut a: Vec<_> = (0..n).rev().map(|i| ([1, i], 0, 64)).collect();
+            let mut b: Vec<_> = (0..n).map(|i| ([2, i], 0, 64)).collect();
+            a[0] = ([3, 4], 0, 16);
+            a[2] = ([3, 4], 8, 32);
+            b[1] = ([3, 4], 4, 20);
+            b[3] = ([3, 4], 16, 24);
+            b[5] = ([3, 4], 32, 48);
+            assert_eq!(super::common_bytes(&mut a, &mut b), 12 + 12 + 8);
+            assert_eq!(super::common_bytes(&mut b, &mut a), 12 + 12 + 8);
+        }
+    }
 
     #[test]
     fn shoreline_float_views_cannot_share_a_partial_allocation() {
@@ -1999,6 +2647,25 @@ mod overlap_tests {
     }
 
     #[test]
+    fn shared_bytes_count_clipped_pairs_in_both_directions() {
+        let spans = [
+            vec![([0, 1], 2, 8), ([0, 1], 6, 10), ([1, 1], 0, 9)],
+            vec![],
+            vec![([0, 1], 5, 9), ([0, 1], 8, 10), ([1, 1], 9, 11)],
+            vec![([1, 1], 1, 5)],
+        ];
+        let common = super::SharedBytes::new(spans.iter().map(Vec::as_slice));
+        assert_eq!(common.0.len(), 10);
+        // The repeated physical page contributes 3 + 3 + 0 + 2 bytes.
+        let expected = [[0, 0, 8, 4], [0; 4], [8, 0, 0, 0], [4, 0, 0, 0]];
+        for (i, row) in expected.iter().enumerate() {
+            for (j, &bytes) in row.iter().enumerate() {
+                assert_eq!(common.get(i, j), bytes);
+            }
+        }
+    }
+
+    #[test]
     fn allowed_overlap_scales_common_console_bytes_to_host_size() {
         // 1 MiB shared out of a 4 MiB (host 4 MiB) and 2 MiB (host 3 MiB) member -> min(1 MiB, 1.5 MiB) = 1 MiB.
         assert_eq!(allowed_overlap(1 << 20, 4 << 20, 4 << 20, 2 << 20, 3 << 20), 1 << 20);
@@ -2020,6 +2687,30 @@ mod tiled_layout_tests {
         assert_eq!(ranges(&[]), (vec![], vec![]));
         assert_eq!(ranges(&[7, 7]), (vec![7, 7], vec![1, 1]));
         assert_eq!(ranges(&[u32::MAX, 0]), (vec![u32::MAX, 0], vec![1, 1]));
+    }
+
+    #[test]
+    fn greedy_candidates_skip_duplicate_alignment_but_recheck_longer_ranges() {
+        // The first two ranges end at distinct offsets rounding to 8.
+        // The third outlives both. The last is placed back in the gap.
+        let placed = [(0, 5, 0), (5, 7, 1), (8, 23, 2), (7, 8, 3)];
+        let ends = [0, 5, 7, 8, 23];
+        let probes = std::cell::Cell::new(0);
+        let at = greedy_offset(4, 8, &ends, &placed, |i, _| {
+            if i == 2 {
+                probes.set(probes.get() + 1);
+            }
+            false
+        });
+        assert_eq!(at, 24);
+        assert_eq!(probes.get(), 1);
+        assert_eq!(greedy_offset(4, 8, &ends, &placed, |i, n| i == 2 && n <= 4), 8);
+        assert_eq!(greedy_offset(4, 8, &ends, &placed, |i, n| i == 2 && n <= 3), 24);
+
+        // An early high range does not rule out a conflict later in the
+        // slice. The backfilled range still blocks the candidate at 4.
+        let backfilled = [(0, 4, 0), (8, 20, 1), (4, 8, 2)];
+        assert_eq!(greedy_offset(4, 4, &[0, 4, 8, 20], &backfilled, |_, _| false), 20);
     }
 
     #[test]
@@ -2097,6 +2788,40 @@ mod tiled_layout_tests {
         check(vec![[0, 1], [0, 2]], 2, 0); // identical pages
         check(vec![[0, 1], [0, 2]], 3, 3); // identical pages but private tails
         check(vec![], 2, 2); // detached despite a stale pairwise permission
+    }
+
+    #[test]
+    fn whole_placement_checks_holes_alignment_and_shifted_overlaps() {
+        let t = PAGE as u64;
+        let sizes = [(5 * t, t), (4 * t, 4 * t), (3 * t, t), (2 * t, 2 * t)];
+        let mut pages = [vec![], vec![], vec![], vec![]];
+        let mut shares = vec![vec![false; 4]; 4];
+        let (offsets, _, top) = tile_layout(&sizes, &[true; 4], &pages, &shares);
+        assert_eq!(offsets, [0, 8 * t, 5 * t, 12 * t]);
+        assert_eq!(top, 14);
+
+        // The first occurrence of this page is at 8. A second copy
+        // fits in the earlier hole. Reserved tiles still use the first.
+        pages[1].push([0, 42]);
+        pages[2].push([0, 42]);
+        pages[3].push([0, 42]);
+        shares[2][1] = true;
+        let (offsets, maps, top) = tile_layout(&sizes, &[true, true, true, false], &pages, &shares);
+        assert_eq!(offsets, [0, 8 * t, 5 * t, 0]);
+        assert_eq!(maps[3].as_deref(), Some(&[8, 12][..]));
+        assert_eq!(top, 13);
+
+        // A shared prefix of the first member is legal at 0. The
+        // second member then forces a shift, invalidating that match.
+        pages[0] = (0..5).map(|p| [0, p]).collect();
+        pages[1] = pages[0][..4].to_vec();
+        pages[2] = pages[0][..3].to_vec();
+        shares[2][1] = false;
+        shares[1][0] = true;
+        shares[2][0] = true;
+        let (offsets, _, top) = tile_layout(&sizes, &[true; 4], &pages, &shares);
+        assert_eq!(offsets, [0, 0, 5 * t, 8 * t]);
+        assert_eq!(top, 10);
     }
 
     #[test]
@@ -2208,6 +2933,21 @@ mod packing_tests {
         assert_eq!(offsets, [0, 2 * p, 6 * p]);
         assert!(layout_respects(&ones, &offsets, &heaps, &shares, |_, _| 2 * p));
         assert!(!layout_respects(&ones, &offsets, &heaps, &shares, |_, _| p));
+    }
+
+    #[test]
+    fn interval_packer_skips_the_blocked_prefix_but_keeps_gaps_and_hints() {
+        let mut candidates = Vec::new();
+        let run: Vec<_> = (0..512).map(|i| (8 * i, 8 * (i + 1), i as usize)).collect();
+        assert_eq!(pack_offset(8, 8, None, &run, &mut candidates, |_| false, |_| 0), 4096);
+        assert!(candidates.is_empty());
+
+        // Visit the far edge first. A later interval bridges the gap,
+        // forcing the saved interval to advance the aligned start again.
+        let placed = [(16, 23, 0), (0, 7, 1), (8, 16, 2)];
+        assert_eq!(pack_offset(4, 4, None, &placed, &mut candidates, |_| false, |_| 0), 24);
+        assert_eq!(pack_offset(4, 4, None, &placed[..2], &mut candidates, |_| false, |_| 0), 8);
+        assert_eq!(pack_offset(4, 4, Some(11), &placed, &mut candidates, |i| i == 2, |_| 4), 12);
     }
 
     #[test]

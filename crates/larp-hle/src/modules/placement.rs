@@ -286,6 +286,7 @@ fn mode() -> Mode {
 pub fn start() {
     if let Some(mask) = bound_to() {
         larp_gpu::set_frame_threads(mask.count_ones() as usize);
+        larp_gpu::driver_threads::set_frame_processors(mask as u64);
         larp_gpu::on_frame_thread(frame_thread);
         if background_ecores_mask().is_some() {
             larp_gpu::on_background_thread(bind_background_ecores);
@@ -583,7 +584,7 @@ fn register_pro_audio() -> Option<ProAudio> {
 // boosting more workers can starve the threads they depend on.
 pub(crate) fn audio_mmcss() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| priority_opt_in(std::env::var("LARP_AUDIO_MMCSS").ok().as_deref()))
+    *ON.get_or_init(|| larp_core::switch::is_on(std::env::var("LARP_AUDIO_MMCSS").ok().as_deref()))
 }
 
 /// Keep the returned guard for the whole worker loop. XMA can opt out of
@@ -911,7 +912,7 @@ pub extern "system" fn SetThreadGroupAffinity(
 pub fn effective_frame_threads() -> usize {
     bound_to()
         .map(|m| m.count_ones() as usize)
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
+        .unwrap_or_else(|| larp_core::processors().map_or(8, |n| n.get()))
 }
 
 /// Caps title thread priority requests on 6-core/12-thread and smaller CPUs
@@ -944,19 +945,12 @@ fn title_priority_max() -> Option<i32> {
     })
 }
 
-fn priority_opt_in(value: Option<&str>) -> bool {
-    value.is_some_and(|s| {
-        let s = s.trim();
-        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
-    })
-}
-
 /// Opt-in pending timing on this runtime. Adapted from ka1qux/clancy-larp
 /// 9be9ccf (GPL-3.0-or-later). Here list resets can be replayed by helpers,
 /// so the runner scopes the boost to the title's actual render phases.
 pub fn recording_priority_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| priority_opt_in(std::env::var("LARP_RECORD_PRIORITY").ok().as_deref()))
+    *ON.get_or_init(|| larp_core::switch::is_on(std::env::var("LARP_RECORD_PRIORITY").ok().as_deref()))
 }
 
 /// Preserve the title's priority cap and any priority change during a phase.
@@ -1533,16 +1527,6 @@ pub(crate) mod tests {
         let state = super::TITLE_BOOST.lock().unwrap();
         assert_eq!(state.disable, (mode == "title").then_some(false));
         assert_eq!(state.threads.len(), usize::from(mode == "title"));
-    }
-
-    #[test]
-    fn recording_priority_and_audio_mmcss_require_explicit_opt_in() {
-        for value in [None, Some("0"), Some("off"), Some("false"), Some("other")] {
-            assert!(!super::priority_opt_in(value));
-        }
-        for value in [" 1 ", "ON", "true"] {
-            assert!(super::priority_opt_in(Some(value)));
-        }
     }
 
     #[test]

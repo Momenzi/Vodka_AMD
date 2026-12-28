@@ -245,7 +245,7 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
-use crate::host::{FastHash, FastMap};
+use crate::host::{FastHash, FastMap, Reuse};
 use crate::texevents::{Hosted, Shape};
 
 /// The bit every handle has set and no address has.
@@ -475,10 +475,11 @@ unsafe impl Sync for Memory {}
 const MEMORY_ALIGN: usize = 64;
 /// The smallest size class of the pool: 4 KiB.
 const POOL_MIN_SHIFT: u32 = 12;
-/// The classes, 4 KiB to 2 GiB; a larger buffer is not pooled.
-const POOL_CLASSES: usize = 20;
 /// The most bytes the pool keeps for later buffers.
 const POOL_BYTES: usize = 128 << 20;
+/// Only round up to classes the pool can keep. Larger reads go straight
+/// to an allocation of the requested size, even with pooling enabled.
+const POOL_CLASSES: usize = (POOL_BYTES.ilog2() - POOL_MIN_SHIFT + 1) as usize;
 
 /// The class of a buffer of `len` bytes and its block's size; None past
 /// the largest.
@@ -490,18 +491,35 @@ fn class_of(len: usize) -> Option<(usize, usize)> {
 
 /// Blocks given back, by class (their addresses), and their bytes.
 struct Pool {
-    free: [Vec<usize>; POOL_CLASSES],
+    // Reuse from the back. Retire the idle prefix from the front
+    // without shifting every remaining address under the pool lock.
+    free: [VecDeque<usize>; POOL_CLASSES],
+    /// Prefix that has stayed free throughout the current sampling window.
+    /// A take pops from the end. Returns never extend this prefix.
+    untouched: [usize; POOL_CLASSES],
+    /// Prefix that also survived the previous window, before any takes
+    /// this window. Only the intersection of both prefixes can be freed.
+    idle: [usize; POOL_CLASSES],
+    ticks_left: u8,
     bytes: usize,
 }
 
 impl Pool {
     const fn new() -> Pool {
-        Pool { free: [const { Vec::new() }; POOL_CLASSES], bytes: 0 }
+        Pool {
+            free: [const { VecDeque::new() }; POOL_CLASSES],
+            untouched: [0; POOL_CLASSES],
+            idle: [0; POOL_CLASSES],
+            ticks_left: 0,
+            bytes: 0,
+        }
     }
 
     /// A block of `class` given back before.
     fn take(&mut self, class: usize, cap: usize) -> Option<usize> {
-        let at = self.free.get_mut(class)?.pop()?;
+        let free = self.free.get_mut(class)?;
+        let at = free.pop_back()?;
+        self.untouched[class] = self.untouched[class].min(free.len());
         self.bytes -= cap;
         Some(at)
     }
@@ -513,15 +531,84 @@ impl Pool {
             return false;
         }
         let Some(free) = self.free.get_mut(class) else { return false };
-        free.push(at);
+        free.push_back(at);
         self.bytes += cap;
         true
+    }
+
+    fn retire_idle(&mut self, retired: &mut [usize]) -> Option<(usize, usize)> {
+        // Allow three pressure ticks for a burst to recur. The first tick
+        // only records the free lists. A busy pool skips the tick entirely.
+        if self.ticks_left == 0 {
+            self.idle = self.untouched;
+            self.untouched = self.free.each_ref().map(VecDeque::len);
+            self.ticks_left = 3;
+        }
+        self.ticks_left -= 1;
+        for i in (0..POOL_CLASSES).rev() {
+            let available = self.idle[i].min(self.untouched[i]);
+            if available == 0 {
+                continue;
+            }
+            let cap = 1usize << (POOL_MIN_SHIFT as usize + i);
+            let limit = ((16 << 20) / cap).max(1);
+            let count = available.min(retired.len()).min(limit);
+            for (slot, at) in retired.iter_mut().zip(self.free[i].drain(..count)) {
+                *slot = at;
+            }
+            self.idle[i] -= count;
+            self.untouched[i] -= count;
+            self.bytes -= count * cap;
+            return Some((count, cap));
+        }
+        None
     }
 }
 
 static POOL: Mutex<Pool> = Mutex::new(Pool::new());
-/// Buffers given a block from the pool, and given one of their own
-/// (diagnostics).
+
+/// Under host RAM pressure, retire idle read blocks from the largest
+/// eligible class. Bound work on the present thread to 64 frees and
+/// 16 MiB per tick, or one block if that block alone exceeds 16 MiB.
+pub(crate) fn trim_read_pool() {
+    trim_read_pool_in(&POOL, |at, cap| {
+        crate::ram::gave(crate::ram::Source::ReadBuffers, cap as u64);
+        let layout =
+            std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
+        // SAFETY: for_read allocated this class with exactly this layout.
+        // Only the last Memory owner returns it, and it is out of POOL now.
+        unsafe { std::alloc::dealloc(at as *mut u8, layout) };
+    });
+}
+
+/// Bytes kept for later reads, None while the pool is busy (for the log).
+pub(crate) fn read_pool_bytes() -> Option<u64> {
+    match POOL.try_lock() {
+        Ok(pool) => Some(pool.bytes as u64),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner().bytes as u64),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+fn trim_read_pool_in(pool: &Mutex<Pool>, mut release: impl FnMut(usize, usize)) {
+    let mut retired = [0; 64];
+    let (count, cap) = {
+        let mut pool = match pool.try_lock() {
+            Ok(pool) => pool,
+            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        };
+        let Some(batch) = pool.retire_idle(&mut retired) else {
+            return;
+        };
+        batch
+    };
+    for &at in &retired[..count] {
+        release(at, cap);
+    }
+}
+
+/// Eligible reads served from the pool or allocated on a miss (diagnostics).
 static POOL_HITS: AtomicU64 = AtomicU64::new(0);
 static POOL_MISSES: AtomicU64 = AtomicU64::new(0);
 
@@ -639,6 +726,8 @@ struct Slot {
 
 #[derive(Default)]
 pub(crate) struct Mips {
+    /// Temporary ownership between unlocking OPS and updating readbacks.
+    submitted: Vec<(u64, Arc<Hosted>)>,
     slots: Vec<Slot>,
     free: VecDeque<u32>,
     /// By the address of their bytes.
@@ -694,7 +783,7 @@ unsafe impl Send for Op {}
 struct Operations {
     ops: Vec<Op>,
     // Parallel to just the loaded Shows, in the same critical section.
-    // The host passes only handles back to sent(). Never reconstruct the
+    // The host only reports whether it sent a Shows. Never reconstruct the
     // submitted destination from a possibly newer Record::shown.
     // One outstanding destination per live loaded handle: maintenance
     // requires readback.on_card(shown) before another move. Free cancels
@@ -1374,18 +1463,56 @@ fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize,
         *last.get_mut() = to;
         return (to - from, false);
     }
-    let joined: Vec<(usize, usize)> =
-        landed.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&s, &e)| (s, e)).collect();
-    let (mut start, mut end, mut before, mut twice) = (from, to, 0, false);
-    for (s, e) in joined {
-        landed.remove(&s);
-        twice |= s < to && e > from;
-        before += e - s;
-        start = start.min(s);
-        end = end.max(e);
+    // Walk touching runs from the right without collecting them.
+    // A request reaching the last run can take that suffix directly.
+    let suffix = landed.last_key_value().is_some_and(|(&start, _)| start <= to);
+    let (mut end, mut before, mut twice) = (to, 0, false);
+    loop {
+        let next = if suffix {
+            landed.last_key_value()
+        } else {
+            landed.range(..=to).next_back()
+        };
+        let Some((&start, &old_end)) = next else { break };
+        if old_end < from {
+            break;
+        }
+        twice |= start < to && old_end > from;
+        before += old_end - start;
+        end = end.max(old_end);
+        // Earlier runs have a gap before this one, so this is the
+        // leftmost join and its key stays in place.
+        if start <= from {
+            landed.insert(start, end);
+            return (end - start - before, twice);
+        }
+        if suffix {
+            landed.pop_last();
+        } else {
+            landed.remove(&start);
+        }
     }
-    landed.insert(start, end);
-    (end - start - before, twice)
+    landed.insert(from, end);
+    (end - from - before, twice)
+}
+
+#[test]
+fn split_reads_bridge_gaps_without_counting_touches_as_overlaps() {
+    let mut ranges = BTreeMap::new();
+    assert_eq!(cover(&mut ranges, 96, 128), (32, false));
+    assert_eq!(cover(&mut ranges, 32, 64), (32, false));
+    assert_eq!(cover(&mut ranges, 64, 96), (32, false));
+    assert_eq!(ranges, BTreeMap::from([(32, 128)]));
+    assert_eq!(cover(&mut ranges, 48, 80), (0, true));
+    assert_eq!(cover(&mut ranges, 0, 16), (16, false));
+    assert_eq!(cover(&mut ranges, 8, 48), (16, true));
+    assert_eq!(ranges, BTreeMap::from([(0, 128)]));
+
+    // A later run must survive a join in the middle.
+    assert_eq!(cover(&mut ranges, 192, 224), (32, false));
+    assert_eq!(cover(&mut ranges, 144, 160), (16, false));
+    assert_eq!(cover(&mut ranges, 128, 152), (16, true));
+    assert_eq!(ranges, BTreeMap::from([(0, 160), (192, 224)]));
 }
 
 /// A storage request into `into` ended, `ok` or failed (`larp_hle`
@@ -1591,7 +1718,7 @@ pub(crate) fn prepare_burst(ops: &[Op]) {
     // failed thread start, normal inline resolution covers the remainder.
     static HELPERS: OnceLock<Vec<Ahead<Vec<Arc<Hosted>>>>> = OnceLock::new();
     let helpers = HELPERS.get_or_init(|| {
-        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let cpus = larp_core::processors().map_or(1, |n| n.get());
         (0..burst_workers(cpus))
             .filter_map(|_| Ahead::start("larp-mips-burst", 1, |batch: Vec<Arc<Hosted>>| {
                 for h in batch {
@@ -1741,8 +1868,26 @@ struct WorkQueue<T> {
 }
 
 struct QueueState<T> {
-    jobs: VecDeque<(T, crate::list::DetileQueued)>,
+    jobs: VecDeque<(T, QueuePressure)>,
     closed: bool,
+}
+
+enum QueuePressure {
+    Local { _marker: crate::list::DetileQueued },
+    Loaded(Arc<LoadedJob>),
+}
+
+impl Drop for QueuePressure {
+    fn drop(&mut self) {
+        // A worker pop or queue destruction may beat the first claim.
+        // Leave the snapshot available to its owner in either case.
+        if let Self::Loaded(job) = self
+            && !job.landing.claimed.load(Relaxed)
+            && let Some((_, marker)) = job.cell.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        {
+            marker.take();
+        }
+    }
 }
 
 impl<T> WorkQueue<T> {
@@ -1757,14 +1902,27 @@ impl<T> WorkQueue<T> {
     // Producers may hold the handle lock. Never wait for capacity: return
     // the job so mandatory work can run inline after that lock is released.
     fn try_push(&self, job: T) -> Result<(), (Given, T)> {
+        self.try_push_reclaiming(job, |_| false, |_| QueuePressure::Local { _marker: crate::list::DetileQueued::new() })
+    }
+
+    fn try_push_reclaiming(
+        &self,
+        job: T,
+        stale: impl Fn(&T) -> bool,
+        mark: impl FnOnce(&T) -> QueuePressure,
+    ) -> Result<(), (Given, T)> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed {
             return Err((Given::Stopped, job));
         }
         if state.jobs.len() >= self.capacity {
-            return Err((Given::Full, job));
+            state.jobs.retain(|(queued, _)| !stale(queued));
+            if state.jobs.len() >= self.capacity {
+                return Err((Given::Full, job));
+            }
         }
-        state.jobs.push_back((job, crate::list::DetileQueued::new()));
+        let marker = mark(&job);
+        state.jobs.push_back((job, marker));
         drop(state);
         self.ready.notify_one();
         Ok(())
@@ -1797,7 +1955,7 @@ impl<T> Drop for Workers<T> {
 
 impl<T: Send + 'static> Workers<T> {
     fn start(name: &'static str, capacity: usize, work: fn(T)) -> Option<Self> {
-        let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let logical = larp_core::processors().map_or(1, |n| n.get());
         let queue = Arc::new(WorkQueue::new(capacity));
         let mut started = false;
         for i in 0..pool_workers(logical) {
@@ -2618,9 +2776,10 @@ fn complete(
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    crate::texevents::handle_shows(handle, r.key, first, shape, hosted.clone());
+    let loaded = r.loaded.is_some();
+    crate::texevents::handle_shows(handle, r.key, first, shape, hosted.clone(), loaded);
     queued.ops.append(&mut ops);
-    queued.show(handle, hosted, r.loaded.is_some());
+    queued.show(handle, hosted, loaded);
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -2696,10 +2855,10 @@ struct Store {
 fn dropped_mips_share_only_matching_retirement_points() {
     let mut store = Store::default();
     for _ in 0..1024 {
-        store.note_drop(7, 10, 64);
+        Store::note_drop(&mut store.going, 7, 10, 64);
     }
-    store.note_drop(8, 10, 32);
-    store.note_drop(8, 11, 16);
+    Store::note_drop(&mut store.going, 8, 10, 32);
+    Store::note_drop(&mut store.going, 8, 11, 16);
     assert_eq!(store.going.len(), 3);
     for (finished, frame, expected) in [(6, 14, 65584), (7, 13, 48), (8, 13, 16), (8, 14, 0)] {
         let pending: u64 = store.going.iter()
@@ -2711,15 +2870,15 @@ fn dropped_mips_share_only_matching_retirement_points() {
 
 impl Store {
     // trim only needs the total bytes for each retirement point.
-    fn note_drop(&mut self, started: u64, frame: u64, bytes: u64) {
-        if let Some((last, at, total)) = self.going.back_mut()
+    fn note_drop(going: &mut VecDeque<(u64, u64, u64)>, started: u64, frame: u64, bytes: u64) {
+        if let Some((last, at, total)) = going.back_mut()
             && *last == started && *at == frame
             && let Some(sum) = total.checked_add(bytes)
         {
             *total = sum;
             return;
         }
-        self.going.push_back((started, frame, bytes));
+        going.push_back((started, frame, bytes));
     }
 
     /// The texture of `name` for a change of a handle of description `key`
@@ -2790,7 +2949,7 @@ impl Store {
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
-        self.trim();
+        self.trim(crate::frame::current(), crate::cardmem::sample_id(), drop);
     }
 
     /// Drops kept textures, least recently kept first, until the host
@@ -2800,11 +2959,11 @@ impl Store {
     /// is kept. The limit holds until the frame or the shared card sample
     /// changes. It is enforced at every keep because a frame can release
     /// tens of textures.
-    fn trim(&mut self) {
+    fn trim(&mut self, frame: u64, sample: u64, retire: impl FnMut(Arc<Hosted>)) {
         if self.kept.is_empty() {
             return;
         }
-        self.trim_at(crate::frame::current(), crate::cardmem::sample_id(), crate::cardmem::sampled_figures);
+        self.trim_at(frame, sample, retire, crate::cardmem::sampled_figures);
     }
 
     /// [`Store::trim`] at `frame`, with `sample` the shared look's id now.
@@ -2814,10 +2973,11 @@ impl Store {
         &mut self,
         frame: u64,
         sample: u64,
+        retire: impl FnMut(Arc<Hosted>),
         read: impl FnOnce() -> (u64, Option<crate::cardmem::Figures>),
     ) {
         if self.looked == Some((frame, sample)) {
-            self.trim_to_limit(frame);
+            self.trim_to_limit(frame, 0, retire);
             return;
         }
         let (sample, figures) = read();
@@ -2827,78 +2987,78 @@ impl Store {
         let Some((limit, asked)) = kept_budget(figures, kept_cap()) else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
-            self.trim_to_limit(frame);
+            self.trim_to_limit(frame, 0, retire);
             return;
         };
         self.limit = limit;
-        self.trim_to_limit(frame);
+        self.trim_for_budget(frame, asked, retire, kept_holes);
+    }
+
+    fn trim_for_budget(
+        &mut self,
+        frame: u64,
+        asked: u64,
+        retire: impl FnMut(Arc<Hosted>),
+        holes: impl FnOnce() -> Option<u64>,
+    ) {
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        if going >= asked || self.kept.is_empty() {
-            return;
-        }
-        static CREDIT: OnceLock<Option<String>> = OnceLock::new();
-        let setting = CREDIT.get_or_init(|| std::env::var("LARP_KEPT_HOLES_CREDIT").ok());
-        let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
-        let holes = if credits_holes(dedicated, setting.as_deref()) {
-            let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-            heaps.saturating_sub(taken)
+        let excess = self.kept_bytes.saturating_sub(self.limit);
+        // A cap eviction can free its heap space immediately. Sample holes
+        // before dropping anything, then credit each eviction just once.
+        let short = if self.limit != 0 && !self.kept.is_empty() && asked.saturating_sub(going) > excess {
+            holes().map_or(0, |free| kept_deficit(asked, going, free))
         } else {
             0
         };
-        let mut short = kept_deficit(asked, going, holes);
-        while short > 0 {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+        self.trim_to_limit(frame, short, retire);
+    }
+
+    fn trim_to_limit(&mut self, frame: u64, mut short: u64, mut retire: impl FnMut(Arc<Hosted>)) {
+        while self.limit == 0 || self.kept_bytes > self.limit || short > 0 {
+            let Some((bytes, hosted)) = self.take_oldest(frame) else { break };
+            retire(hosted);
             short = short.saturating_sub(bytes);
         }
     }
 
-    fn trim_to_limit(&mut self, frame: u64) {
-        while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
-                break;
+    /// Detach matching kept textures in eviction order. The caller holds
+    /// their references until it has released the handles lock.
+    /// (LarpCity PR #5691: heap compaction.)
+    fn take_where(&mut self, frame: u64, which: impl Fn(&Stored) -> bool) -> Vec<Arc<Hosted>> {
+        let mut removed = Vec::new();
+        self.kept.retain(|_, name| {
+            let std::collections::hash_map::Entry::Occupied(entry) = self.by_name.entry(*name) else {
+                return true;
+            };
+            if !which(entry.get()) {
+                return true;
             }
-        }
+            let s = entry.remove();
+            Self::account_drop(&mut self.kept_bytes, &mut self.going, frame, s.bytes);
+            removed.push(s.hosted);
+            false
+        });
+        removed
     }
 
     /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept.
-    /// The kept textures `which` picks leave the store (counted, as
-    /// [`Store::drop_oldest`]'s): how many.
-    /// (LarpCity PR #5691: heap compaction.)
-    fn drop_where(&mut self, frame: u64, which: impl Fn(&Stored) -> bool) -> u64 {
-        let picked: Vec<u64> = self
-            .kept
-            .iter()
-            .filter(|(_, name)| self.by_name.get(name).is_some_and(&which))
-            .map(|(&since, _)| since)
-            .collect();
-        let mut dropped = 0;
-        for since in picked {
-            if let Some(name) = self.kept.remove(&since) {
-                self.drop_named(frame, name);
-                dropped += 1;
-            }
-        }
-        dropped
-    }
-
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+    /// bytes and the reference to retire.
+    fn take_oldest(&mut self, frame: u64) -> Option<(u64, Arc<Hosted>)> {
         let (_, name) = self.kept.pop_first()?;
-        self.drop_named(frame, name)
+        let s = self.by_name.remove(&name)?;
+        Self::account_drop(&mut self.kept_bytes, &mut self.going, frame, s.bytes);
+        Some((s.bytes, s.hosted))
     }
 
-    /// Kept texture `name`, out of [`Store::kept`] already, leaves the store
-    /// (counted): its bytes.
+    /// Account for one texture while walking the kept list in place.
     /// (LarpCity PR #5691: heap compaction.)
-    fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
-        let s = self.by_name.remove(&name)?;
-        self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.note_drop(crate::host::started(), frame, s.bytes);
+    fn account_drop(kept_bytes: &mut u64, going: &mut VecDeque<(u64, u64, u64)>, frame: u64, bytes: u64) {
+        *kept_bytes = kept_bytes.saturating_sub(bytes);
+        Self::note_drop(going, crate::host::started(), frame, bytes);
         add(DROPPED, 1);
-        add(DROPPED_BYTES, s.bytes);
+        add(DROPPED_BYTES, bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
-        Some(s.bytes)
+        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, bytes);
     }
 }
 
@@ -2912,6 +3072,17 @@ fn credits_holes(_dedicated: u64, setting: Option<&str>) -> bool {
         Some("0") => false,
         _ => true,
     }
+}
+
+fn kept_holes() -> Option<u64> {
+    static CREDIT: OnceLock<Option<String>> = OnceLock::new();
+    let setting = CREDIT.get_or_init(|| std::env::var("LARP_KEPT_HOLES_CREDIT").ok());
+    let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
+    if !credits_holes(dedicated, setting.as_deref()) {
+        return Some(0);
+    }
+    let [heaps, taken] = crate::texheap::bytes()?;
+    Some(heaps.saturating_sub(taken))
 }
 
 fn kept_deficit(asked: u64, going: u64, holes: u64) -> u64 {
@@ -2969,6 +3140,29 @@ pub(crate) fn submission() {
 
 mod maintenance;
 
+/// A last Hosted reference can enter driver retirement. Both maintenance
+/// paths finish their accounting under the handles lock, then drop the
+/// references before compaction. Ordinary releases still retire in place.
+fn trim_locked(mips: &RwLock<Option<Mips>>, guard: std::sync::RwLockWriteGuard<'_, Option<Mips>>) {
+    drop(take_trimmed(mips, guard, crate::frame::current(), crate::cardmem::sample_id()));
+}
+
+fn take_trimmed(
+    mips: &RwLock<Option<Mips>>,
+    mut guard: std::sync::RwLockWriteGuard<'_, Option<Mips>>,
+    frame: u64,
+    sample: u64,
+) -> smallvec::SmallVec<[Arc<Hosted>; 32]> {
+    let mut removed = smallvec::SmallVec::new();
+    if let Some(m) = guard.as_mut() {
+        m.store.trim(frame, sample, |hosted| removed.push(hosted));
+        if std::ptr::eq(mips, &MIPS) {
+            sync_kept_bytes(m);
+        }
+    }
+    removed
+}
+
 /// Never queue the submission behind a storage worker just to trim the
 /// cache (the contention described in MrHumanRebel's VODKA #947). A split
 /// submission can retry this frame. Store::release still enforces the cap
@@ -2977,7 +3171,7 @@ fn try_trim(mips: &RwLock<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
     if last.load(Relaxed) == frame {
         return false;
     }
-    let mut guard = match mips.try_write() {
+    let guard = match mips.try_write() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return false,
@@ -2985,12 +3179,7 @@ fn try_trim(mips: &RwLock<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
     if last.swap(frame, Relaxed) == frame {
         return false;
     }
-    if let Some(m) = guard.as_mut() {
-        m.store.trim();
-        if std::ptr::eq(mips, &MIPS) {
-            sync_kept_bytes(m);
-        }
-    }
+    trim_locked(mips, guard);
     true
 }
 
@@ -3107,7 +3296,7 @@ unsafe extern "C" {
     fn larp_d3d12ma_last_refusal() -> u32;
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 struct Pressure {
     level: u32,
     over_target: bool,
@@ -3297,11 +3486,11 @@ impl<T, U> Readback<T, U> {
         Ok(self)
     }
 
-    fn submitted(&mut self, shown: &Arc<T>) {
+    fn submitted(&mut self, shown: Arc<T>) {
         match self {
             Self::Unavailable => {}
-            Self::Upload(_, partial) => *self = Self::Card(shown.clone(), partial.take()),
-            Self::Card(source, _) => *source = shown.clone(),
+            Self::Upload(_, partial) => *self = Self::Card(shown, partial.take()),
+            Self::Card(source, _) => *source = shown,
         }
     }
 
@@ -3323,6 +3512,7 @@ struct Landing {
     done: Mutex<bool>,
     woke: Condvar,
     needed: AtomicBool,
+    claimed: AtomicBool,
     #[cfg(test)]
     waited: AtomicBool,
 }
@@ -3489,12 +3679,12 @@ fn insert_loaded(m: &mut Mips, r: Record, detile: Option<LoadedDetile>, upload: 
     let Some((_, shape, hosted)) = &r.shown else { return (handle, None) };
     if let Some(detile) = detile {
         let job = LoadedJob::register(handle, detile);
-        crate::texevents::handle_shows(handle, r.key, 0, shape.clone(), hosted.clone());
+        crate::texevents::handle_shows(handle, r.key, 0, shape.clone(), hosted.clone(), true);
         return (handle, Some(job));
     } else if let Some(upload) = upload {
         // The entry and the inline detile's ops publish together.
         let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-        crate::texevents::handle_shows(handle, r.key, 0, shape.clone(), hosted.clone());
+        crate::texevents::handle_shows(handle, r.key, 0, shape.clone(), hosted.clone(), true);
         queued.ops.push(upload);
         queued.show(handle, hosted.clone(), true);
     } else {
@@ -3554,7 +3744,9 @@ struct LoadedDetile {
 
 struct LoadedJob {
     handle: u64,
-    cell: Mutex<Option<LoadedDetile>>,
+    // A loaded snapshot can leave the queue through the drain or release.
+    // Its pressure marker follows the snapshot until the first claim.
+    cell: Mutex<Option<(LoadedDetile, Option<crate::list::DetileQueued>)>>,
     landing: Arc<Landing>,
 }
 
@@ -3571,14 +3763,19 @@ impl LoadedJob {
     // owns the Arc (even while claimed), so its address cannot be reused.
     fn register(handle: u64, detile: LoadedDetile) -> Arc<Self> {
         let hosted = detile.hosted.clone();
-        let job = Arc::new(Self { handle, landing: detile.landing.clone(), cell: Mutex::new(Some(detile)) });
+        let job = Arc::new(Self { handle, landing: detile.landing.clone(), cell: Mutex::new(Some((detile, None))) });
         PENDING_LOADED.lock().unwrap_or_else(|e| e.into_inner()).insert(Arc::as_ptr(&hosted) as usize, job.clone());
         hosted.set_unlanded(true);
         job
     }
 
     fn claim(&self) -> Option<LoadedDetile> {
-        self.cell.lock().unwrap_or_else(|e| e.into_inner()).take()
+        let (detile, marker) = self.cell.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        drop(marker);
+        // The cell decides ownership. The queue only needs to know
+        // that it can never hand this snapshot to another worker.
+        self.landing.claimed.store(true, Relaxed);
+        Some(detile)
     }
 
     fn run(&self) {
@@ -3629,13 +3826,44 @@ pub(crate) fn land_needed() {
         NEEDED_ANY.store(false, Release);
         std::mem::take(&mut *jobs)
     };
-    for job in jobs {
-        // Leave unclaimed jobs on the worker queue once the budget is spent.
+    land_jobs(jobs, deadline);
+}
+
+fn land_jobs(mut jobs: Vec<Arc<LoadedJob>>, deadline: Instant) {
+    // A worker can already own the first snapshot. Use its remaining time
+    // to land independent textures before waiting on any of the workers.
+    // Reuse the queue in order and leave unclaimed jobs alone after expiry.
+    jobs.retain(|job| {
         if Instant::now() < deadline && let Some(detile) = job.claim() {
             run_loaded_detile(job.handle, detile);
-        } else if !job.landing.wait_timeout(deadline.saturating_duration_since(Instant::now())) {
+            false
+        } else {
+            true
+        }
+    });
+    for job in jobs {
+        if !job.landing.wait_timeout(deadline.saturating_duration_since(Instant::now())) {
             LAND_TIMEOUTS.fetch_add(1, Relaxed);
         }
+    }
+}
+
+impl WorkQueue<Arc<LoadedJob>> {
+    fn try_push_loaded(&self, job: Arc<LoadedJob>) -> Result<(), (Given, Arc<LoadedJob>)> {
+        // The drain or handle release can take a detile before its
+        // queue entry reaches a worker. Only sweep a full queue.
+        self.try_push_reclaiming(
+            job,
+            |queued| queued.landing.claimed.load(Relaxed),
+            |job| {
+                // Install only on acceptance. A drain may have claimed the
+                // snapshot before the producer even reached the queue.
+                if let Some((_, marker)) = job.cell.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    *marker = Some(crate::list::DetileQueued::new());
+                }
+                QueuePressure::Loaded(job.clone())
+            },
+        )
     }
 }
 
@@ -3647,7 +3875,7 @@ fn send_loaded_detile(job: Arc<LoadedJob>) -> Result<(), Arc<LoadedJob>> {
         Workers::start("larp-detile", EARLY_MOST as usize, |job: Arc<LoadedJob>| job.run())
     });
     match workers {
-        Some(workers) => workers.queue.try_push(job).map_err(|(_, job)| job),
+        Some(workers) => workers.queue.try_push_loaded(job).map_err(|(_, job)| job),
         None => Err(job),
     }
 }
@@ -3972,18 +4200,19 @@ fn drain_sent(m: &mut Mips) {
     if start == end {
         return;
     }
-    let ready = {
+    {
         let mut q = OPS.lock().unwrap_or_else(|e| e.into_inner());
         let n = q.loaded.partition_point(|&(serial, ..)| serial <= end);
-        q.loaded.drain(..n).collect::<Vec<_>>()
-    };
-    for (_, handle, hosted) in ready {
-        if let Ok(r) = record(m, handle)
+        m.submitted.extend(q.loaded.drain(..n).map(|(_, handle, hosted)| (handle, hosted)));
+    }
+    for (handle, hosted) in m.submitted.drain(..) {
+        if let Ok(r) = record_in(&mut m.slots, handle)
             && let Some(l) = r.loaded.as_mut()
         {
-            l.readback.submitted(&hosted);
+            l.readback.submitted(hosted);
         }
     }
+    m.submitted.reuse();
     APPLIED.store(end, Relaxed);
 }
 
@@ -4000,8 +4229,8 @@ fn try_drain_sent() -> bool {
 /// Publish only after ExecuteCommandLists. There is no per-submit backlog:
 /// the atomic prefix covers all earlier batches, and the worker needs at
 /// most one outstanding wake, including behind a raw maintenance lock.
-pub(crate) fn sent(handles: &[u64]) {
-    if handles.is_empty() {
+pub(crate) fn sent(has_shows: bool) {
+    if !has_shows {
         return;
     }
     let end = TAKEN.load(Relaxed);
@@ -4678,16 +4907,25 @@ mod read_tests;
 mod volume_tests;
 
 #[cfg(test)]
+pub(crate) use loaded_tests::buffer as test_buffer;
+
+#[cfg(test)]
 mod loaded_tests {
     use super::*;
 
     // These tests exercise the actual drain and its shared OPS queue.
     static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        // Let each test report its own failure if a previous test panicked.
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     const KEY: [u32; 14] = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
 
     // An inert, immortal COM buffer. Only AddRef and Release are used: no
     // device, driver, allocator or GPU is involved in testing Op::Upload.
-    fn buffer() -> ID3D12Resource {
+    pub(crate) fn buffer() -> ID3D12Resource {
         use std::ffi::c_void;
         use windows::core::{GUID, HRESULT, IUnknown_Vtbl, Interface, PCWSTR};
         type Ptr = *mut c_void;
@@ -4777,7 +5015,7 @@ mod loaded_tests {
         assert!(matches!(take().as_slice(),
             [Op::Upload { into, .. }, Op::Shows { handle: h, hosted }]
                 if *h == handle && Arc::ptr_eq(into, texture) && Arc::ptr_eq(hosted, texture)));
-        sent(&[handle]);
+        sent(true);
         field_names(handle, false);
     }
 
@@ -4792,8 +5030,25 @@ mod loaded_tests {
     }
 
     #[test]
+    fn empty_prelude_leaves_the_taken_upload_pending() {
+        let _serial = serial();
+        let (handle, hosted) = queued_upload();
+        sent(false);
+        with_mips(|m| {
+            assert!(!record(m, handle).unwrap().loaded.as_ref().unwrap().readback.on_card(&hosted));
+        });
+        sent(true);
+        with_mips(|m| {
+            assert!(record(m, handle).unwrap().loaded.as_ref().unwrap().readback.on_card(&hosted));
+            assert!(m.submitted.is_empty());
+            assert!(m.submitted.capacity() > 0);
+        });
+        field_names(handle, false);
+    }
+
+    #[test]
     fn sent_does_not_block_while_mips_write_lock_is_held() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         let (handle, first) = queued_upload();
         let next = Hosted::for_compaction_test(2);
         let last = Hosted::for_compaction_test(3);
@@ -4806,7 +5061,7 @@ mod loaded_tests {
         OPS.lock().unwrap().show(handle, next.clone(), true);
         let (done, returned) = mpsc::channel();
         let submit = std::thread::spawn(move || {
-            sent(&[handle]);
+            sent(true);
             done.send(()).unwrap();
         });
         // The timeout is a deadlock guard. Success requires completion
@@ -4823,10 +5078,10 @@ mod loaded_tests {
         assert_eq!(APPLIED.load(Relaxed), before + 1);
         assert!(record(m, handle).unwrap().loaded.as_ref().unwrap().readback.on_card(&first));
         assert_eq!(take().len(), 1);
-        sent(&[handle]);
+        sent(true);
         OPS.lock().unwrap().show(handle, last.clone(), true);
         assert_eq!(take().len(), 1);
-        sent(&[handle]);
+        sent(true);
         drop(guard);
         with_mips(|m| {
             assert_eq!(APPLIED.load(Relaxed), before + 3);
@@ -4837,7 +5092,7 @@ mod loaded_tests {
 
     #[test]
     fn release_cancels_only_its_own_in_flight_exchange() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         let (old, _) = queued_upload();
         field_names(old, false);
         let (mut r, _, hosted) = fixture();
@@ -4845,12 +5100,12 @@ mod loaded_tests {
         r.loaded.as_mut().unwrap().readback = Readback::Card(initial.clone(), None);
         let handle = with_mips(|m| insert(m, r));
         OPS.lock().unwrap().show(handle, hosted.clone(), true);
-        sent(&[old]);
+        sent(true);
         with_mips(|m| {
             assert!(record(m, handle).unwrap().loaded.as_ref().unwrap().readback.on_card(&initial));
         });
         assert_eq!(take().len(), 1);
-        sent(&[handle]);
+        sent(true);
         with_mips(|m| {
             assert!(record(m, handle).unwrap().loaded.as_ref().unwrap().readback.on_card(&hosted));
         });
@@ -4860,7 +5115,7 @@ mod loaded_tests {
 
     #[test]
     fn sent_drain_race_never_strands_notification() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         let (handle, first) = queued_upload();
         let rounds = 512;
         std::thread::scope(|scope| {
@@ -4868,7 +5123,7 @@ mod loaded_tests {
             let (done, returned) = mpsc::channel();
             scope.spawn(move || {
                 while begin.recv().is_ok() {
-                    sent(&[handle]);
+                    sent(true);
                     done.send(()).unwrap();
                 }
             });
@@ -4917,7 +5172,7 @@ mod loaded_tests {
 
     #[test]
     fn needed_job_is_run_by_the_drain() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = serial();
         let (job, hosted) = pending(upload);
         needed(&hosted);
         needed(&hosted);
@@ -4930,8 +5185,107 @@ mod loaded_tests {
     }
 
     #[test]
+    fn pressure_ends_on_claim_before_the_worker_pops() {
+        let _guard = serial();
+        let q = WorkQueue::new(3);
+        let (a, ha) = pending(upload);
+        let (b, hb) = pending(upload);
+        let (c, hc) = pending(upload);
+        let count = crate::list::DetileQueued::pending_for_test;
+        let before = count();
+        assert!(q.try_push_loaded(a.clone()).is_ok());
+        assert!(q.try_push_loaded(b.clone()).is_ok());
+        let queued = count();
+        let detile = a.claim().unwrap();
+        let claimed = count();
+        field_names(b.handle, false);
+        assert_removed(&hb);
+        let released = count();
+        // The registry can expose a job before its producer enqueues it.
+        c.run();
+        assert_uploaded(c.handle, &hc);
+        assert!(q.try_push_loaded(c).is_ok());
+        let late = count();
+        run_loaded_detile(a.handle, detile);
+        assert_uploaded(a.handle, &ha);
+        q.close();
+        while let Some(job) = q.pop() {
+            job.run();
+        }
+        assert!(take().is_empty());
+        assert_eq!(queued, before.map(|n| n + 2));
+        assert_eq!(claimed, before.map(|n| n + 1));
+        assert_eq!((released, late, count()), (before, before, before));
+    }
+
+    #[test]
+    fn pop_and_queue_drop_release_pressure_without_claiming() {
+        let _guard = serial();
+        let q = WorkQueue::new(2);
+        let (a, ha) = pending(upload);
+        let (b, hb) = pending(upload);
+        let count = crate::list::DetileQueued::pending_for_test;
+        let before = count();
+        assert!(q.try_push_loaded(a.clone()).is_ok());
+        assert!(q.try_push_loaded(b.clone()).is_ok());
+        let first = q.pop().unwrap();
+        let popped = count();
+        drop(q);
+        let discarded = count();
+        first.run();
+        assert_uploaded(a.handle, &ha);
+        b.run();
+        assert_uploaded(b.handle, &hb);
+        assert_eq!(popped, before.map(|n| n + 1));
+        assert_eq!((discarded, count()), (before, before));
+    }
+
+    #[test]
+    fn full_detile_queue_reclaims_claimed_jobs_in_place() {
+        let _guard = serial();
+        let q = WorkQueue::new(4);
+        let (a, ha) = pending(upload);
+        let (b, hb) = pending(upload);
+        let (c, hc) = pending(upload);
+        let (d, hd) = pending(upload);
+        let (released, hr) = pending(upload);
+        for job in [&a, &b, &released, &c] {
+            assert!(q.try_push_loaded(job.clone()).is_ok());
+        }
+        let (why, returned) = q.try_push_loaded(d.clone()).unwrap_err();
+        assert_eq!(why, Given::Full);
+        assert!(Arc::ptr_eq(&returned, &d));
+
+        // The drain has claimed b but has not published it. Releasing
+        // another handle also takes its snapshot out of the queue.
+        let detile = b.claim().unwrap();
+        field_names(released.handle, false);
+        assert_removed(&hr);
+        if let Err((why, _)) = q.try_push_loaded(returned) {
+            // Leave no pending handles for the next drain test.
+            for job in [&a, &b, &c, &d] {
+                field_names(job.handle, false);
+            }
+            panic!("expected a reclaimed detile slot, got {why:?}");
+        }
+        assert!(hb.unlanded() && take().is_empty());
+        run_loaded_detile(b.handle, detile);
+        assert_uploaded(b.handle, &hb);
+        q.close();
+        for (expected, texture) in [(a, ha), (c, hc), (d, hd)] {
+            let job = q.pop().unwrap();
+            assert!(Arc::ptr_eq(&job, &expected));
+            job.run();
+            assert_uploaded(job.handle, &texture);
+        }
+        assert!(q.pop().is_none());
+        b.run();
+        assert!(take().is_empty());
+    }
+
+    #[test]
     fn claimed_job_bounds_the_drain() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = serial();
         let (job, hosted) = pending(upload);
         let (resume, hold) = mpsc::channel();
         let (claimed, ready) = mpsc::channel();
@@ -4957,7 +5311,7 @@ mod loaded_tests {
 
     #[test]
     fn claimed_jobs_share_one_drain_deadline() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = serial();
         let (first, a) = pending(upload);
         let (second, b) = pending(upload);
         let (queued, c) = pending(upload);
@@ -4972,20 +5326,34 @@ mod loaded_tests {
         // on the test thread, which may itself have been descheduled.
         assert!(first.landing.waited.load(Relaxed));
         assert!(!second.landing.waited.load(Relaxed));
-        assert_eq!(LAND_TIMEOUTS.load(Relaxed), before + 3);
-        assert!(queued.cell.lock().unwrap().is_some());
+        assert_eq!(LAND_TIMEOUTS.load(Relaxed), before + 2);
+        // The third job can land while both earlier jobs are claimed.
+        assert_uploaded(queued.handle, &c);
+        queued.run();
         assert!(take().is_empty());
         run_loaded_detile(first.handle, first_detile);
         assert_uploaded(first.handle, &a);
         run_loaded_detile(second.handle, second_detile);
         assert_uploaded(second.handle, &b);
+    }
+
+    #[test]
+    fn expired_drain_leaves_unclaimed_work_for_the_worker() {
+        let _guard = serial();
+        let (queued, hosted) = pending(upload);
+        let before = LAND_TIMEOUTS.load(Relaxed);
+        land_jobs(vec![queued.clone()], Instant::now());
+        assert_eq!(LAND_TIMEOUTS.load(Relaxed), before + 1);
+        assert!(!queued.landing.waited.load(Relaxed));
+        assert!(queued.cell.lock().unwrap().is_some());
+        assert!(take().is_empty());
         queued.run();
-        assert_uploaded(queued.handle, &c);
+        assert_uploaded(queued.handle, &hosted);
     }
 
     #[test]
     fn pending_cleanup_survives_unwind_and_checks_job_identity() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = serial();
         let (job, hosted) = pending(upload);
         let detile = job.claim().unwrap();
         assert!(remove_pending(&hosted, &Arc::new(Landing::default())).is_none());
@@ -5001,7 +5369,7 @@ mod loaded_tests {
 
     #[test]
     fn unused_job_is_not_forced() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = serial();
         let (job, hosted) = pending(upload);
         land_needed();
         assert!(take().is_empty() && hosted.unlanded());
@@ -5012,7 +5380,7 @@ mod loaded_tests {
 
     #[test]
     fn no_upload_is_never_ready() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = serial();
         let (job, hosted) = pending(|_| None);
         needed(&hosted);
         land_needed();
@@ -5030,7 +5398,7 @@ mod loaded_tests {
 
     #[test]
     fn released_handle_job_is_dropped() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = serial();
         for claimed in [false, true] {
             let (job, hosted) = pending(upload);
             needed(&hosted);
@@ -5096,7 +5464,7 @@ mod row_tests {
         assert!(matches!(readback.for_parts(&[piece(0)]), Err(0)));
         assert!(matches!(readback.for_parts(&[piece(1)]), Ok(Readback::Upload(..))));
         for texture in [Arc::new(1), Arc::new(2)] {
-            readback.submitted(&texture);
+            readback.submitted(texture.clone());
             assert!(matches!(readback.for_parts(&[piece(0)]), Err(0)));
             assert!(readback.for_parts(&[piece(1)]).unwrap().on_card(&texture));
         }
@@ -5117,12 +5485,12 @@ mod row_tests {
             assert!(matches!(source.for_parts(&[piece(1), piece(3)]), Err(3)));
         };
         check(&readback);
-        readback.submitted(&texture);
+        readback.submitted(texture.clone());
         check(&readback);
         desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         let mut volume = Readback::from_upload((), &[piece(0), piece(1)], &desc);
         assert!(matches!(volume, Readback::Upload(_, None)));
-        volume.submitted(&texture);
+        volume.submitted(texture);
         assert!(matches!(volume, Readback::Card(_, None)));
     }
 
@@ -5132,13 +5500,13 @@ mod row_tests {
         let replacement = Arc::new(2);
         let mut readback = Readback::from_upload((), &[piece(0)], &D3D12_RESOURCE_DESC::default());
         assert!(!readback.on_card(&old));
-        readback.submitted(&old);
+        readback.submitted(old.clone());
         // The handle now shows the replacement but the coalesced list is pending.
         assert!(!readback.on_card(&replacement));
         let Readback::Card(source, None) = &readback else { panic!("lost the original texture") };
         let reader = source.clone();
         assert!(Arc::ptr_eq(&reader, &old));
-        readback.submitted(&replacement);
+        readback.submitted(replacement.clone());
         assert!(readback.on_card(&replacement));
         assert!(!readback.on_card(&old));
         assert_eq!(Arc::strong_count(&old), 2, "only the in-flight reader retains the old texture");
@@ -5147,7 +5515,7 @@ mod row_tests {
     #[test]
     fn an_exchange_without_an_upload_cannot_publish_uninitialized_bytes() {
         let mut readback = Readback::from_upload((), &[], &D3D12_RESOURCE_DESC::default());
-        readback.submitted(&Arc::new(1));
+        readback.submitted(Arc::new(1));
         assert!(matches!(readback, Readback::Unavailable));
     }
 
@@ -5281,14 +5649,46 @@ mod kept_limit_tests {
         let bytes = 1 << 20;
         keep(&mut store, 1, bytes);
         store.limit = 2 * bytes;
-        store.trim_at(10, 1, || (1, Some(Figures { budget: 0, system: 0, used: 4 << 30 })));
+        store.trim_at(10, 1, drop, || (1, Some(Figures { budget: 0, system: 0, used: 4 << 30 })));
         assert_eq!(store.limit, 0);
         assert!(store.kept.is_empty() && store.by_name.is_empty());
         keep(&mut store, 2, bytes);
-        store.trim_at(10, 1, || panic!("must reuse this sample's zero limit"));
+        store.trim_at(10, 1, drop, || panic!("must reuse this sample's zero limit"));
         assert!(store.kept.is_empty() && store.by_name.is_empty());
         assert_eq!(store.kept_bytes, 0);
         assert_eq!(store.going.iter().map(|g| g.2).sum::<u64>(), 2 * bytes);
+    }
+
+    #[test]
+    fn a_cap_eviction_cannot_supply_the_same_space_twice() {
+        let unit = 16 << 20;
+        for (existing, expected) in [(0, 1), (unit, 2)] {
+            let mut store = super::Store::default();
+            for tick in 1..=3 {
+                keep(&mut store, tick, unit);
+            }
+            let oldest = std::sync::Arc::downgrade(&store.by_name[&store.kept[&1]].hosted);
+            store.limit = 2 * unit;
+            // The heap keeps its other allocations. The oldest texture's
+            // space becomes a hole as soon as its last reference goes.
+            store.trim_for_budget(10, 2 * unit, drop, || {
+                Some(existing + if oldest.strong_count() == 0 { unit } else { 0 })
+            });
+            assert_eq!(store.kept_bytes, expected * unit);
+            assert_eq!(store.kept.keys().copied().collect::<Vec<_>>(), (4 - expected..=3).collect::<Vec<_>>());
+            assert_eq!(store.going.iter().map(|g| g.2).sum::<u64>(), (3 - expected) * unit);
+        }
+    }
+
+    #[test]
+    fn missing_heap_stats_still_enforce_the_kept_limit() {
+        let mut store = super::Store::default();
+        keep(&mut store, 1, 64);
+        keep(&mut store, 2, 64);
+        store.limit = 64;
+        store.trim_for_budget(10, 128, drop, || None);
+        assert_eq!(store.kept_bytes, 64);
+        assert!(store.kept.contains_key(&2));
     }
 
     #[test]
@@ -5298,20 +5698,20 @@ mod kept_limit_tests {
         let limit = |budget| kept_limit(card(budget).base_target(), kept_cap());
 
         // Reading the card can itself refresh the sample.
-        store.trim_at(10, 1, || (2, Some(card(16 << 30))));
+        store.trim_at(10, 1, drop, || (2, Some(card(16 << 30))));
         assert_eq!(store.looked, Some((10, 2)));
         assert_eq!(store.limit, limit(16 << 30));
-        store.trim_at(10, 2, || panic!("the same sample should reuse the limit"));
-        store.trim_at(10, 3, || (3, Some(card(3 << 30))));
+        store.trim_at(10, 2, drop, || panic!("the same sample should reuse the limit"));
+        store.trim_at(10, 3, drop, || (3, Some(card(3 << 30))));
         assert_eq!(store.looked, Some((10, 3)));
         assert_eq!(store.limit, limit(3 << 30));
         // A zero budget and a recovery, still in the same frame.
-        store.trim_at(10, 4, || (4, Some(card(0))));
+        store.trim_at(10, 4, drop, || (4, Some(card(0))));
         assert_eq!(store.limit, 0);
-        store.trim_at(10, 5, || (5, Some(card(16 << 30))));
+        store.trim_at(10, 5, drop, || (5, Some(card(16 << 30))));
         assert_eq!(store.limit, limit(16 << 30));
         // A new frame looks again even with the sample unchanged.
-        store.trim_at(11, 5, || (6, Some(card(3 << 30))));
+        store.trim_at(11, 5, drop, || (6, Some(card(3 << 30))));
         assert_eq!(store.looked, Some((11, 6)));
         assert_eq!(store.limit, limit(3 << 30));
     }
@@ -5324,14 +5724,38 @@ mod kept_limit_tests {
             keep(&mut store, 1, bytes);
             store.looked = Some((10, 1));
             store.limit = 2 * bytes;
-            store.trim_at(10, 1, || panic!("sample unchanged"));
+            store.trim_at(10, 1, drop, || panic!("sample unchanged"));
             assert_eq!(store.kept_bytes, bytes);
-            store.trim_at(10, 2, || (2, lost));
+            store.trim_at(10, 2, drop, || (2, lost));
             assert_eq!(store.limit, 0);
             assert!(store.kept.is_empty() && store.by_name.is_empty());
             assert_eq!(store.kept_bytes, 0);
             assert_eq!(store.going.back().unwrap().2, bytes);
         }
+    }
+
+    #[test]
+    fn scheduled_trim_detaches_in_order_before_retiring_textures() {
+        let mut m = Mips::default();
+        for tick in 1..=36 {
+            keep(&mut m.store, tick, 64);
+        }
+        let oldest = std::sync::Arc::downgrade(&m.store.by_name[&m.store.kept[&1]].hosted);
+        m.store.limit = 128;
+        m.store.looked = Some((10, 1));
+        let lock = RwLock::new(Some(m));
+        let removed = super::take_trimmed(&lock, lock.write().unwrap(), 10, 1);
+
+        let guard = lock.try_read().expect("storage can read before retirement");
+        let store = &guard.as_ref().unwrap().store;
+        assert_eq!(store.kept_bytes, 128);
+        assert_eq!(store.kept.keys().copied().collect::<Vec<_>>(), [35, 36]);
+        assert_eq!(store.going.iter().map(|g| g.2).sum::<u64>(), 2176);
+        assert_eq!(removed.len(), 34);
+        assert_eq!(oldest.as_ptr(), std::sync::Arc::as_ptr(&removed[0]));
+        drop(guard);
+        drop(removed);
+        assert!(oldest.upgrade().is_none());
     }
 
     #[test]
@@ -5458,8 +5882,14 @@ mod read_pool_tests {
         assert_eq!(class_of(4096), Some((0, 4096)));
         assert_eq!(class_of(4097), Some((1, 8192)));
         assert_eq!(class_of(3 << 20), Some((10, 4 << 20)));
-        assert_eq!(class_of(1 << (12 + POOL_CLASSES - 1)), Some((POOL_CLASSES - 1, 1 << (12 + POOL_CLASSES - 1))));
-        assert_eq!(class_of((1 << (12 + POOL_CLASSES - 1)) + 1), None);
+        assert_eq!(class_of(POOL_BYTES), Some((POOL_CLASSES - 1, POOL_BYTES)));
+    }
+
+    #[test]
+    fn reads_beyond_the_pool_budget_skip_size_class_rounding() {
+        for len in [POOL_BYTES + 1, POOL_BYTES + 4096, 2 * POOL_BYTES, usize::MAX] {
+            assert_eq!(class_of(len), None);
+        }
     }
 
     #[test]
@@ -5481,6 +5911,116 @@ mod read_pool_tests {
         assert!(pool.give(15, big, 0x20_0000));
         assert!(!pool.give(0, 4096, 0x3000));
         assert_eq!(pool.bytes, POOL_BYTES);
+    }
+
+    #[test]
+    fn pressure_keeps_checked_out_and_recently_reused_blocks() {
+        let pool = std::sync::Mutex::new(Pool::new());
+        let (class, cap) = class_of(8192).unwrap();
+        for at in 1..=4 {
+            assert!(pool.lock().unwrap().give(class, cap, at));
+        }
+        super::trim_read_pool_in(&pool, |_, _| panic!("first sample"));
+        {
+            let mut p = pool.lock().unwrap();
+            assert_eq!(p.take(class, cap), Some(4));
+            assert_eq!(p.take(class, cap), Some(3));
+            assert!(p.give(class, cap, 3));
+            assert!(p.give(class, cap, 5));
+            super::trim_read_pool_in(&pool, |_, _| panic!("pool busy"));
+        }
+        for _ in 0..2 {
+            super::trim_read_pool_in(&pool, |_, _| panic!("too early"));
+        }
+        let mut released = Vec::new();
+        super::trim_read_pool_in(&pool, |at, size| {
+            assert_eq!(pool.try_lock().unwrap().bytes, 2 * cap);
+            released.push((at, size));
+        });
+        assert_eq!(released, [(1, cap), (2, cap)]);
+        let mut p = pool.lock().unwrap();
+        assert_eq!(p.take(class, cap), Some(5));
+        assert_eq!(p.take(class, cap), Some(3));
+        assert_eq!(p.bytes, 0);
+    }
+
+    #[test]
+    fn pressure_retires_the_old_prefix_after_the_free_list_wraps() {
+        let mut pool = Pool::new();
+        for at in 1..=128 {
+            assert!(pool.give(0, 4096, at));
+        }
+        let mut retired = [0; 64];
+        for _ in 0..3 {
+            assert_eq!(pool.retire_idle(&mut retired), None);
+        }
+        for batch in 0..5 {
+            assert_eq!(pool.retire_idle(&mut retired), Some((64, 4096)));
+            let start = batch * 64 + 1;
+            assert_eq!(retired, std::array::from_fn(|i| start + i));
+            for at in start + 128..start + 192 {
+                assert!(pool.give(0, 4096, at));
+            }
+            assert_eq!(pool.take(0, 4096), Some(start + 191));
+            assert!(pool.give(0, 4096, start + 191));
+            assert_eq!(pool.bytes, 128 * 4096);
+            if batch % 2 == 1 {
+                for _ in 0..4 {
+                    assert_eq!(pool.retire_idle(&mut retired), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pressure_keeps_a_burst_that_recurs_every_third_tick() {
+        let pool = std::sync::Mutex::new(Pool::new());
+        assert!(pool.lock().unwrap().give(0, 4096, 1));
+        for tick in 1..=12 {
+            if tick % 3 == 0 {
+                let mut p = pool.lock().unwrap();
+                assert_eq!(p.take(0, 4096), Some(1));
+                assert!(p.give(0, 4096, 1));
+            }
+            super::trim_read_pool_in(&pool, |_, _| panic!("reused block"));
+        }
+    }
+
+    #[test]
+    fn pressure_bounds_frees_and_reopens_space_for_other_classes() {
+        let pool = std::sync::Mutex::new(Pool::new());
+        let mut p = pool.lock().unwrap();
+        for at in 1..=128 {
+            assert!(p.give(0, 4096, at));
+        }
+        for at in 513..=516 {
+            assert!(p.give(11, 8 << 20, at));
+        }
+        assert!(p.give(14, 64 << 20, 517));
+        assert!(!p.give(13, 32 << 20, 518));
+        drop(p);
+
+        for (blocks, cap) in [
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (1, 64 << 20),
+            (2, 8 << 20),
+            (2, 8 << 20),
+            (64, 4096),
+            (64, 4096),
+            (0, 0),
+        ] {
+            let mut count = 0;
+            super::trim_read_pool_in(&pool, |_, size| {
+                assert_eq!(size, cap);
+                count += 1;
+            });
+            assert_eq!(count, blocks);
+        }
+        let mut p = pool.lock().unwrap();
+        assert_eq!(p.bytes, 0);
+        assert!(p.give(13, 32 << 20, 518));
     }
 
     /// A buffer's bytes outlive the map's reference while a request holds

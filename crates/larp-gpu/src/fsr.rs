@@ -184,6 +184,30 @@ impl Drop for Runtime {
 /// The FSR side of a context the title made: the runtime's, if it made one.
 pub(crate) struct Context {
     runtime: Option<Arc<Runtime>>,
+    /// A reset the title asked that no dispatch has recorded yet ([`Context::reset_for`]).
+    pending_reset: AtomicBool,
+}
+
+impl Context {
+    fn new(runtime: Option<Arc<Runtime>>) -> Context {
+        Context { runtime, pending_reset: AtomicBool::new(false) }
+    }
+
+    /// The reset a dispatch records: the title's, or one it asked before
+    /// that no dispatch has recorded yet. A dispatch that records nothing or
+    /// fails keeps it for the next, which would otherwise blend the history
+    /// from before the cut.
+    fn reset_for(&self, asked: bool) -> bool {
+        if asked {
+            self.pending_reset.store(true, Relaxed);
+        }
+        self.pending_reset.load(Relaxed)
+    }
+
+    /// A dispatch was recorded: the reset it carried is done.
+    fn recorded(&self) {
+        self.pending_reset.store(false, Relaxed);
+    }
 }
 
 /// Since the start: contexts made and destroyed, and refused.
@@ -250,7 +274,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
             "FSR: the title's upscaler context was not made: {why}; its dispatches record nothing and the output keeps \
              what it had"
         );
-        (Context { runtime: None }, if result == ffx::OK { ffx::ERROR } else { result })
+        (Context::new(None), if result == ffx::OK { ffx::ERROR } else { result })
     };
     let Some(api) = ffx::api() else { return refused("no FidelityFX runtime", ffx::ERROR) };
     if ffx::device_removed() {
@@ -297,7 +321,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     );
     *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;
     let upscaler = Upscaler { handle: context, gap: false };
-    (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(upscaler) })) }, ffx::OK)
+    (Context::new(Some(Arc::new(Runtime { context: Mutex::new(upscaler) }))), ffx::OK)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -344,6 +368,7 @@ fn with_dispatch_resources<T, R>(
     resolve: impl FnMut(usize) -> Option<T>,
     tracked: impl Fn(usize) -> bool,
     mut transition: impl FnMut(usize, u32, u32),
+    flush: impl FnOnce(),
     record: impl FnOnce([Option<T>; 7], [u32; 7]) -> R,
 ) -> R {
     let host: [_; 7] = std::array::from_fn(resolve);
@@ -355,6 +380,9 @@ fn with_dispatch_resources<T, R>(
             stated[i] = need;
         }
     }
+    // `transition` may only queue its barrier on the list. The runtime records
+    // on the native list and cannot see a queued one.
+    flush();
     let result = record(host, stated);
     // Restore exactly the layouts we changed, even for a skipped or failed dispatch.
     for i in (0..7).rev() {
@@ -383,6 +411,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
+    let requested_reset = ctx.reset_for(title.reset != 0);
     let mut code = ffx::ERROR;
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
@@ -409,6 +438,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             },
             |i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some(),
             |i, from, to| crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to),
+            || list.flush_pending_barriers(),
             |host, stated| {
                 let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
                 if missing.is_empty() {
@@ -436,11 +466,18 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     d.sharpen = u8::from(sharpness > 0.0);
                     d.sharpness = sharpness;
                     let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
-                    let result = context.record(title.reset != 0, |handle, reset| {
+                    // A mark of its own, as DLSS and XeSS take: else the runtime's
+                    // passes are summed under the title's draw or dispatch ahead of
+                    // it (`LARP_CARD_TIMES`, the profiler's zones).
+                    crate::cardzones::own(list, "layer: upscaler (FSR)");
+                    let result = context.record(requested_reset, |handle, reset| {
                         d.reset = u8::from(reset);
                         // SAFETY: the runtime's context, an open host list and live host resources.
                         unsafe { (api.dispatch)(handle, &d.header) }
                     });
+                    if result.0 == ffx::OK {
+                        ctx.recorded();
+                    }
                     drop(context);
                     // Write the real UAV before with_dispatch_resources restores its layout.
                     if result.0 == ffx::OK && let Some((src, strength, mode)) = external {
@@ -547,6 +584,7 @@ mod dispatch_tests {
     #[test]
     fn both_mask_alias_copies_precede_transitions_and_failure_restores_in_reverse() {
         let events = RefCell::new(Vec::new());
+        let flushed = std::cell::Cell::new(0);
         let result = with_dispatch_resources(
             [UAV, READ, READ, READ, UAV, UAV, READ],
             |i| {
@@ -558,10 +596,13 @@ mod dispatch_tests {
             },
             |_| true,
             |i, from, to| events.borrow_mut().push((i, from, to)),
+            || flushed.set(events.borrow().len()),
             |host, stated| {
                 assert_eq!(host, std::array::from_fn(Some));
                 assert_eq!(stated, [READ, READ, READ, READ, READ, READ, UAV]);
                 assert_eq!(events.borrow().len(), 4);
+                // Every transition is on the native list before the runtime records.
+                assert_eq!(flushed.get(), 4);
                 ffx::ERROR
             },
         );
@@ -573,6 +614,17 @@ mod dispatch_tests {
         ]);
     }
 
+    // The runtime's passes need a card-times mark of their own, open before
+    // `ffxDispatch` records them.
+    #[test]
+    fn the_upscale_is_marked_right_before_the_runtime_records_it() {
+        let source = include_str!("fsr.rs").split("mod dispatch_tests").next().unwrap();
+        let mark = source.find("cardzones::own(list, \"layer: upscaler (FSR)\")").expect("no mark");
+        let dispatch = source.find("(api.dispatch)(handle").expect("no dispatch");
+        assert!(mark < dispatch);
+        assert!(source[..mark].contains("list.flush_pending_barriers()"));
+    }
+
     #[test]
     fn unresolved_optional_inputs_and_untracked_resources_are_never_moved() {
         let mut moved = Vec::new();
@@ -581,6 +633,7 @@ mod dispatch_tests {
             |i| (!matches!(i, 3 | 5)).then_some(i),
             |i| i != 4,
             |i, _, _| moved.push(i),
+            || {},
             |host, stated| {
                 assert_eq!(&host[3..6], &[None, Some(4), None]);
                 assert_eq!(&stated[3..6], &[UAV; 3]);
@@ -589,5 +642,20 @@ mod dispatch_tests {
         );
         assert_eq!(result, ffx::OK);
         assert!(moved.is_empty());
+    }
+
+    #[test]
+    fn a_reset_waits_for_a_dispatch_that_records_it() {
+        let ctx = Context::new(None);
+        assert!(!ctx.reset_for(false));
+        // Asked, then a dispatch that records nothing or fails.
+        assert!(ctx.reset_for(true));
+        assert!(ctx.reset_for(false));
+        ctx.recorded();
+        assert!(!ctx.reset_for(false));
+        // Asked again after a recorded one: one reset, not a backlog.
+        assert!(ctx.reset_for(true));
+        ctx.recorded();
+        assert!(!ctx.reset_for(false));
     }
 }

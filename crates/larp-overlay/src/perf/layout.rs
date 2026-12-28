@@ -4,6 +4,8 @@ use crate::{Pool, Rect, Size, count};
 
 pub(super) const PAD: f32 = 16.0;
 pub(super) const ROW: f32 = 19.0;
+/// The strip of sky behind the name.
+pub(super) const HEADER: f32 = 10.0 + ROW + 9.0;
 pub(super) const CAPTION: f32 = 6.0 + ROW;
 pub(super) const LABEL: TextStyle = TextStyle::new(Face::Regular, 13.5);
 pub(super) const VALUE: TextStyle = TextStyle::new(Face::SemiBold, 13.5);
@@ -51,10 +53,10 @@ impl<'a> Layout<'a> {
         let full = view.full.as_deref();
         let width = if full.is_some() { 316.0 } else { 280.0 };
         let mut layout = Self { size: Size::new(width, 0.0), blocks: Vec::with_capacity(20) };
-        layout.push(12.0, ROW + 13.0, Block::Header(&view.version));
+        layout.push(10.0, ROW, Block::Header(&view.version));
         let fg = view.frame_generation.as_ref();
         if let Some(displayed) = fg.map(|f| f.fps).or(view.fps) {
-            layout.push(8.0, 40.0, Block::Rate { displayed, real: fg.and(view.fps) });
+            layout.push(16.0, 40.0, Block::Rate { displayed, real: fg.and(view.fps) });
         }
         if view.render.is_some() || fg.is_some() {
             layout.push(9.0, ROW, Block::Resolution(view.render, fg));
@@ -88,8 +90,9 @@ impl<'a> Layout<'a> {
         } else if view.frames_ms.is_empty() {
             layout.size.height += 12.0;
         } else {
-            let gap = if view.limiter.is_some() { 0.0 } else { 10.0 };
+            let gap = if view.limiter.is_some() { 6.0 } else { 10.0 };
             layout.push(gap, CAPTION + 38.0, Block::Graph(view));
+            layout.size.height += 6.0;
         }
         layout
     }
@@ -119,9 +122,7 @@ impl<'a> Layout<'a> {
         }
         if let Some(Cpu { own, pc, busiest_thread }) = full.cpu {
             self.meter("CPU", percent(own), Some(own / 100.0), own >= 90.0);
-            if pc >= 90.0 || pc - own >= 20.0 {
-                self.meter("Whole PC", percent(pc), Some(pc / 100.0), pc >= 90.0);
-            }
+            self.meter("Whole PC", percent(pc), Some(pc / 100.0), pc >= 90.0);
             if let Some(thread) = busiest_thread {
                 self.meter("Busiest thread", percent(thread), Some(thread / 100.0), thread >= 90.0);
             }

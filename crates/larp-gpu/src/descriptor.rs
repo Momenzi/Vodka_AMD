@@ -247,7 +247,68 @@ struct HeapSnapshot {
 /// holding a registry lock while waiting for individual slots.
 static VIEW_HEAPS: Mutex<Vec<(u64, Weak<host::HostHeap>)>> = Mutex::new(Vec::new());
 
+#[derive(Default)]
+pub(crate) struct AliasHolders {
+    // Expired object, live object, address, dynamic, unpublished.
+    pub(crate) counts: [usize; 5],
+    pub(crate) examples: [Option<(usize, u32)>; 5],
+    pub(crate) busy: usize,
+    pub(crate) expired: std::collections::HashSet<u64>,
+}
+
+impl AliasHolders {
+    fn note(&mut self, heap: usize, slot: u32, key: Option<u64>, expired: impl FnOnce(u32, u32) -> bool) {
+        let class = match key {
+            None => 3,
+            Some(key) => {
+                let generation = (key >> 32) as u32;
+                if generation == 0 {
+                    4
+                } else if generation >> KIND_SHIFT != 0 {
+                    2
+                } else if expired(key as u32, generation) {
+                    self.expired.insert(key);
+                    0
+                } else {
+                    1
+                }
+            }
+        };
+        self.counts[class] += 1;
+        self.examples[class].get_or_insert((heap, slot));
+    }
+}
+
+pub(crate) fn alias_holders(heap: usize, candidates: &std::collections::HashSet<usize>) -> AliasHolders {
+    let views: Vec<_> = VIEW_HEAPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|(_, h)| h.upgrade())
+        .collect();
+    let mut report = AliasHolders::default();
+    for (ordinal, views) in views.iter().enumerate() {
+        views.alias_holders(ordinal, heap, candidates, &mut report);
+    }
+    report
+}
+
+#[test]
+fn alias_report_rechecks_only_published_object_generations() {
+    let mut report = AliasHolders::default();
+    let old = 1u64 << 32 | 11;
+    report.note(2, 7, Some(old), |i, generation| (i, generation) == (11, 1));
+    report.note(2, 8, Some(2u64 << 32 | 11), |_, _| false);
+    report.note(2, 9, Some(u64::from(PLACED) << (KIND_SHIFT + 32)), |_, _| unreachable!());
+    report.note(2, 10, None, |_, _| unreachable!());
+    report.note(2, 11, Some(u32::MAX as u64), |_, _| unreachable!());
+    assert_eq!(report.counts, [1; 5]);
+    assert_eq!(report.examples[0], Some((2, 7)));
+    assert_eq!(report.expired, std::collections::HashSet::from([old]));
+}
+
 pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
+    let start_walk = std::time::Instant::now();
     let heaps: Vec<_> = VIEW_HEAPS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -256,8 +317,15 @@ pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
         .collect();
     let step = u64::from(increment(VIEWS_KIND).expect("view descriptor size"));
     let mut retry = std::collections::HashSet::new();
-    let cleared = heaps.into_iter().map(|(start, heap)| heap.unmake_reset_views(start, step, keys, &mut retry)).sum();
-    crate::poolheap::retry_views(retry);
+    let (mut cleared, mut deferred) = (0, 0);
+    for (start, heap) in heaps {
+        let (done, left) = heap.unmake_reset_views(start, step, keys, &mut retry);
+        cleared += done;
+        deferred += left;
+    }
+    let walk = start_walk.elapsed();
+    crate::poolheap::retry_views(retry, cleared);
+    crate::poolheap::log_reset(cleared, deferred, walk);
     cleared
 }
 
@@ -2549,36 +2617,32 @@ pub(crate) extern "system" fn copy(
     let Some(step) = increment(kind) else {
         return;
     };
-    // Each range as (start, count); a null size array means one descriptor
-    // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
-        (0..n as usize)
-            .map(|i| {
-                // SAFETY: the title passes `n` starts and sizes (or null sizes).
-                unsafe {
-                    (
-                        *starts.add(i),
-                        if sizes.is_null() { 1 } else { *sizes.add(i) },
-                    )
-                }
-            })
-            .collect()
-    };
     if dst_starts.is_null() || src_starts.is_null() {
         return;
     }
-    let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
-    let (mut to, mut room) = dst.next().unwrap_or((0, 0));
-    for (mut from, mut left) in src {
+    let step = u64::from(step);
+    let mut di = 0usize;
+    let mut to = 0u64;
+    let mut room = 0u32;
+    for si in 0..src_ranges as usize {
+        // SAFETY: the title passes `src_ranges` starts and sizes (or null sizes).
+        let (mut from, mut left) = unsafe {
+            (*src_starts.add(si), if src_sizes.is_null() { 1 } else { *src_sizes.add(si) })
+        };
         while left > 0 {
             while room == 0 {
-                let Some(next) = dst.next() else { return };
-                (to, room) = next;
+                if di >= dst_ranges as usize {
+                    return;
+                }
+                // SAFETY: the title passes `dst_ranges` starts and sizes (or null sizes).
+                (to, room) = unsafe {
+                    (*dst_starts.add(di), if dst_sizes.is_null() { 1 } else { *dst_sizes.add(di) })
+                };
+                di += 1;
             }
             let n = left.min(room);
             copy_simple(std::ptr::null(), n, to, from, kind);
-            let bytes = u64::from(n) * u64::from(step);
+            let bytes = u64::from(n) * step;
             (to, from, room, left) = (to + bytes, from + bytes, room - n, left - n);
         }
     }
@@ -2726,16 +2790,52 @@ mod shader_heap_tests {
     #[test]
     #[ignore = "requires D3D12; one shader-visible sampler heap, no title"]
     fn failed_heap_creation_retries_and_publishes_once() {
-        let mut slots = [[0u64; 2]; 2];
+        #[repr(C, align(16))]
+        struct Slots([[u32; 4]; 2]);
+        // D3D12_SAMPLER_DESC words: filter, address U/V/W, bias, anisotropy,
+        // comparison (never), border, min and max LOD.
+        let sampler = |filter: u32, address: u32| {
+            let mut desc = [0u32; 13];
+            desc[0] = filter;
+            desc[1..4].fill(address);
+            desc[5] = 1;
+            desc[6] = 1;
+            desc[12] = f32::MAX.to_bits();
+            desc
+        };
+        // Point and clamp, then linear and wrap in the same slot.
+        let (a, b) = (sampler(0, 3), sampler(0x15, 1));
+        let mut slots = Slots([[0; 4]; 2]);
         let mut heap = test_view_heap();
         heap.desc.kind = SAMPLERS;
-        heap.desc.count = slots.len() as u32;
-        heap.start = slots.as_mut_ptr() as u64;
-        with_host_range(&heap, 0, 1, |_| unreachable!());
-        assert!(heap.host_with(Instant::now, |_, _| None).is_none());
+        heap.desc.count = slots.0.len() as u32;
+        let handle = slots.0.as_mut_ptr() as u64;
+        heap.start = handle;
+        // Write through the device method, which finds the heap by address.
+        let at = std::ptr::from_ref(&*heap) as usize;
+        SHADER_HEAPS.change(|ranges| ranges.push((handle, heap.end(), at)));
+        let t0 = Instant::now();
+        create_sampler(std::ptr::null(), &a, handle);
+        assert!(heap.host_with(|| t0, |_, _| None).is_none());
         with_host_range(&heap, 1, 1, |_| unreachable!());
-        let made = heap.host().expect("D3D12 sampler heap");
+        assert!(heap.host_with(|| t0, |_, _| None).is_none());
+        // Backing off: the title replaces slot 0's sampler. The slot keeps
+        // its single entry and no heap creation is attempted.
+        create_sampler(std::ptr::null(), &b, handle);
+        assert!(matches!(view(handle), Some(View::Sampler(desc)) if desc == b));
+        assert!(heap.host_with(|| t0, |_, _| panic!("backing off")).is_none());
+        assert_eq!(heap.pending.lock().unwrap().slots, [0, 1]);
+        let made = heap
+            .host_with(|| t0 + Duration::from_secs(1), host::HostHeap::new)
+            .expect("D3D12 sampler heap");
         assert!(heap.pending.lock().unwrap().slots.is_empty());
+        // D3D12 has no sampler readback. The host records the key after
+        // CreateSampler. Replaying B means a second pass need not remake it.
+        assert!(!made.mirror_for_heap_pass_entry(0, handle).2, "replay made slot 0 from a stale sampler");
+        // The same check tells the earlier sampler apart.
+        assert!(write_record(handle, View::Sampler(a)));
+        assert!(made.mirror_for_heap_pass_entry(0, handle).2);
+        assert!(!made.mirror_for_heap_pass_entry(0, handle).2);
         assert!(std::ptr::eq(made, heap.host_after_replay().unwrap()));
         let cached = heap.host_with(Instant::now, |_, _| panic!("already published")).unwrap();
         assert!(std::ptr::eq(made, cached));
@@ -3096,7 +3196,7 @@ mod placed_view_tests {
     #[test]
     fn heap_offsets_and_old_two_kib_aliases_use_independent_stripes() {
         let base = 0x1234_0000;
-        let coarse = crate::perf_flags::default_on_flag(std::env::var("LARP_DESCRIPTOR_COARSE_STRIPES").ok().as_deref());
+        let coarse = !larp_core::switch::is_off(std::env::var("LARP_DESCRIPTOR_COARSE_STRIPES").ok().as_deref());
         assert_eq!(stripe_shift(), if coarse { 3 } else { 0 });
         for i in 1..8 {
             assert_eq!(std::ptr::eq(stripe(base), stripe(base + i * 32)), coarse);
@@ -3644,5 +3744,55 @@ mod placed_view_tests {
         assert_eq!(uninit_out[0], [0; 4]);
         assert_eq!(*uninit_out.last().unwrap(), [0; 4]);
         assert_eq!(uninit_out[1..41], raw[..]);
+    }
+
+    #[test]
+    fn copy_streams_uneven_zero_and_null_sized_ranges_in_order() {
+        let step = u64::from(increment(VIEWS_KIND).unwrap());
+        let src: [[u8; 32]; 6] = std::array::from_fn(|i| [i as u8 + 1; 32]);
+        let mut dst = [[0u8; 32]; 6];
+        let src_base = src.as_ptr() as u64;
+        let dst_base = dst.as_mut_ptr() as u64;
+
+        // Scatter/gather across uneven ranges and zero-length gaps.
+        let src_starts = [src_base, src_base + 5 * step, src_base + 3 * step];
+        let src_sizes = [3u32, 0, 2];
+        let dst_starts = [dst_base, dst_base + 5 * step, dst_base + step, dst_base + 4 * step];
+        let dst_sizes = [1u32, 0, 3, 2];
+        copy(
+            std::ptr::null(),
+            dst_starts.len() as u32,
+            dst_starts.as_ptr(),
+            dst_sizes.as_ptr(),
+            src_starts.len() as u32,
+            src_starts.as_ptr(),
+            src_sizes.as_ptr(),
+            VIEWS_KIND,
+        );
+        assert_eq!(dst[0], [1; 32]);
+        assert_eq!(dst[1], [2; 32]);
+        assert_eq!(dst[2], [3; 32]);
+        assert_eq!(dst[3], [4; 32]);
+        assert_eq!(dst[4], [5; 32]);
+        assert_eq!(dst[5], [0; 32]);
+
+        // Null size arrays default to one descriptor per range and stop cleanly when dst ends.
+        let mut dst2 = [[0u8; 32]; 3];
+        let dst2_base = dst2.as_mut_ptr() as u64;
+        let single_src = [src_base + 5 * step, src_base + 2 * step, src_base];
+        let single_dst = [dst2_base + step, dst2_base];
+        copy(
+            std::ptr::null(),
+            single_dst.len() as u32,
+            single_dst.as_ptr(),
+            std::ptr::null(),
+            single_src.len() as u32,
+            single_src.as_ptr(),
+            std::ptr::null(),
+            VIEWS_KIND,
+        );
+        assert_eq!(dst2[0], [3; 32]);
+        assert_eq!(dst2[1], [6; 32]);
+        assert_eq!(dst2[2], [0; 32]);
     }
 }

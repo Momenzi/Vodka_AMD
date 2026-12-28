@@ -1,44 +1,19 @@
 //! Environment-variable feature flags for GPU CPU-overhead optimizations.
-//! Every optimization defaults to ON; set `<FLAG>=0` or `<FLAG>=off` to
-//! disable it for A/B testing without rebuilding.
+//! Every optimization defaults to ON; set `<FLAG>` to an off word of
+//! `larp_core::switch` to disable it for A/B testing without rebuilding.
 
 use std::sync::OnceLock;
 
-/// Default-on switches with all four explicit off words. Older flags using
-/// `env_bool` retain their original `0` / `off` semantics.
-pub(crate) fn default_on_flag(asked: Option<&str>) -> bool {
-    !asked.map(str::trim).is_some_and(|v| {
-        v == "0"
-            || v.eq_ignore_ascii_case("off")
-            || v.eq_ignore_ascii_case("false")
-            || v.eq_ignore_ascii_case("no")
-    })
-}
-
 /// Read and log once inside the caller's process-wide initializer.
 pub(crate) fn env_default_on(var: &str, label: &str) -> bool {
-    let on = default_on_flag(std::env::var(var).ok().as_deref());
+    let on = crate::enabled_by_default(var);
     tracing::info!(on, "perf: {label} ({var})");
     on
 }
 
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
-    *cell.get_or_init(|| {
-        let on = flag_on(std::env::var_os(var).as_deref());
-        tracing::info!(on, "perf: {label} ({var})");
-        on
-    })
-}
-
-/// Whether a flag's value leaves its optimization on: unset, or anything but
-/// `0` / `off`. The value is trimmed first: `set LARP_UPLOAD_ARENA_SHARED=0 ` in a
-/// `.cmd` keeps the space, and the switch must still turn the path off.
-fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
+    *cell.get_or_init(|| env_default_on(var, label))
 }
 
 /// Texture events' upload arenas (`crate::texevents`): one thread makes the
@@ -107,27 +82,6 @@ pub(crate) fn check_default_on<const N: usize>(test: &str, names: [&str; N], rea
                 assert_eq!(read(), names.map(|key| std::env::var_os(key).is_none()), "{names:?}");
                 return;
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::flag_on;
-    use std::ffi::OsStr;
-
-    #[test]
-    fn unset_or_other_values_leave_the_optimization_on() {
-        assert!(flag_on(None));
-        assert!(flag_on(Some(OsStr::new("1"))));
-        assert!(flag_on(Some(OsStr::new("on"))));
-        assert!(flag_on(Some(OsStr::new(""))));
-    }
-
-    #[test]
-    fn zero_or_off_turn_it_off_even_with_spaces() {
-        for v in ["0", "off", "OFF", "Off", "0 ", " 0", "off ", "\t0\r\n"] {
-            assert!(!flag_on(Some(OsStr::new(v))), "{v:?} should turn the flag off");
         }
     }
 }

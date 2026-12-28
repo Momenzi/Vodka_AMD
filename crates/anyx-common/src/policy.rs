@@ -198,6 +198,7 @@ impl Rdna2Policy {
         };
         emit::set_translator_facts(TranslatorFacts {
             wine: self.wine,
+            rdna3: false,
             join_edges: self.join_edges,
             loop_exit: self.loop_exit,
             uniform_first_lane: self.uniform_first_lane,
@@ -269,18 +270,67 @@ pub fn format_umd_version(raw: i64) -> String {
     format!("{a}.{b}.{c}.{d}")
 }
 
-/// Read-only probe of the default DXGI adapter (vendor, device, name, VRAM,
-/// and exact 4-part Windows UMD driver version such as `32.0.21045.35002`).
 #[cfg(windows)]
-pub fn probe_host_adapter() -> Option<HostAdapterInfo> {
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1};
+fn is_hardware_adapter(desc: &windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1) -> bool {
+    use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE;
+    (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0 && (desc.VendorId, desc.DeviceId) != (0x1414, 0x8c)
+}
+
+/// Selects the highest-performance hardware DXGI adapter (matching
+/// `larp-gpu::host::select_device`), so dual-GPU Intel+AMD systems probe the
+/// discrete GPU automatically instead of display-order adapter 0.
+#[cfg(windows)]
+fn select_high_performance_adapter() -> Option<(
+    windows::Win32::Graphics::Dxgi::IDXGIAdapter1,
+    windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1,
+)> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
+    };
     use windows::core::Interface;
 
-    // SAFETY: read-only DXGI enumeration of adapter 0.
+    // SAFETY: read-only DXGI adapter enumeration.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
-        let desc = adapter.GetDesc1().ok()?;
+        let preferred = factory.cast::<IDXGIFactory6>().ok();
+        if let Some(factory6) = preferred.as_ref() {
+            for index in 0.. {
+                let Ok(adapter) = factory6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                    index,
+                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                ) else {
+                    break;
+                };
+                if let Ok(desc) = adapter.GetDesc1() && is_hardware_adapter(&desc) {
+                    return Some((adapter, desc));
+                }
+            }
+        }
+        let mut candidates = Vec::new();
+        for index in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(index) else {
+                break;
+            };
+            if let Ok(desc) = adapter.GetDesc1() && is_hardware_adapter(&desc) {
+                candidates.push((adapter, desc));
+            }
+        }
+        candidates.sort_by_key(|(_, desc)| std::cmp::Reverse(desc.DedicatedVideoMemory));
+        candidates.into_iter().next()
+    }
+}
+
+/// Read-only probe of the high-performance hardware DXGI adapter (vendor,
+/// device, name, VRAM, and exact 4-part Windows UMD driver version such as
+/// `32.0.21045.35002`).
+#[cfg(windows)]
+pub fn probe_host_adapter() -> Option<HostAdapterInfo> {
+    use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+    use windows::core::Interface;
+
+    // SAFETY: read-only DXGI adapter property query.
+    unsafe {
+        let (adapter, desc) = select_high_performance_adapter()?;
         let nul = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         let adapter_name = String::from_utf16_lossy(&desc.Description[..nul]).trim().to_owned();
         let driver_version = adapter
@@ -303,10 +353,10 @@ pub fn probe_host_adapter() -> Option<HostAdapterInfo> {
     None
 }
 
-/// Queries D3D12 format support on the default adapter for the 3 console render
-/// target formats that `larp-gpu::resource::target_format` may substitute
-/// (`B5G5R5A1=86`, `B4G4R4A4=115`, `R9G9B9E5=67`), so `drawn-pipelines.txt`
-/// keys match the runtime byte-for-byte.
+/// Queries D3D12 format support on the high-performance hardware adapter for
+/// the 3 console render target formats that `larp-gpu::resource::target_format`
+/// may substitute (`B5G5R5A1=86`, `B4G4R4A4=115`, `R9G9B9E5=67`), so
+/// `drawn-pipelines.txt` keys match the runtime byte-for-byte.
 #[cfg(windows)]
 pub fn probe_refused_target_formats() -> [bool; 3] {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -318,10 +368,15 @@ pub fn probe_refused_target_formats() -> [bool; 3] {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
     const FORMATS: [u32; 3] = [86, 115, 67];
-    // SAFETY: read-only D3D12 feature query on default adapter.
+    // SAFETY: read-only D3D12 feature query on the selected hardware adapter.
     unsafe {
+        let selected = select_high_performance_adapter().map(|(adapter, _)| adapter);
         let mut device: Option<ID3D12Device> = None;
-        if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+        let created = match selected.as_ref() {
+            Some(adapter) => D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device),
+            None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device),
+        };
+        if created.is_err() {
             return [false; 3];
         }
         let Some(device) = device else {

@@ -1,34 +1,28 @@
-use super::layout::{Block, COLUMN_GAP, LABEL, Layout, PAD, POOL_GAP, POOL_LABEL_X, ROW, TITLE, VALUE, gb, pool_rows};
+use super::layout::{Block, HEADER, COLUMN_GAP, LABEL, Layout, PAD, POOL_GAP, POOL_LABEL_X, ROW, TITLE, VALUE, gb, pool_rows};
 use super::{FrameGeneration, Lows, Vram, graph};
 use crate::text::{Face, TextStyle, baseline, fit, measure};
-use crate::{Canvas, Picture, Point, Rect, Rgb, Theme, widgets};
+use crate::{CORNER, Canvas, Picture, Point, Rect, Rgb, Theme, widgets};
 
 impl Layout<'_> {
     pub fn draw(self, t: &Theme, scale: f32, opacity: u32) -> Picture {
         let mut canvas = Canvas::panel(self.size, scale, t.bg, opacity);
+        canvas.sky(Rect::new(0.0, 0.0, self.size.width, HEADER), t.sky_top, t.sky_mid);
         for (r, block) in self.blocks {
             let y = r.center().y;
             match block {
                 Block::Header(version) => {
-                    let logo_size = 26.0;
-                    widgets::logo(&mut canvas, t, Point::new(r.x, r.y + 3.0), logo_size);
-                    let text_x = r.x + logo_size + 8.0;
-                    let y_top = r.y + 9.5;
-                    let y_sub = r.y + 24.5;
-                    let brand = TextStyle::new(Face::ItalicBlack, 15.0);
-                    let sub = TextStyle::new(Face::SemiBold, 11.5);
-                    let mid = left(&mut canvas, text_x, y_top, "VODKA ", brand, t.fg);
-                    let end = left(&mut canvas, mid, y_top, "- AMD", brand, t.accent);
-                    let version = fit(version, VALUE, (r.right() - end - 8.0).max(0.0));
-                    right(&mut canvas, r.right(), y_top, &version, VALUE, t.muted);
-                    left(&mut canvas, text_x, y_sub, "by Momenzi", sub, t.muted);
+                    widgets::logo(&mut canvas, Point::new(r.x, r.y), ROW);
+                    let brand = TextStyle::new(Face::Heading, 14.5);
+                    let end = left(&mut canvas, r.x + ROW + 7.0, y, "Vodka Continued", brand, t.day);
+                    let version = fit(version, VALUE, r.right() - end - 10.0);
+                    right(&mut canvas, r.right(), y, &version, VALUE, t.day);
                 }
                 Block::Rate { displayed, real } => rate(&mut canvas, t, r, displayed, real),
                 Block::Resolution(render, fg) => resolution(&mut canvas, t, r, render, fg),
                 Block::Graph(view) => graph::draw(&mut canvas, t, r, view),
                 Block::Lows(lows) => trio(&mut canvas, t, r, lows),
                 Block::Limiter { heading, tip, urgent } => {
-                    canvas.surface(r, 0.0, t.surface);
+                    canvas.surface(card(r), 12.0, t.surface);
                     let mut middle = r.y + 9.0 + ROW / 2.0;
                     for line in heading {
                         left(&mut canvas, PAD, middle, &line, TITLE, if urgent { t.warn } else { t.fg });
@@ -58,9 +52,14 @@ impl Layout<'_> {
                 Block::Divider => canvas.fill(r, t.line),
             }
         }
-        canvas.outline(Rect::new(0.0, 0.0, self.size.width, self.size.height), 10.0, 1.0, t.line);
-        canvas.finish(10.0)
+        canvas.outline(Rect::new(0.0, 0.0, self.size.width, self.size.height), CORNER, 1.0, t.line);
+        canvas.finish(CORNER)
     }
+}
+
+/// A block that spans the panel, as a card inside it.
+pub(super) fn card(r: Rect) -> Rect {
+    Rect::new(r.x + 6.0, r.y, r.width - 12.0, r.height)
 }
 
 pub(super) fn left(c: &mut Canvas, x: f32, y: f32, text: &str, style: TextStyle, colour: Rgb) -> f32 {
@@ -74,7 +73,7 @@ pub(super) fn right(c: &mut Canvas, x: f32, y: f32, text: &str, style: TextStyle
 }
 
 fn rate(c: &mut Canvas, t: &Theme, r: Rect, displayed: f32, real: Option<f32>) {
-    let units = TextStyle::new(Face::ItalicBold, 16.0);
+    let units = TextStyle::new(Face::SemiBold, 16.0);
     let number = TextStyle::new(Face::Bold, 22.0);
     let label = TextStyle::new(Face::Bold, 13.5);
     let digits = |fps: f32| format!("{:.0}", fps.clamp(0.0, 9999.0));
@@ -84,7 +83,7 @@ fn rate(c: &mut Canvas, t: &Theme, r: Rect, displayed: f32, real: Option<f32>) {
     });
     let available = r.width - 8.0 - side.max(measure("FPS", units));
     let displayed = digits(displayed);
-    let mut style = TextStyle::new(Face::ItalicBlack, 50.0);
+    let mut style = TextStyle::new(Face::Heading, 48.0);
     style.size *= (available / measure(&displayed, style)).min(1.0);
     let x = left(c, r.x, r.center().y - 0.5, &displayed, style, t.fg) + 8.0;
     if let Some(value) = real {
@@ -192,7 +191,7 @@ mod tests {
         }
         // The real rate and its label both occupy the bottom line.
         let ink = |x| picture.pixels.chunks_exact(280).skip(18).any(|row| row[x] != theme.bg.0);
-        assert!((250..264).any(ink));
+        assert!((225..264).any(ink));
     }
 
     #[test]

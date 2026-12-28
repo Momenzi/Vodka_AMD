@@ -120,23 +120,13 @@ pub fn mode() -> Mode {
 
 const GROUP_DIM: u32 = 8;
 
-/// Whether `LARP_SHARPEN_RCAS_TILE` enables the groupshared 10x10-tile linear
-/// HDR RCAS prototype. Default is off (`false`) until benchmarked; only
-/// explicit `1`, `on`, or `true` (case-insensitive, trimmed) opt in.
-fn rcas_tile_flag_on(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
-}
-
 /// Process-wide opt-in switch for the groupshared 10x10-tile linear HDR RCAS
 /// shader (`LARP_SHARPEN_RCAS_TILE`, default off). Evaluated lazily only when
 /// linear HDR RCAS compiles its pipeline.
 fn rcas_tile_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = rcas_tile_flag_on(std::env::var_os("LARP_SHARPEN_RCAS_TILE").as_deref());
+        let on = larp_core::switch::is_on(std::env::var("LARP_SHARPEN_RCAS_TILE").ok().as_deref());
         tracing::info!(on, "perf: groupshared 10x10-tile linear HDR RCAS (LARP_SHARPEN_RCAS_TILE)");
         on
     })
@@ -1126,7 +1116,6 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsStr;
 
     #[test]
     fn the_plain_upscale_shader_compiles_and_reads_four_constants() {
@@ -1169,15 +1158,7 @@ mod tests {
     }
 
     #[test]
-    fn rcas_tile_switch_defaults_off_and_gates_only_linear_hdr_rcas() {
-        assert!(!rcas_tile_flag_on(None));
-        for off in ["", " ", "0", "off", "OFF", "Off", "false", "FALSE", "no", "2", " 0 \r\n", "\toff "] {
-            assert!(!rcas_tile_flag_on(Some(OsStr::new(off))), "{off:?} must keep tiled RCAS off");
-        }
-        for on in ["1", "on", "ON", "On", "true", "TRUE", "True", " 1 ", "\ton\r\n", " true "] {
-            assert!(rcas_tile_flag_on(Some(OsStr::new(on))), "{on:?} must enable tiled RCAS");
-        }
-
+    fn rcas_tile_gates_only_linear_hdr_rcas() {
         for mode in [Mode::Rcas, Mode::Cas, Mode::Nis] {
             for hdr in [false, true] {
                 for opt_in in [false, true] {

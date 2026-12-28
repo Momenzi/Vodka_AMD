@@ -21,7 +21,7 @@
 //!   priority while the title is held for its pipelines, below normal in
 //!   play), to a temporary name and renamed when complete: a
 //!   file under an entry's name is always whole. The locks shared with
-//!   creation are the map of blobs still queued, held for a lookup, an
+//!   creation are the maps of blobs still queued, held for a lookup, an
 //!   insert or a removal and never over a disk call, and the count of
 //!   bytes queued ([`ByteGate`]), which a pipeline worker waits on, before
 //!   it takes the map, while the queue is full (at most 256 MiB, or an
@@ -597,7 +597,7 @@ fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
 /// Whether the entry named `name` is queued for the writer or on disk at
 /// its full header's length (a damaged one is found when it is read).
 pub(crate) fn on_disk(name: &str) -> bool {
-    if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
+    if queued_blobs(name).lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
     // Check packed Layer B in RAM first (O(log N), zero NTFS syscalls).
@@ -613,17 +613,30 @@ pub(crate) fn on_disk(name: &str) -> bool {
     })
 }
 
-#[derive(Clone, Copy)]
-enum BlobSource {
-    Queued,
-    Disk,
-    AnyxAot,
+enum Blob {
+    Queued(Arc<[u8]>),
+    /// The complete validated file, including its header.
+    Disk(Vec<u8>),
+    /// A pre-validated payload loaded from AnyX Layer B (`blobs.anyxpso`).
+    AnyxAot(Vec<u8>),
 }
 
-impl BlobSource {
-    fn accepted(self, loaded: &AtomicU64, disk_loaded: &AtomicU64) {
+impl Blob {
+    fn payload(&self) -> &[u8] {
+        match self {
+            Self::Queued(bytes) => bytes,
+            Self::Disk(bytes) => &bytes[HEADER..],
+            Self::AnyxAot(bytes) => bytes,
+        }
+    }
+
+    fn is_anyx_aot(&self) -> bool {
+        matches!(self, Self::AnyxAot(_))
+    }
+
+    fn accepted(&self, loaded: &AtomicU64, disk_loaded: &AtomicU64) {
         loaded.fetch_add(1, Relaxed);
-        if matches!(self, Self::Disk | Self::AnyxAot) {
+        if matches!(self, Self::Disk(_) | Self::AnyxAot(_)) {
             disk_loaded.fetch_add(1, Relaxed);
         }
     }
@@ -632,38 +645,44 @@ impl BlobSource {
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Arc<[u8]>, BlobSource),
+    Blob(Blob),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
     Damaged,
 }
 
+impl Found {
+    fn from_disk(bytes: Vec<u8>) -> Self {
+        if validated_payload(&bytes).is_some() {
+            Self::Blob(Blob::Disk(bytes))
+        } else {
+            Self::Damaged
+        }
+    }
+}
+
 /// The entry named `name`: still in the writer's queue, in packed Layer B
 /// (`blobs.anyxpso` via single-file `seek_read`, avoiding NTFS per-file opens),
 /// or on local disk.
 fn read(name: &str) -> Found {
-    if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
-        return Found::Blob(blob.clone(), BlobSource::Queued);
+    if let Some(blob) = queued_blobs(name).lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
+        return Found::Blob(Blob::Queued(blob.clone()));
     }
     if let Some(aot_blob) = crate::anyx_aot::try_load_pso_blob(name) {
-        return Found::Blob(Arc::from(aot_blob), BlobSource::AnyxAot);
+        return Found::Blob(Blob::AnyxAot(aot_blob));
     }
-    if let Some(dir) = entries() {
-        let _zone = larp_tracy::zone!("pipeline blob: read");
-        let began = Instant::now();
-        let bytes = std::fs::read(path_of(dir, name));
-        let found = match bytes {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
-            Err(_) => Found::Damaged,
-            Ok(bytes) => validated_payload(&bytes)
-                .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload), BlobSource::Disk)),
-        };
-        COUNTS.read.add(began.elapsed());
-        found
-    } else {
-        Found::Absent
-    }
+    let Some(dir) = entries() else { return Found::Absent };
+    let _zone = larp_tracy::zone!("pipeline blob: read");
+    let began = Instant::now();
+    let bytes = std::fs::read(path_of(dir, name));
+    let found = match bytes {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
+        Err(_) => Found::Damaged,
+        Ok(bytes) => Found::from_disk(bytes),
+    };
+    COUNTS.read.add(began.elapsed());
+    found
 }
 
 /// The offline preparation hint needs a valid payload, not just a filename.
@@ -813,7 +832,15 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
 /// Blobs handed to the writer and not on disk yet, by name: a second
 /// pipeline of the same name meanwhile is given this one.
-static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
+type QueuedBlobs = Mutex<Option<HashMap<String, Arc<[u8]>>>>;
+
+/// Split lookups by the first byte of the pipeline name. Queue, load and
+/// completion for a given name must always lock the same map.
+fn queued_blobs(name: &str) -> &'static QueuedBlobs {
+    static QUEUED: [QueuedBlobs; 64] = [const { Mutex::new(None) }; 64];
+    let prefix = name.as_bytes().first_chunk().and_then(hex_pair).unwrap_or(0);
+    &QUEUED[usize::from(prefix) % QUEUED.len()]
+}
 
 /// Both a cached load and a fresh compilation can enter the driver compiler.
 /// Keep the guard inside the attempt so a refused load still takes the usual
@@ -851,11 +878,12 @@ pub(super) fn pipeline(
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match read(name) {
-        Found::Blob(blob, source) => {
+        Found::Blob(source) => {
+            let blob = source.payload();
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Attempt { name, cached: Some(&blob) })
+                create(Attempt { name, cached: Some(blob) })
             };
             match made {
                 Ok(pso) => {
@@ -864,7 +892,7 @@ pub(super) fn pipeline(
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     source.accepted(&LOADED, &DISK_LOADED);
                     record_used_blob(name);
-                    if matches!(source, BlobSource::AnyxAot) {
+                    if source.is_anyx_aot() {
                         crate::anyx_aot::record_pso_blob_accepted(elapsed.as_micros() as u64);
                     }
                     crate::host::trail(|| {
@@ -877,7 +905,7 @@ pub(super) fn pipeline(
                     return Ok(pso);
                 }
                 Err(e) => {
-                    if matches!(source, BlobSource::AnyxAot) {
+                    if source.is_anyx_aot() {
                         crate::anyx_aot::record_pso_blob_rejected(name, &e);
                     } else {
                         invalidate_indexed(name);
@@ -1047,6 +1075,65 @@ fn room_patience() -> Duration {
     if WAITS_FOR_ROOM.get() { ROOM_PATIENCE } else { Duration::ZERO }
 }
 
+enum WriterWait {
+    Normal,
+    AfterDraw,
+    Watching(Arc<super::make::Pending>),
+    Held { name: String, blob: Arc<[u8]>, replace: bool },
+}
+
+thread_local! {
+    static WRITER_WAIT: RefCell<WriterWait> = const { RefCell::new(WriterWait::Normal) };
+}
+
+// A worker serving a draw can have the host PSO in hand and still
+// block its publication for ROOM_PATIENCE. Hold just that worker's
+// existing blob across publication, then wait on the same worker before
+// it retires the job or takes another one. No extra queue or writer.
+pub(super) fn publish_before_wait(p: &Arc<super::make::Pending>, requested: bool, make: impl FnOnce()) {
+    let wait = if requested { WriterWait::AfterDraw } else { WriterWait::Watching(Arc::clone(p)) };
+    publish(wait, make, |name, blob, replace| queue(&name, blob, replace));
+}
+
+// A draw can request a speculative job while the driver is compiling it.
+// Check again when the worker is about to enter the writer queue.
+pub(super) fn draw_waiting() -> bool {
+    WRITER_WAIT.with_borrow(|wait| match wait {
+        WriterWait::AfterDraw => true,
+        WriterWait::Watching(p) => p.first_request_frame().is_some(),
+        WriterWait::Normal | WriterWait::Held { .. } => false,
+    })
+}
+
+fn publish(wait: WriterWait, make: impl FnOnce(), save: impl FnOnce(String, Arc<[u8]>, bool)) {
+    struct Restore(WriterWait);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WRITER_WAIT.replace(std::mem::replace(&mut self.0, WriterWait::Normal));
+        }
+    }
+    let _restore = Restore(WRITER_WAIT.replace(wait));
+    make();
+    if let WriterWait::Held { name, blob, replace } = WRITER_WAIT.replace(WriterWait::Normal) {
+        save(name, blob, replace);
+    }
+}
+
+// None means the worker will retry after the draw has its answer.
+// The normal path, including an oversized blob alone, still reserves
+// and hands off immediately whenever the bytes fit.
+fn admit(
+    gate: &ByteGate, cap: u64, patience: Duration, name: &str, blob: &Arc<[u8]>, replace: bool,
+) -> Option<bool> {
+    let defer = !patience.is_zero() && draw_waiting();
+    let room = gate.acquire(blob.len() as u64, cap, if defer { Duration::ZERO } else { patience });
+    if !room && defer {
+        WRITER_WAIT.replace(WriterWait::Held { name: name.to_owned(), blob: Arc::clone(blob), replace });
+        return None;
+    }
+    Some(room)
+}
+
 /// What the writers' queue may hold: an eighth of the commit headroom
 /// (`crate::host::available_commit_headroom`), between [`QUEUE_FLOOR`] and
 /// [`QUEUE_CAP`]; the cap if the headroom is not known.
@@ -1116,16 +1203,15 @@ fn ensure_parent_dir(parent: &Path) -> std::io::Result<()> {
 }
 
 /// Hands `blob` to the writer, once the writers' queue has room for it
-/// ([`QUEUED_BYTES`]): waited for here, before [`QUEUED`] is taken, so the
+/// ([`QUEUED_BYTES`]): waited for here, before [`queued_blobs`] is locked, so the
 /// lookups of other creating threads go on meanwhile. A blob that finds no
 /// room in this thread's patience ([`room_patience`]: a worker's
 /// [`ROOM_PATIENCE`], none for a title thread) is not kept.
 fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
-    let len = blob.len() as u64;
     let cap = queue_cap(crate::host::available_commit_headroom());
     let patience = room_patience();
     let began = Instant::now();
-    let room = QUEUED_BYTES.acquire(len, cap, patience);
+    let Some(room) = admit(&QUEUED_BYTES, cap, patience, name, &blob, replace) else { return };
     let waited = began.elapsed();
     if waited >= Duration::from_millis(1) {
         COUNTS.room_wait.add(waited);
@@ -1143,7 +1229,7 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
         return;
     }
     COUNTS.queue_bytes_peak.fetch_max(QUEUED_BYTES.queued(), Relaxed);
-    let mut queued = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queued = queued_blobs(name).lock().unwrap_or_else(|e| e.into_inner());
     queued
         .get_or_insert_with(HashMap::new)
         .insert(name.to_owned(), Arc::clone(&blob));
@@ -1167,7 +1253,7 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
 /// which a replacement under the same name does not change.
 fn forget(name: &str, blob: &Arc<[u8]>) {
     QUEUED_BYTES.release(blob.len() as u64);
-    if let Some(queued) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    if let Some(queued) = queued_blobs(name).lock().unwrap_or_else(|e| e.into_inner()).as_mut()
         && queued
             .get(name)
             .is_some_and(|entry| Arc::ptr_eq(entry, blob))
@@ -1185,7 +1271,7 @@ fn forget(name: &str, blob: &Arc<[u8]>) {
 fn send(job: Job) -> bool {
     static WRITERS: OnceLock<Vec<Sender<Job>>> = OnceLock::new();
     let writers = WRITERS.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let logical = larp_core::processors().map_or(4, |n| n.get());
         let count = writer_count(logical);
         let mut writers = Vec::with_capacity(count);
         for i in 0..count {
@@ -1487,13 +1573,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn disk_load_borrows_the_validated_payload_in_place() {
+        let payload = b"cached state";
+        let bytes = [header(payload).as_slice(), payload].concat();
+        let start = bytes[HEADER..].as_ptr();
+        let Found::Blob(blob) = Found::from_disk(bytes) else { panic!("valid blob rejected") };
+        assert_eq!(blob.payload(), payload);
+        assert_eq!(blob.payload().as_ptr(), start);
+
+        let mut damaged = [header(payload).as_slice(), payload].concat();
+        damaged[HEADER] ^= 1;
+        assert!(matches!(Found::from_disk(damaged), Found::Damaged));
+        assert!(matches!(Found::from_disk(vec![0; HEADER]), Found::Damaged));
+    }
+
+    #[test]
     fn queued_loads_are_not_disk_loads() {
         let loaded = AtomicU64::new(0);
         let disk = AtomicU64::new(0);
-        BlobSource::Queued.accepted(&loaded, &disk);
+        Blob::Queued(Arc::from([7u8])).accepted(&loaded, &disk);
         assert_eq!((loaded.load(Relaxed), disk.load(Relaxed)), (1, 0));
-        BlobSource::Disk.accepted(&loaded, &disk);
+        let bytes = [header(b"disk").as_slice(), b"disk"].concat();
+        let Found::Blob(blob) = Found::from_disk(bytes) else { panic!("valid blob rejected") };
+        blob.accepted(&loaded, &disk);
         assert_eq!((loaded.load(Relaxed), disk.load(Relaxed)), (2, 1));
+    }
+
+    #[test]
+    fn pending_blob_locks_follow_the_name_prefix() {
+        let a = "01000000000000000000000000000000";
+        let b = "02000000000000000000000000000000";
+        assert!(!std::ptr::eq(queued_blobs(a), queued_blobs(b)));
+        assert!(std::ptr::eq(queued_blobs(a), queued_blobs(&a.to_owned())));
+        assert!(std::ptr::eq(queued_blobs(""), queued_blobs("zz")));
     }
 
     #[test]
@@ -1502,15 +1614,15 @@ mod tests {
         let code = windows::core::HRESULT(0x8004_7a01u32 as i32);
         let before = (LOADED.load(Relaxed), DISK_LOADED.load(Relaxed));
         let attempts = RefCell::new(Vec::new());
-        QUEUED.lock().unwrap().get_or_insert_with(HashMap::new).insert(name.into(), Arc::from([7u8]));
+        queued_blobs(name).lock().unwrap().get_or_insert_with(HashMap::new).insert(name.into(), Arc::from([7u8]));
         let source = read(name);
         let result = pipeline(name, "compute", |attempt| {
             attempts.borrow_mut().push(attempt.cached.map(|bytes| bytes.to_vec()));
             Err(windows::core::Error::from(code))
         });
-        QUEUED.lock().unwrap().as_mut().unwrap().remove(name);
+        queued_blobs(name).lock().unwrap().as_mut().unwrap().remove(name);
         let refused = REFUSED.lock().unwrap().remove(&code.0);
-        assert!(matches!(source, Found::Blob(_, BlobSource::Queued)));
+        assert!(matches!(source, Found::Blob(Blob::Queued(_))));
         assert!(result.is_err());
         assert_eq!(refused, Some(1));
         assert_eq!(attempts.into_inner(), [Some(vec![7]), None]);
@@ -1575,6 +1687,16 @@ mod tests {
         drop(held);
         let note = stall_snapshot(&calls);
         assert!(note.contains("key-3") && !note.contains("key-4") && note.ends_with("2 more"));
+    }
+
+    #[test]
+    fn stalled_driver_snapshot_tells_an_empty_registry_and_each_call() {
+        let calls = Mutex::new(Vec::new());
+        assert_eq!(stall_snapshot(&calls), "pipelines: no creation running");
+        calls.lock().unwrap().push((7, "load", "abc graphics".to_owned(), 0));
+        let note = stall_snapshot(&calls);
+        assert!(note.starts_with("pipelines: load of abc graphics running for "), "{note}");
+        assert!(note.ends_with(" ms on thread 7") && !note.contains("more"), "{note}");
     }
 
     #[test]
@@ -1725,6 +1847,76 @@ mod tests {
         assert_eq!(gate.queued(), 500, "a blob refused room is not counted");
         gate.release(500);
         assert!(gate.acquire(1, 100, Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn requested_worker_publishes_before_waiting_for_blob_space() {
+        let gate = ByteGate::new();
+        let blob: Arc<[u8]> = Arc::from([3u8; 8]);
+        let published = std::cell::Cell::new(false);
+        let saved = std::cell::Cell::new(false);
+        assert!(gate.acquire(10, 12, Duration::ZERO));
+        publish(
+            WriterWait::AfterDraw,
+            || {
+                // The writer cannot drain until publication in this fixture.
+                assert_eq!(admit(&gate, 12, ROOM_PATIENCE, "a", &blob, true), None);
+                assert_eq!(gate.queued(), 10);
+                published.set(true);
+            },
+            |name, held, replace| {
+                assert!(published.get());
+                assert_eq!(name, "a");
+                assert!(replace && Arc::ptr_eq(&held, &blob));
+                gate.release(10);
+                assert_eq!(admit(&gate, 12, ROOM_PATIENCE, &name, &held, replace), Some(true));
+                assert_eq!(gate.queued(), 8);
+                gate.release(8);
+                saved.set(true);
+            },
+        );
+        assert!(saved.get());
+        assert_eq!(gate.queued(), 0);
+    }
+
+    #[test]
+    fn an_admitted_blob_and_a_title_thread_never_defer() {
+        let gate = ByteGate::new();
+        let blob: Arc<[u8]> = Arc::from([0u8; 8]);
+        publish(
+            WriterWait::AfterDraw,
+            || {
+                assert_eq!(admit(&gate, 4, ROOM_PATIENCE, "a", &blob, false), Some(true));
+                assert_eq!(admit(&gate, 4, Duration::ZERO, "b", &blob, false), Some(false));
+            },
+            |_, _, _| panic!("unexpected deferred write"),
+        );
+        assert_eq!(gate.queued(), 8);
+        gate.release(8);
+    }
+
+    #[test]
+    fn an_interrupted_request_cannot_leak_to_the_next_job() {
+        let gate = ByteGate::new();
+        let blob: Arc<[u8]> = Arc::from([0u8; 8]);
+        assert!(gate.acquire(8, 8, Duration::ZERO));
+        let deferred = std::sync::atomic::AtomicBool::new(false);
+        let result = std::panic::catch_unwind(|| {
+            publish(
+                WriterWait::AfterDraw,
+                || {
+                    let admission = admit(&gate, 8, Duration::from_millis(1), "a", &blob, false);
+                    deferred.store(admission.is_none(), Relaxed);
+                    panic!("interrupted creation");
+                },
+                |_, _, _| unreachable!(),
+            );
+        });
+        assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&"interrupted creation"));
+        assert!(deferred.load(Relaxed));
+        assert_eq!(Arc::strong_count(&blob), 1);
+        assert_eq!(admit(&gate, 8, Duration::from_millis(1), "b", &blob, false), Some(false));
+        gate.release(8);
     }
 
     #[test]

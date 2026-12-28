@@ -38,30 +38,6 @@ use crate::native::RootType;
 /// triangle-only traversal fast path.
 const RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
 
-/// Resolves `LARP_NO_RT` (`1`/`on`/`true`/`yes`): when enabled, `RayQuery`
-/// synthetic instructions emit no DXR intrinsics or RTAS bindings and always
-/// report no-hit (`CommittedStatus() == 0`, `Proceed() == false`).
-fn no_rt_setting(raw: Option<&str>) -> bool {
-    matches!(
-        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("1" | "on" | "true" | "yes")
-    )
-}
-
-#[cfg(test)]
-thread_local! {
-    static TEST_NO_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-fn no_rt() -> bool {
-    #[cfg(test)]
-    if let Some(forced) = TEST_NO_RT.with(std::cell::Cell::get) {
-        return forced;
-    }
-    static NO_RT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *NO_RT.get_or_init(|| no_rt_setting(std::env::var("LARP_NO_RT").ok().as_deref()))
-}
-
 /// What [`Lower::ray_query`] gives.
 struct Traced {
     /// Whether it hit (false in lanes it does not run).
@@ -151,12 +127,6 @@ impl<'a> Lower<'a> {
     /// The query of site `s` in the lanes `guard` lets through ([`Traced`]). Ends in a block
     /// of its own (`self.cur`).
     fn ray_query(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site, guard: Option<V>) -> Result<Traced, Why> {
-        if no_rt() {
-            return Ok(Traced {
-                hit: self.s.m.bool(false),
-                t: site.needs_t().then(|| self.s.m.f32(0)),
-            });
-        }
         let Ray { handle, tmax, origin, direction, tmin, ray: _ } = self.site_ray(inst, s, site)?;
         let (i1, i32t, f32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.f32, self.s.t.void);
         let fls = self.s.m.bool(false);
@@ -294,12 +264,6 @@ impl<'a> Lower<'a> {
     /// A site with a candidate body, at E: allocates its query and traces the ray in the
     /// lanes of the guard whose ray is valid; diagnostics builds count them.
     fn ray_trace(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
-        if no_rt() {
-            let zero = self.s.m.i32(0);
-            let fls = self.s.m.bool(false);
-            self.ray_queries.insert(s.site, OpenQuery { rq: zero, traced: fls, ray: [zero; 8] });
-            return Ok(());
-        }
         let guard = self.guard(b, i)?;
         let Ray { handle, tmax, origin, direction, tmin, ray } = self.site_ray(inst, s, site)?;
         let (i32t, void) = (self.s.t.i32, self.s.t.void);
@@ -339,12 +303,6 @@ impl<'a> Lower<'a> {
     /// At the loop head: the proceed flag, 1 where the query has a candidate (in the lanes
     /// that traced), else 0, in every lane; diagnostics builds count the candidates.
     fn ray_proceed(&mut self, inst: &Inst, s: Synthetic) -> Result<(), Why> {
-        if no_rt() {
-            let _ = self.open_query(s)?;
-            let zero = self.s.m.i32(0);
-            self.write_placed(inst, s.proceed(), zero, None);
-            return Ok(());
-        }
         let (rq, traced, _) = self.open_query(s)?;
         let (i1, i32t) = (self.s.t.i1, self.s.t.i32);
         let c = self.cur;
@@ -459,18 +417,6 @@ impl<'a> Lower<'a> {
     /// At P', under the guard: the candidate registers and the candidate's field registers.
     fn ray_candidate(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let body = site.body.as_ref().ok_or("a candidate at a site without a body")?;
-        if no_rt() {
-            let _ = self.open_query(s)?;
-            let guard = self.guard(b, i)?;
-            let zero = self.s.m.i32(0);
-            for &(reg, _) in body.candidates {
-                self.write_placed(inst, Reg::V(reg), zero, guard);
-            }
-            for reg in s.candidate_fields() {
-                self.write_placed(inst, reg, zero, guard);
-            }
-            return Ok(());
-        }
         let (rq, _, _) = self.open_query(s)?;
         let (i1, f32t) = (self.s.t.i1, self.s.t.f32);
         let guard = self.guard(b, i)?;
@@ -516,10 +462,6 @@ impl<'a> Lower<'a> {
     /// value, under J's guard; diagnostics builds count the commits.
     fn ray_commit(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let body = site.body.as_ref().ok_or("a commit at a site without a body")?;
-        if no_rt() {
-            let _ = self.open_query(s)?;
-            return Ok(());
-        }
         let (rq, _, _) = self.open_query(s)?;
         let void = self.s.t.void;
         let guard = self.guard(b, i)?;
@@ -551,33 +493,6 @@ impl<'a> Lower<'a> {
     /// committed hit, in lanes that traced; a miss elsewhere. Diagnostics builds count the
     /// hits and keep samples of them.
     fn ray_committed(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
-        if no_rt() {
-            let _ = self.open_query(s)?;
-            let guard = self.guard(b, i)?;
-            let zero = self.s.m.i32(0);
-            let mut regs = Vec::new();
-            let mut vals = Vec::new();
-            for &(reg, meaning) in site.outputs {
-                let v = match meaning {
-                    Meaning::Hit | Meaning::Instance | Meaning::Zero => zero,
-                    Meaning::CommittedTOrEntry | Meaning::HitKind | Meaning::BaryI | Meaning::BaryJ => {
-                        let e = inst.read(Reg::V(reg)).ok_or("an unread output register")?;
-                        self.i32_of(e)?
-                    }
-                    Meaning::T => return Err("an output the committed hit cannot give"),
-                };
-                regs.push(Reg::V(reg));
-                vals.push(v);
-            }
-            for reg in s.committed_fields() {
-                regs.push(reg);
-                vals.push(zero);
-            }
-            for (reg, v) in regs.into_iter().zip(vals) {
-                self.write_placed(inst, reg, v, guard);
-            }
-            return Ok(());
-        }
         let (rq, traced, ray) = self.open_query(s)?;
         let i32t = self.s.t.i32;
         let guard = self.guard(b, i)?;
@@ -686,31 +601,5 @@ impl<'a> Lower<'a> {
         }
         self.s.m.terminate(store, Term::Br(join));
         self.cur = join;
-    }
-}
-
-#[cfg(test)]
-mod no_rt_tests {
-    use super::*;
-
-    #[test]
-    fn no_rt_setting_parses_boolean_values() {
-        assert!(!no_rt_setting(None));
-        assert!(!no_rt_setting(Some("")));
-        assert!(!no_rt_setting(Some("0")));
-        assert!(!no_rt_setting(Some("off")));
-        assert!(!no_rt_setting(Some("false")));
-        for on in ["1", " 1 ", "on", "ON", "true", "yes"] {
-            assert!(no_rt_setting(Some(on)), "LARP_NO_RT={on:?} must enable no_rt");
-        }
-    }
-
-    #[test]
-    fn no_rt_override_toggles_cleanly_in_tests() {
-        TEST_NO_RT.with(|c| c.set(Some(true)));
-        assert!(no_rt());
-        TEST_NO_RT.with(|c| c.set(Some(false)));
-        assert!(!no_rt());
-        TEST_NO_RT.with(|c| c.set(None));
     }
 }

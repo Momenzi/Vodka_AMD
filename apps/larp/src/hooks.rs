@@ -58,6 +58,7 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
 const WATCHDOG_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 mod watchdog_table;
+mod stream_speed;
 
 /// #1889: the worker at +0x27efac enters the title's recursive lock. Its
 /// contended path at +0xa7c3ee loops immediately when +0x6180 cannot retain
@@ -573,8 +574,9 @@ fn enlarge_render_pools(c: &larp_game::hooks::Capacities, base: usize) -> bool {
 /// at title+0x247AF2D).
 ///
 /// Each set has two RGBA8 buffers in 128x128 tiles of 64 KiB. The title
-/// uses a 4K UI plane below 4K and none at 4K. With VI-Ultrawide applied
-/// the UI can have its own scale, and the leftover check is disabled.
+/// uses a 4K UI plane below 4K and none at 4K, unless asked
+/// (`larp_game::settings::plane_at_4k`). With VI-Ultrawide applied the UI can
+/// have its own scale, and the leftover check is disabled.
 fn backbuffer_budget(
     c: &larp_game::hooks::Capacities,
     base: usize,
@@ -587,6 +589,7 @@ fn backbuffer_budget(
     // The first settings apply settles any pending resolution. Patch each
     // site once and only certify the actual output for Series S DLAA.
     larp_hle::settings::on_output(move |w, h| {
+        let valid_output = w != 0 && h != 0;
         let ((w, h), ui) = backbuffer_target((w, h), target, larp_ultrawide::settle);
         crate::evidence::startup_output(w, h);
         let ready = match early {
@@ -596,7 +599,25 @@ fn backbuffer_budget(
         if enlarged && ready {
             larp_hle::dlss::render_pools_ready(w, h);
         }
+        approved_ui_plane(
+            ui,
+            valid_output && ready && enlarged && early.is_none(),
+            larp_gpu::console::current(),
+            larp_ultrawide::enable_ui_plane,
+        )
     });
+}
+
+// Only a settled hosted target has a UI extent. The map stubs and the
+// title must agree on that extent before the title creates its buffers.
+fn approved_ui_plane(
+    ui: Option<(u32, u32)>,
+    budget_ready: bool,
+    console: larp_gpu::console::Console,
+    enable: impl FnOnce() -> bool,
+) -> Option<(u32, u32)> {
+    let size = ui?;
+    (budget_ready && console == larp_gpu::console::Console::SeriesX && enable()).then_some(size)
 }
 
 /// A listed environment size always takes precedence over the Ultrawide
@@ -616,12 +637,12 @@ fn backbuffer_target(
     }
 }
 
-fn backbuffer_budget_for(w: u32, h: u32, ui: Option<(u32, u32)>) -> Option<u32> {
+fn backbuffer_budget_for(w: u32, h: u32, ui: Option<(u32, u32)>, plane_at_4k: bool) -> Option<u32> {
     if w == 0 || h == 0 {
         return None;
     }
     let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
-    let ui_plane = if ui.is_none() && (w, h) == (3840, 2160) {
+    let ui_plane = if ui.is_none() && (w, h) == (3840, 2160) && !plane_at_4k {
         0
     } else {
         let (ui_w, ui_h) = ui.unwrap_or_else(|| larp_game::settings::ui_plane(w, h));
@@ -638,7 +659,7 @@ fn patch_backbuffer_budget(
     h: u32,
     ui: Option<(u32, u32)>,
 ) -> bool {
-    let Some(size) = backbuffer_budget_for(w, h, ui) else { return false };
+    let Some(size) = backbuffer_budget_for(w, h, ui, larp_game::settings::plane_at_4k()) else { return false };
     let mut patched = 0;
     for &(rva, opcode, stock) in sites {
         let code = |n: u32| {
@@ -1372,13 +1393,19 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
 /// `frame_game_state_ingame_tick_q` as it was.
 static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
-/// Start Reflex simulation after the driver's sleep. The frame heap flip
-/// ends it before render synchronization. Tick return covers ticks with no flip.
+/// In place of `frame_game_state_ingame_tick_q(state)`: the driver's Anti-Lag
+/// 2 update just before the tick reads the pad (`larp_gpu::antilag`), then
+/// the driver's sleep with the start of a frame's simulation and that
+/// simulation's end (`larp_gpu::reflex`).
+///
+/// Anti-Lag 2 goes first, as the SDK asks for its `Update` immediately
+/// before the input is read.
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     #[cfg(feature = "diagnostics")]
     larp_gpu::ticks::entered();
+    larp_hle::antilag::tick_start();
     larp_hle::reflex::tick_begin();
     #[cfg(feature = "diagnostics")]
     larp_gpu::ticks::calling();
@@ -1402,6 +1429,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
+    stream_speed::frame();
     original(token)
 }
 
@@ -2586,13 +2614,19 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
     let band = 3u32.saturating_sub(i as u32);
     // The player's texture detail, or the streaming pressure's thinning by
     // distance where that asks for more (`larp_hle::cardmem::band_drop`).
-    band.saturating_sub(larp_hle::cardmem::band_drop(band))
+    let chosen = band.saturating_sub(larp_hle::cardmem::band_drop(band));
+    if chosen < band && larp_hle::modules::dstorage::score::enabled() {
+        let manual = band.saturating_sub(larp_hle::cardmem::texture_drop());
+        larp_hle::modules::dstorage::score::dropped(manual.saturating_sub(chosen));
+    }
+    chosen
 }
 
 /// Replaces the title's band choice of streamed textures in the image at
 /// `base` ([`stream_band`]), if it is a build we have it for: the texture
 /// detail of the menu then takes effect. Call before the title runs.
 pub fn stream_band_choice(blake3_hex: &str, base: usize) {
+    stream_speed::install(blake3_hex, base);
     const WITHOUT: &str = "the texture detail option does nothing";
     let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_band) else {
         tracing::warn!("hook: none for this build (tex_stream_band_from_thresholds): {WITHOUT}");
@@ -2615,6 +2649,20 @@ static SETTINGS_APPLY: AtomicUsize = AtomicUsize::new(0);
 static SETTINGS_UPDATE: AtomicUsize = AtomicUsize::new(0);
 /// `frame_settings_mgr_needs_update` as it was.
 static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
+
+static LOD_INIT: AtomicUsize = AtomicUsize::new(0);
+static WORLD_LOD: AtomicUsize = AtomicUsize::new(0);
+
+// Let the initializer finish its vector stores. Only the first lane is
+// owned by the object distance setting. The caller ignores the return.
+extern "system" fn lod_init() {
+    // SAFETY: the checked initializer takes no arguments.
+    let original: extern "system" fn() = unsafe { std::mem::transmute(LOD_INIT.load(Ordering::Acquire)) };
+    original();
+    // SAFETY: the build table names the aligned float just initialized
+    // on this thread, before control returns to the world startup code.
+    unsafe { larp_hle::settings::lod_initialized(WORLD_LOD.load(Ordering::Acquire) as *mut f32) };
+}
 
 /// In place of `frame_settings_mgr_apply(manager, settings, flag)`: the
 /// layer's settings go into the block (`larp_hle::settings`), then the
@@ -2650,7 +2698,7 @@ extern "system" fn settings_updated(manager: usize) -> u64 {
 extern "system" fn settings_asked(manager: usize) -> u64 {
     // SAFETY: the title's settings manager, at the entry of its update's
     // condition.
-    unsafe { larp_hle::settings::asking(manager) };
+    unsafe { larp_hle::settings::asking(manager, WORLD_LOD.load(Ordering::Acquire) as *const f32) };
     // SAFETY: the function as it was, with its argument.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_ASK.load(Ordering::Acquire)) };
     original(manager)
@@ -3019,6 +3067,14 @@ pub fn settings(blake3_hex: &str, base: usize) {
             tracing::warn!("settings: frame_settings_mgr_apply at title+{:#x} not placed: {e}; the title's settings are not changed", f.rva);
             return;
         }
+    }
+    WORLD_LOD.store(base + m.world_lod, Ordering::Release);
+    let f = &m.lod_init;
+    // SAFETY: same hash-checked image, before any title code runs.
+    if let Err(e) = unsafe {
+        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, lod_init as *const () as usize, &LOD_INIT)
+    } {
+        tracing::warn!("settings: world LOD initialization hook unavailable: {e}");
     }
     let f = &m.needs_update;
     // SAFETY: as above.
@@ -3848,6 +3904,19 @@ mod backbuffer_budget_tests {
     use crate::mods::UltrawideTarget;
 
     #[test]
+    fn a_scaled_ui_plane_requires_both_budgets_and_installed_map_hooks() {
+        use super::approved_ui_plane;
+        use larp_gpu::console::Console::{SeriesS, SeriesX};
+
+        let ui = Some((5160, 2160));
+        assert_eq!(approved_ui_plane(ui, true, SeriesX, || true), ui);
+        assert_eq!(approved_ui_plane(ui, true, SeriesX, || false), None);
+        assert_eq!(approved_ui_plane(ui, false, SeriesX, || panic!()), None);
+        assert_eq!(approved_ui_plane(None, true, SeriesX, || panic!()), None);
+        assert_eq!(approved_ui_plane(ui, true, SeriesS, || panic!()), None);
+    }
+
+    #[test]
     fn only_listed_sizes_are_budgeted_before_the_title_runs() {
         for size in larp_game::settings::TITLE_SIZES {
             assert_eq!(budget_now(Some(size)), Some(size));
@@ -3860,21 +3929,24 @@ mod backbuffer_budget_tests {
     #[test]
     fn budgets_match_the_title_at_every_listed_output() {
         // Series X stock (two 4K buffers) and Series S stock (1080p + the UI plane's 4K set).
-        assert_eq!(backbuffer_budget_for(3840, 2160, None), Some(0x0400_0000));
-        assert_eq!(backbuffer_budget_for(1920, 1080, None), Some(0x0520_0000));
-        assert_eq!(backbuffer_budget_for(2560, 1440, None), Some(0x05E0_0000));
-        assert_eq!(backbuffer_budget_for(1664, 936, None), Some(0x04E0_0000));
-        assert_eq!(backbuffer_budget_for(1280, 720, None), Some(0x0480_0000));
-        assert_eq!(backbuffer_budget_for(0, 0, None), None);
+        assert_eq!(backbuffer_budget_for(3840, 2160, None, false), Some(0x0400_0000));
+        // LARP_4K_UI_PLANE=1 adds the interface's own 4K set.
+        assert_eq!(backbuffer_budget_for(3840, 2160, None, true), Some(0x0800_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1080, None, true), Some(0x0520_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1080, None, false), Some(0x0520_0000));
+        assert_eq!(backbuffer_budget_for(2560, 1440, None, false), Some(0x05E0_0000));
+        assert_eq!(backbuffer_budget_for(1664, 936, None, false), Some(0x04E0_0000));
+        assert_eq!(backbuffer_budget_for(1280, 720, None, false), Some(0x0480_0000));
+        assert_eq!(backbuffer_budget_for(0, 0, None, false), None);
     }
 
     #[test]
     fn budgets_at_16_10_hold_the_larger_ui_plane() {
         // The output's two buffers and the UI plane's two at 3840x2400, or
         // 3878x2424 (31x19 tiles) with the native-scale pause map adjustment.
-        assert_eq!(backbuffer_budget_for(2560, 1600, None), Some(0x0680_0000));
-        assert_eq!(backbuffer_budget_for(1920, 1200, None), Some(0x05A0_0000));
-        assert_eq!(backbuffer_budget_for(3840, 2400, None), Some(0x0920_0000));
+        assert_eq!(backbuffer_budget_for(2560, 1600, None, false), Some(0x0680_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1200, None, false), Some(0x05A0_0000));
+        assert_eq!(backbuffer_budget_for(3840, 2400, None, false), Some(0x0920_0000));
     }
 
     #[test]
@@ -3902,10 +3974,10 @@ mod backbuffer_budget_tests {
         ] {
             let ui = larp_ultrawide::ui_size((w, h));
             assert_eq!(ui, larp_game::settings::ui_plane(w, h));
-            assert_eq!(backbuffer_budget_for(w, h, Some(ui)), Some(expected), "{w}x{h}");
+            assert_eq!(backbuffer_budget_for(w, h, Some(ui), false), Some(expected), "{w}x{h}");
         }
-        assert_eq!(backbuffer_budget_for(3440, 1440, Some((6450, 2700))), Some(0x0B60_0000));
-        assert_eq!(backbuffer_budget_for(3840, 2160, Some((3840, 2160))), Some(0x0800_0000));
+        assert_eq!(backbuffer_budget_for(3440, 1440, Some((6450, 2700)), false), Some(0x0B60_0000));
+        assert_eq!(backbuffer_budget_for(3840, 2160, Some((3840, 2160)), false), Some(0x0800_0000));
     }
 
     #[test]

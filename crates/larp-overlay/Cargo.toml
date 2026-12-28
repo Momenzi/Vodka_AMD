@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 ab_glyph = "0.2"
+# The kerning and tabular figures that ab_glyph does not read. It already uses this version.
+ttf-parser = "0.25"
 
 [lints]
 workspace = true

@@ -698,7 +698,8 @@ pub(crate) struct TablePlan {
     pub(crate) halves: Vec<u32>,
     pub(crate) half_dwords: Vec<u32>,
     /// The entries whose dword the shader takes as a view's slot alone
-    /// (`slot_views`), as bits (entry k is bit k % 64 of word k / 64);
+    /// (`slot_views`), and those whose reads need the view's end
+    /// ([`ended_entries`]), as bits (entry k is bit k % 64 of word k / 64);
     /// `every_slot`: every entry of the table. At the others a buffer
     /// view's bytes may be named by their place.
     pub(crate) slot_bits: Vec<u64>,
@@ -790,8 +791,51 @@ impl InlinePlan {
     }
 }
 
+/// Whether the records of [`ended_entries`] get views with an end: on unless
+/// `LARP_HIT_RECORD_ENDS=0` (or another off word).
+///
+/// Adapted from LarpCity `#1150` (`gamingwithhomie`, idea: `ZakME (clubsandwich)`,
+/// `GPL-3.0-or-later`).
+fn parse_hit_record_ends(raw: Option<&std::ffi::OsStr>) -> bool {
+    const WORDS: &[&str] = &["0", "off", "false", "no", "1", "on", "true", "yes"];
+    !matches!(
+        larp_core::switch::word_in("LARP_HIT_RECORD_ENDS", raw, WORDS),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn hit_record_ends() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_hit_record_ends(std::env::var_os("LARP_HIT_RECORD_ENDS").as_deref()))
+}
+
+/// The table entries (root parameter, entry) whose reads may pass the end of the title's view
+/// and rely on the zeros the console gives there. A buffer view named by its bytes' place has no
+/// end (`larp_shader::emit::BYTES_IN_HEAP`): such a read would return whatever memory follows.
+///
+/// They are the 64-byte records of the programs that look up what a ray hit: an object drawn in
+/// a batch reads its paint there by its number in the batch, and where the batch has no paint of
+/// its own the title binds one record, so that every object but the first reads past it. The
+/// programs are known by the two lists of the scene's records that only they read, of 68 and of
+/// 116 bytes each.
+fn ended_entries(table_used: &[larp_shader::UsedResource]) -> Vec<(u8, u32)> {
+    let records = |stride| {
+        table_used
+            .iter()
+            .filter(move |u| u.kind == larp_shader::ResourceType::Srv && u.stride == stride)
+    };
+    if records(68).next().is_none() || records(116).next().is_none() {
+        return Vec::new();
+    }
+    records(64).map(|u| (u.slot, u.table_offset_dwords / 8)).collect()
+}
+
 impl Plan {
     pub(super) fn of(t: &Translated) -> Plan {
+        Self::of_with(t, hit_record_ends())
+    }
+
+    fn of_with(t: &Translated, end_hit_records: bool) -> Plan {
         use larp_shader::RootType;
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
@@ -808,6 +852,7 @@ impl Plan {
                 .map(|u| (u.slot, u.dword));
         }
         let table_used: Vec<_> = t.used.iter().filter(|u| u.root == RootType::Table).copied().collect();
+        let ended = if end_hit_records { ended_entries(&table_used) } else { Vec::new() };
         let mut slots: Vec<u8> = host
             .user_data
             .iter()
@@ -855,7 +900,13 @@ impl Plan {
                     half_dwords,
                     slot_bits: {
                         let mut bits = Vec::new();
-                        for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {
+                        for v in host
+                            .slot_views
+                            .iter()
+                            .filter(|v| v.1 != larp_shader::emit::EVERY_ENTRY)
+                            .chain(&ended)
+                            .filter(|v| v.0 == slot)
+                        {
                             let at = v.1 as usize / 64;
                             if bits.len() <= at {
                                 bits.resize(at + 1, 0u64);
@@ -1005,59 +1056,121 @@ impl BindTrace {
 /// others for that PSO wait; every later bind skips the lock after a single
 /// acquire load. The locks are striped by PSO address so first
 /// binds of different PSOs mostly still run in parallel.
-/// `LARP_PSO_FIRST_BIND_LOCK=0` turns this off.
+///
+/// On NVIDIA first binds of PSOs with a shader in common take turns too. The
+/// fault at `0x444` kept coming with a lock per PSO (RTX 5060 and 5060 Ti with
+/// DLSS frame generation, driver 621.47): such PSOs can share the driver's
+/// object, which a lock by PSO address cannot see. That is the suspected
+/// cause, the fault has not been reproduced here. One turn for all of them
+/// cost a hitch of 100 ms where many new PSOs came at once.
+/// `LARP_PSO_FIRST_BIND_LOCK=0` turns this off, `pso` locks each PSO alone,
+/// `all` takes one turn for all.
 #[derive(Default)]
 pub(crate) struct FirstBind(AtomicBool);
 
 /// Lock stripes for [`FirstBind`]: a power of two.
-const FIRST_BIND_STRIPES: usize = 64;
+const FIRST_BIND_STRIPES: usize = 256;
 
 static FIRST_BIND_LOCKS: [Mutex<()>; FIRST_BIND_STRIPES] =
     [const { Mutex::new(()) }; FIRST_BIND_STRIPES];
 
-fn first_bind_lock_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_first_bind_lock(std::env::var("LARP_PSO_FIRST_BIND_LOCK").ok().as_deref()))
+/// Which first binds wait for each other.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FirstBindLock {
+    Off,
+    /// Those of one PSO.
+    PerPso,
+    /// Those of PSOs with a shader in common.
+    Shaders,
+    /// All of them.
+    OneTurn,
 }
 
-/// On unless the variable is `0`, `off`, `false` or `no`.
-fn parse_first_bind_lock(raw: Option<&str>) -> bool {
-    !raw.map(str::trim).is_some_and(|v| {
-        ["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off))
+impl FirstBindLock {
+    /// The stripes to take, in the one order every thread takes them in.
+    /// `shaders` is the pipeline's name, `[vertex <hash>, pixel <hash>]`.
+    fn stripes(self, key: usize, shaders: &str) -> Vec<usize> {
+        match self {
+            Self::Off => Vec::new(),
+            Self::PerPso => vec![first_bind_stripe(key)],
+            Self::OneTurn => vec![0],
+            Self::Shaders => {
+                let mut stripes: Vec<usize> = shaders
+                    .split(|c: char| !c.is_ascii_hexdigit())
+                    .filter(|hash| hash.len() == 16)
+                    .filter_map(|hash| u64::from_str_radix(hash, 16).ok())
+                    .map(|hash| first_bind_stripe(hash as usize))
+                    .collect();
+                if stripes.is_empty() {
+                    stripes.push(first_bind_stripe(key));
+                }
+                stripes.sort_unstable();
+                stripes.dedup();
+                stripes
+            }
+        }
+    }
+}
+
+fn first_bind_lock() -> FirstBindLock {
+    static LOCK: OnceLock<FirstBindLock> = OnceLock::new();
+    *LOCK.get_or_init(|| {
+        parse_first_bind_lock(std::env::var("LARP_PSO_FIRST_BIND_LOCK").ok().as_deref(), crate::vendor::nvidia())
     })
+}
+
+/// Off with `0`, `off`, `false` or `no`, else as `pso` or `all` ask, and by
+/// shared shaders on NVIDIA alone.
+fn parse_first_bind_lock(raw: Option<&str>, nvidia: bool) -> FirstBindLock {
+    let raw = raw.map_or("", str::trim);
+    if ["0", "off", "false", "no"].iter().any(|off| raw.eq_ignore_ascii_case(off)) {
+        FirstBindLock::Off
+    } else if raw.eq_ignore_ascii_case("all") {
+        FirstBindLock::OneTurn
+    } else if nvidia && !raw.eq_ignore_ascii_case("pso") {
+        FirstBindLock::Shaders
+    } else {
+        FirstBindLock::PerPso
+    }
 }
 
 /// The stripe for the object at `key`: its low bits are alignment, so mix
 /// the address before taking the stripe.
 fn first_bind_stripe(key: usize) -> usize {
     let mixed = (key as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (mixed >> 58) as usize & (FIRST_BIND_STRIPES - 1)
+    (mixed >> 56) as usize & (FIRST_BIND_STRIPES - 1)
 }
 
 impl FirstBind {
-    /// Runs `bind` for the object at `key`: under its stripe's lock until a
-    /// first bind of it has returned, then without any lock.
-    pub(crate) fn run<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
-        self.run_if(first_bind_lock_enabled, key, bind)
+    /// Runs `bind` for the object at `key`, made of `shaders`: under its
+    /// stripes' locks until a first bind of it has returned, then without any.
+    pub(crate) fn run<R>(&self, key: usize, shaders: &str, bind: impl FnOnce() -> R) -> R {
+        self.run_with(first_bind_lock, key, shaders, bind)
     }
 
-    /// [`FirstBind::run`], with the lock only if `enabled`, which is asked
+    /// [`FirstBind::run`], with the lock that `lock` names, which is asked
     /// only while no first bind has returned.
     #[inline]
-    fn run_if<R>(&self, enabled: impl FnOnce() -> bool, key: usize, bind: impl FnOnce() -> R) -> R {
+    fn run_with<R>(
+        &self, lock: impl FnOnce() -> FirstBindLock, key: usize, shaders: &str, bind: impl FnOnce() -> R,
+    ) -> R {
         // Acquire: whatever the finished first bind did happens before ours.
-        if self.0.load(std::sync::atomic::Ordering::Acquire) || !enabled() {
+        if self.0.load(std::sync::atomic::Ordering::Acquire) {
             return bind();
         }
-        self.run_locked(key, bind)
+        match lock() {
+            FirstBindLock::Off => bind(),
+            lock => self.run_locked(&lock.stripes(key, shaders), bind),
+        }
     }
 
     #[cold]
     #[inline(never)]
-    fn run_locked<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+    fn run_locked<R>(&self, stripes: &[usize], bind: impl FnOnce() -> R) -> R {
         // `SetPipelineState` returns nothing and does not call back into the
         // layer, so a poisoned stripe guards nothing broken.
-        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap_or_else(|e| e.into_inner());
+        let _held: Vec<_> =
+            stripes.iter().map(|&s| FIRST_BIND_LOCKS[s].lock().unwrap_or_else(|e| e.into_inner())).collect();
         let result = bind();
         self.0.store(true, std::sync::atomic::Ordering::Release);
         result
@@ -1119,13 +1232,72 @@ pub(crate) struct HostPipeline {
     built: BuiltPipeline,
     /// Record-time decisions for the final selection of stages and translations.
     pub(crate) indirect: crate::indirect::PipelineFlags,
-    /// Whether any thread has finished binding the PSO yet ([`FirstBind`]).
+    pub(crate) bindings: BindingPlan,
+    /// The raw reflection form of one of Beer RR's five programs.
+    pub(crate) raw: Option<Box<super::rr_raw::RawSibling>>,
+    /// Whether any thread has finished binding the stock PSO yet ([`FirstBind`]).
     pub(crate) first_bind: FirstBind,
     pub(crate) static_data_params: u64,
     pub(crate) rtas_params: u64,
     /// Parallel to built.stages, empty unless sharing or content replay needs it.
     pub(crate) view_uses: Box<[StageViews]>,
     pub(crate) share_inputs: bool,
+}
+
+// 2026-12-26: prepare binding decisions with the final pipeline, following
+// CoinTosser and contributors' Hustler (GPL-3.0-or-later), via Darner.
+// https://git.gtahub.st/skodar/CoinTosser/src/commit/9defafee4e0b46765a5570410f801e10ba3e9fa3/crates/hustler-pc/src/render/plan.rs
+/// Only the shape of a bind. Heap availability, epochs and cache hits stay live.
+#[derive(Default)]
+pub(crate) struct BindingPlan {
+    pub(crate) view_heap: bool,
+    pub(crate) epochs: bool,
+    pub(crate) root_srvs: bool,
+    // Compute, or vertex/mesh and an optional pixel stage (including a quad variant).
+    stages: [StageBindings; 2],
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct StageBindings {
+    pub(crate) views: bool,
+    /// Only promoted UAVs affect this decision.
+    pub(crate) read_only: bool,
+    pub(crate) fits_cache: bool,
+}
+
+impl StageBindings {
+    fn new(stage: &Stage) -> Self {
+        let read_only = stage.promoted_table_uavs.is_empty() && stage.promoted_uav_bundle.is_none();
+        let views = stage.plan.inline.as_ref().is_some_and(|p| p.v2)
+            || !stage.promoted_table_srvs.is_empty() || stage.promoted_bundle.is_some() || !read_only;
+        let args = stage.promoted_srvs.len() + stage.promoted_table_srvs.len()
+            + usize::from(stage.promoted_bundle.is_some()) + stage.promoted_cbvs.len();
+        Self { views, read_only, fits_cache: (1..=crate::draw::PROMOTED_STAGE_MAX_ARGS).contains(&args) }
+    }
+}
+
+impl BindingPlan {
+    fn new(stages: &[Stage]) -> Self {
+        let mut plan = Self::default();
+        for (i, stage) in stages.iter().enumerate() {
+            let binding = StageBindings::new(stage);
+            // Both inline versions request heap setup. Only v2 itself adds promoted views.
+            plan.view_heap |= stage.plan.lists || stage.plan.inline.is_some() || binding.views;
+            plan.root_srvs |= !stage.promoted_srvs.is_empty();
+            plan.epochs |= !stage.promoted_cbvs.is_empty();
+            if let Some(slot) = plan.stages.get_mut(i) {
+                *slot = binding;
+            }
+        }
+        plan.epochs |= plan.view_heap || plan.root_srvs;
+        plan
+    }
+
+    #[inline]
+    pub(crate) fn stage(&self, index: usize, stage: &Stage) -> StageBindings {
+        // If the builder grows another stage, keep binding it directly.
+        self.stages.get(index).copied().unwrap_or_else(|| StageBindings::new(stage))
+    }
 }
 
 /// Index into the finished stage's consumer arrays. They already carry
@@ -1355,6 +1527,68 @@ fn sun_tile_lean_compute_guard(shaders: &[Arc<Shader>]) -> bool {
     matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
 }
 
+/// Shader hashes from `LARP_LEAN_SHADERS` (skuza-oss/vodka#2171): a pipeline with any of
+/// them runs every stage unpromoted and unreplaced, like the sun-tile guard,
+/// on any GPU. The unpromoted translation is made on first use, so
+/// narrowing down a promoted-binding artifact needs no Prepare Shaders run,
+/// unlike `LARP_PROMOTE_BINDINGS=0`.
+fn lean_shader_list() -> &'static [String] {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        let list = parse_lean_shaders(std::env::var("LARP_LEAN_SHADERS").ok().as_deref());
+        if !list.is_empty() {
+            tracing::info!(?list, "LARP_LEAN_SHADERS: these shaders run with unpromoted bindings");
+        }
+        list
+    })
+}
+
+/// The 16-digit hex hashes in `value`, separated by commas, semicolons or
+/// whitespace. A `0x` prefix and case are ignored; anything else is skipped
+/// with a warning.
+fn parse_lean_shaders(value: Option<&str>) -> Vec<String> {
+    let mut list = Vec::new();
+    for item in value.unwrap_or("").split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        if item.is_empty() {
+            continue;
+        }
+        let hash = item.strip_prefix("0x").or_else(|| item.strip_prefix("0X")).unwrap_or(item).to_ascii_lowercase();
+        if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !list.contains(&hash) {
+                list.push(hash);
+            }
+        } else {
+            tracing::warn!(item, "LARP_LEAN_SHADERS: skipped, not a 16-digit shader hash");
+        }
+    }
+    list
+}
+
+/// Whether a pipeline with these shaders has a listed one (`lean_shader_list`).
+fn listed_lean(shaders: &[Arc<Shader>], list: &[String]) -> bool {
+    !list.is_empty() && shaders.iter().any(|s| list.iter().any(|h| *h == s.hash))
+}
+
+/// Why a new host pipeline runs its unpromoted translation, if it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lean {
+    /// The sun-tile guard (`sun_tile_lean_compute_guard`).
+    SunTile,
+    /// A shader listed in `LARP_LEAN_SHADERS`.
+    Listed,
+}
+
+/// What [`HostPipeline::new`] builds with: the sun-tile guard first, then the list.
+fn lean_for(shaders: &[Arc<Shader>], list: &[String]) -> Option<Lean> {
+    if sun_tile_lean_compute_guard(shaders) {
+        Some(Lean::SunTile)
+    } else if listed_lean(shaders, list) {
+        Some(Lean::Listed)
+    } else {
+        None
+    }
+}
+
 /// #2810: enumerate complete stage translations in a fixed order. Each
 /// retry rebuilds the root layout and PSO from the original shader pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1444,13 +1678,26 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
-        let guarded = sun_tile_lean_compute_guard(shaders);
-        if guarded {
+        let reason = lean_for(shaders, lean_shader_list());
+        if reason == Some(Lean::SunTile) {
             static LOGGED: std::sync::Once = std::sync::Once::new();
             LOGGED.call_once(|| {
                 tracing::info!(?shaders, "sun-tile guard active: using unpromoted bindings");
             });
         }
+        if reason == Some(Lean::Listed) {
+            // Once per listed shader: a shared vertex shader can be in thousands of pipelines.
+            static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            for s in shaders.iter().filter(|s| lean_shader_list().contains(&s.hash)) {
+                if !seen.contains(&s.hash) {
+                    seen.push(s.hash.clone());
+                    tracing::info!(?shaders, "LARP_LEAN_SHADERS: first pipeline with {} uses unpromoted bindings", s.hash);
+                }
+            }
+        }
+        // Either reason keeps the whole pipeline on unpromoted, uninlined stages.
+        let guarded = reason.is_some();
         let lean = if guarded { LeanStages::All } else { LeanStages::None };
         let build = || BuiltPipeline::build(shaders, g, quad, false, lean);
         let inline_only = !guarded && matches!(shaders, [cs] if cs.stage == "compute"
@@ -1483,10 +1730,51 @@ impl HostPipeline {
             &built.stages, crate::draw::bind_unified(),
             crate::draw::promoted_content_replay_enabled().then_some(static_data_params),
         );
+        let bindings = BindingPlan::new(&built.stages);
         let indirect = crate::indirect::PipelineFlags::new(&built.stages);
+        let raw = match &built.stages[..] {
+            [stage] if built.compute => super::rr_raw::RawSibling::of(stage, &built.root),
+            _ => None,
+        };
         Some(HostPipeline {
-            built, indirect, first_bind: FirstBind::default(), static_data_params, rtas_params, view_uses, share_inputs,
+            built, indirect, bindings, raw, first_bind: FirstBind::default(), static_data_params, rtas_params, view_uses, share_inputs,
         })
+    }
+}
+
+impl HostPipeline {
+    /// Select the first-bind guard together with its pipeline. A missing or
+    /// refused raw variant falls back to both stock values.
+    #[inline]
+    pub(crate) fn bound_pso(&self, token: crate::rrraw::state::Token) -> (&ID3D12PipelineState, &FirstBind) {
+        self.raw.as_ref().and_then(|raw| raw.bound(token)).unwrap_or((&self.pso, &self.first_bind))
+    }
+
+    pub(crate) fn raw_program(&self) -> Option<u64> {
+        self.raw_programs().next()
+    }
+
+    pub(crate) fn raw_programs(&self) -> impl Iterator<Item = u64> + Clone + '_ {
+        self.stages.iter().filter_map(super::rr_raw::program_of)
+    }
+
+    pub(crate) fn raw_executed(
+        &self,
+        list: &crate::host::HostList,
+        program: u64,
+        token: crate::rrraw::state::Token,
+        boot: Option<crate::rrraw::state::BootFrame>,
+        pso: usize,
+    ) {
+        use crate::rrraw::state::{BootNote, Taint, boot_note, note_bound, taint};
+        let sibling = self.raw.as_ref().and_then(|raw| raw.bound(token))
+            .is_some_and(|(raw, _)| raw.as_raw() as usize == pso);
+        match boot {
+            Some(frame) => boot_note(list, frame, BootNote::Dispatch { program, sibling }),
+            None if sibling => note_bound(program, token),
+            None if token.raw => taint(Taint::Refused(crate::rrraw::SIBLING_ABSENT)),
+            None => {}
+        }
     }
 }
 
@@ -2973,6 +3261,60 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn binding_plan_tracks_final_stages_and_promotion_limits() {
+        let mut s = binding_stage(false);
+        let plan = BindingPlan::new(std::slice::from_ref(&s));
+        let first = plan.stage(0, &s);
+        assert!(plan.epochs && plan.view_heap && plan.root_srvs);
+        assert!(first.views && !first.read_only && first.fits_cache);
+
+        s.promoted_table_uavs.clear();
+        s.promoted_uav_bundle = None;
+        s.promoted_table_srvs.clear();
+        s.promoted_bundle = None;
+        s.promoted_srvs.clear();
+        s.promoted_cbvs.clear();
+        let stages = [s, binding_stage(false)];
+        let plan = BindingPlan::new(&stages);
+        let first = plan.stage(0, &stages[0]);
+        assert!(!first.views && first.read_only && !first.fits_cache);
+        assert!(plan.view_heap && plan.epochs && plan.root_srvs);
+        assert!(!plan.stage(1, &stages[1]).read_only);
+
+        let [mut s, ..] = stages;
+        let initial = BindingPlan::new(std::slice::from_ref(&s));
+        assert!(!initial.epochs && !initial.view_heap && !initial.root_srvs);
+        for count in [1, crate::draw::PROMOTED_STAGE_MAX_ARGS, crate::draw::PROMOTED_STAGE_MAX_ARGS + 1] {
+            s.promoted_cbvs.resize(count, (0, 0, 0));
+            let plan = BindingPlan::new(std::slice::from_ref(&s));
+            assert!(plan.epochs && !plan.view_heap && !plan.root_srvs);
+            assert_eq!(plan.stage(0, &s).fits_cache, count <= crate::draw::PROMOTED_STAGE_MAX_ARGS);
+        }
+    }
+
+    #[test]
+    fn binding_plan_distinguishes_lists_and_inline_versions() {
+        let mut s = binding_stage(false);
+        s.promoted_table_uavs.clear();
+        s.promoted_uav_bundle = None;
+        s.promoted_table_srvs.clear();
+        s.promoted_bundle = None;
+        s.promoted_srvs.clear();
+        s.promoted_cbvs.clear();
+        for inline in [None, Some(false), Some(true)] {
+            let mut plan = Plan::of_with(s.translated(), false);
+            plan.lists = inline.is_none();
+            plan.inline = inline.map(|v2| Box::new(InlinePlan {
+                v2, views: Box::default(), reads: Box::default(), tables: 0,
+            }));
+            s.plan = Arc::new(plan);
+            let bindings = BindingPlan::new(std::slice::from_ref(&s));
+            assert!(bindings.view_heap && bindings.epochs);
+            assert_eq!(bindings.stage(0, &s).views, inline == Some(true));
+        }
+    }
+
+    #[test]
     fn indirect_buffer_writes_include_replacements_and_later_stages() {
         use crate::indirect::PipelineFlags;
         let mut stages = [binding_stage(false), binding_stage(false)];
@@ -3249,6 +3591,45 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn lean_shader_list_parses_hashes_and_skips_the_rest() {
+        assert!(parse_lean_shaders(None).is_empty());
+        assert!(parse_lean_shaders(Some("  ")).is_empty());
+        assert_eq!(
+            // A valid hash, its duplicate, a second one in upper case, 17 digits, a doubled
+            // prefix, junk, too short.
+            parse_lean_shaders(Some(
+                "0x2620618869072A85, 2620618869072a85;eb9a057a81d18c42 \t0XEB9A057A81D18C42 26206188690772a85 0x0x2620618869072a85 nope 1234"
+            )),
+            vec!["2620618869072a85".to_owned(), "eb9a057a81d18c42".to_owned()]
+        );
+    }
+
+    #[test]
+    fn listed_lean_matches_any_stage_of_the_pipeline() {
+        let list = parse_lean_shaders(Some("eb9a057a81d18c42"));
+        let vs = guard_shader("vertex", "1111222233334444");
+        let ps = guard_shader("pixel", "eb9a057a81d18c42");
+        assert!(listed_lean(&[vs.clone(), ps.clone()], &list));
+        assert!(listed_lean(&[guard_shader("compute", "eb9a057a81d18c42")], &list));
+        assert!(!listed_lean(&[vs.clone()], &list));
+        assert!(!listed_lean(&[vs, ps], &[]));
+    }
+
+    #[test]
+    fn new_pipelines_choose_the_sun_tile_guard_then_the_list() {
+        let list = parse_lean_shaders(Some("eb9a057a81d18c42,2f03a2df10503cef"));
+        let sun = [guard_shader("compute", "2f03a2df10503cef")];
+        let listed = [guard_shader("vertex", "1111222233334444"), guard_shader("pixel", "eb9a057a81d18c42")];
+        let other = [guard_shader("compute", "1111222233334444")];
+        // The guard wins on every vendor, even when its shader is also listed.
+        assert_eq!(lean_for(&sun, &list), Some(Lean::SunTile));
+        assert_eq!(lean_for(&sun, &[]), Some(Lean::SunTile));
+        assert_eq!(lean_for(&listed, &list), Some(Lean::Listed));
+        assert_eq!(lean_for(&listed, &[]), None);
+        assert_eq!(lean_for(&other, &list), None);
+    }
+
+    #[test]
     fn invalid_pso_can_retry_only_while_promotions_remain() {
         use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
         assert!(retry_lean(true, &E_INVALIDARG.into()));
@@ -3326,13 +3707,56 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn first_bind_lock_is_on_unless_turned_off() {
+    fn first_bind_lock_is_on_unless_turned_off_and_by_shaders_on_nvidia() {
+        use FirstBindLock::*;
         for raw in [None, Some(""), Some("1"), Some("on"), Some(" yes ")] {
-            assert!(parse_first_bind_lock(raw), "{raw:?}");
+            assert_eq!(parse_first_bind_lock(raw, true), Shaders, "{raw:?}");
+            assert_eq!(parse_first_bind_lock(raw, false), PerPso, "{raw:?}");
         }
+        assert_eq!(parse_first_bind_lock(Some(" PSO\r"), true), PerPso);
+        assert_eq!(parse_first_bind_lock(Some("All"), true), OneTurn);
         for raw in [Some("0"), Some(" off\r"), Some("FALSE"), Some("No")] {
-            assert!(!parse_first_bind_lock(raw), "{raw:?}");
+            for nvidia in [false, true] {
+                assert_eq!(parse_first_bind_lock(raw, nvidia), Off, "{raw:?}");
+            }
         }
+    }
+
+    #[test]
+    fn psos_with_a_shader_in_common_share_a_stripe_and_others_do_not() {
+        let lock = |shaders| FirstBindLock::Shaders.stripes(0x7ff0_1234_5670, shaders);
+        let both = lock("[vertex 7affbd5bbaa830f3, pixel 7c649c422f6208e4]");
+        assert_eq!(both.len(), 2);
+        assert!(both.is_sorted(), "one order for all threads: {both:?}");
+        assert!(lock("[vertex 9d0d11bffca13720, pixel 7c649c422f6208e4]").iter().any(|s| both.contains(s)));
+        assert!(lock("[compute 9bdd33d77fb8ca0f]").iter().all(|s| !both.contains(s)));
+        assert_eq!(lock("a name without one"), [first_bind_stripe(0x7ff0_1234_5670)]);
+    }
+
+    #[test]
+    fn first_binds_of_different_psos_with_one_shader_never_overlap() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let names = [
+            "[vertex 7affbd5bbaa830f3, pixel 7c649c422f6208e4]",
+            "[vertex 9d0d11bffca13720, pixel 7c649c422f6208e4]",
+        ];
+        let (running, most, start) = (AtomicUsize::new(0), AtomicUsize::new(0), std::sync::Barrier::new(8));
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let (running, most, start) = (&running, &most, &start);
+                scope.spawn(move || {
+                    let first = FirstBind::default();
+                    start.wait();
+                    first.run_with(|| FirstBindLock::Shaders, 0x7ff0_1234_5670 + i * 0x100, names[i % 2], || {
+                        most.fetch_max(running.fetch_add(1, SeqCst) + 1, SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        running.fetch_sub(1, SeqCst);
+                    });
+                    assert!(first.done());
+                });
+            }
+        });
+        assert_eq!(most.into_inner(), 1);
     }
 
     #[test]
@@ -3354,7 +3778,7 @@ pub(super) mod tests {
             let (entered, is_in) = channel();
             let (let_go, go) = channel::<()>();
             scope.spawn(move || {
-                first.run_if(|| true, key, || {
+                first.run_with(|| FirstBindLock::PerPso, key, "", || {
                     entered.send(()).unwrap();
                     go.recv().unwrap();
                     finished.store(true, SeqCst);
@@ -3370,12 +3794,12 @@ pub(super) mod tests {
                 .map(|_| {
                     let asked = asked.clone();
                     scope.spawn(move || {
-                        // `enabled` is asked on the way to the lock alone.
-                        let enabled = || {
+                        // `lock` is asked on the way to the lock alone.
+                        let lock = || {
                             asked.send(()).unwrap();
-                            true
+                            FirstBindLock::PerPso
                         };
-                        first.run_if(enabled, key, || finished.load(SeqCst))
+                        first.run_with(lock, key, "", || finished.load(SeqCst))
                     })
                 })
                 .collect();
@@ -3392,7 +3816,7 @@ pub(super) mod tests {
         // Once a bind has finished, others run side by side, even while the
         // stripe is held (here by this thread), and do not ask for the policy.
         let _held = stripe.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(first.run_if(|| unreachable!(), key, || 7), 7);
+        assert_eq!(first.run_with(|| unreachable!(), key, "", || 7), 7);
     }
 
     #[test]
@@ -3400,7 +3824,7 @@ pub(super) mod tests {
         let key = 0x7ff0_1234_5670;
         let first = FirstBind::default();
         let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(first.run_if(|| false, key, || 7), 7);
+        assert_eq!(first.run_with(|| FirstBindLock::Off, key, "", || 7), 7);
         assert!(!first.done(), "nothing is noted of it");
     }
 
@@ -3896,5 +4320,84 @@ pub(super) mod tests {
             vis: D3D12_SHADER_VISIBILITY_ALL.0,
         };
         assert_ne!(k1, k14);
+    }
+
+    /// Only the programs that read the scene's records of 68 and of 116 bytes get a view of their
+    /// own for each list of 64-byte records.
+    #[test]
+    fn programs_that_look_up_ray_hits_get_an_end_on_their_64_byte_records() {
+        use larp_shader::ResourceType::{Srv, Uav};
+        let list = |kind, slot, entry: u32, stride| larp_shader::UsedResource {
+            kind,
+            root: larp_shader::RootType::Table,
+            table_offset_dwords: entry * 8,
+            lower_bound: entry,
+            stride,
+            dwords: 8,
+            user_data: 0,
+            slot,
+        };
+        let bits = |used: &[larp_shader::UsedResource], slot_views: &[(u8, u32)], end_hit_records: bool| {
+            let mut host = binding_stage(false).translated().host.clone();
+            host.stage = larp_shader::HwStage::Cs;
+            host.slot_views = slot_views.to_vec();
+            let translated = Translated {
+                host,
+                used: used.to_vec(),
+                stores: false,
+                stores_by_address: false,
+                stores_images: false,
+                threads: None,
+                replaced: false,
+                dxil: Default::default(),
+                plan: OnceLock::new(),
+            };
+            let plan = Plan::of_with(&translated, end_hit_records);
+            let mut entries: Vec<(u8, usize)> = Vec::new();
+            for table in &plan.tables {
+                assert!(!table.every_slot);
+                for (at, word) in table.slot_bits.iter().enumerate() {
+                    entries.extend((0..64).filter(|k| word & (1 << k) != 0).map(|k| (table.slot, at * 64 + k)));
+                }
+            }
+            entries
+        };
+        let lookup = [
+            list(Srv, 2, 7, 64),
+            list(Srv, 2, 13, 4),
+            list(Srv, 2, 28, 116),
+            list(Srv, 2, 29, 68),
+            list(Srv, 2, 70, 64),
+            list(Uav, 2, 31, 64),
+            list(Srv, 3, 5, 64),
+        ];
+        assert_eq!(bits(&lookup, &[], true), [(2, 7), (2, 70), (3, 5)]);
+        // The entries the program itself takes as slots stay beside them.
+        assert_eq!(bits(&lookup, &[(2, 13), (2, 7)], true), [(2, 7), (2, 13), (2, 70), (3, 5)]);
+        // LARP_HIT_RECORD_ENDS=0 leaves only the shader's own slot views.
+        assert_eq!(bits(&lookup, &[], false), []);
+        assert_eq!(bits(&lookup, &[(2, 13)], false), [(2, 13)]);
+        // Without one of the two lists the program looks no hit up, though it reads the same paint.
+        for left_out in [2, 3] {
+            let mut draw = lookup.to_vec();
+            draw.remove(left_out);
+            assert_eq!(bits(&draw, &[], true), []);
+            assert_eq!(bits(&draw, &[(2, 13)], true), [(2, 13)]);
+        }
+        // A written list of the right size is not one of the scene's.
+        let mut written = lookup;
+        written[2].kind = Uav;
+        assert_eq!(bits(&written, &[], true), []);
+    }
+
+    #[test]
+    fn hit_record_ends_switch_is_on_by_default_and_turns_off_on_off_words() {
+        use std::ffi::OsStr;
+        for raw in [None, Some(""), Some("  "), Some("1"), Some("on"), Some("TRUE"), Some(" yes "), Some("garbage")] {
+            assert!(parse_hit_record_ends(raw.map(OsStr::new)), "{raw:?}");
+        }
+        for raw in [Some("0"), Some("off"), Some("OFF"), Some(" false "), Some("No"), Some("0\r")] {
+            assert!(!parse_hit_record_ends(raw.map(OsStr::new)), "{raw:?}");
+        }
     }
 }

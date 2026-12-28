@@ -10,13 +10,13 @@
 //!
 //! Each clamp of a recording writes a place of the list's scratch buffer
 //! of its own (`HostList::indirect_slot`), which stays in the common state
-//! as the host copies do: what orders the record's write before the
-//! clamp's read is the title's barrier to execute-indirect, widened to the
-//! clamp's compute read (`crate::barriers` `Read::widen`), and the clamp's
-//! write before the fetch one global barrier after it
-//! (`crate::barriers::Wait::ClampAfter`). The budget's words are touched
-//! by atomics only (in the source below), between clamps unordered. The
-//! executions that read the scratch record no barrier of their own.
+//! as the host copies do: `crate::barriers::clamp_before` orders the record's
+//! (and optional GPU count's) write before the clamp's compute read, and
+//! `crate::barriers::clamp_after` orders the clamp's write (and return of the
+//! source/count buffers) before the fetch in one per-buffer barrier call. The
+//! budget's words are touched by atomics only (in the source below), between
+//! clamps unordered. The executions that read the scratch record no barrier
+//! of their own.
 //!
 //! When a count buffer is given, threads at or past `min(max, count)` return
 //! immediately without charging the list's budget or reading uninitialized
@@ -406,6 +406,18 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 
 /// The clamp compiled from `source`.
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    let root = root_signature(device)?;
+    let pso = make_pass(device, source, &root)?;
+    Ok(Clamp { root, pso })
+}
+
+/// A compute pipeline over arguments from `source`, with `root`: made by any `D3DCompile`, so
+/// `source` keeps to what [`SOURCE`] does.
+pub(crate) fn make_pass(
+    device: &ID3D12Device,
+    source: &str,
+    root: &ID3D12RootSignature,
+) -> windows::core::Result<ID3D12PipelineState> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -433,25 +445,23 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
                     errors.GetBufferSize(),
                 )
             };
-            tracing::warn!("argument clamp: its shader did not compile: {}", String::from_utf8_lossy(text));
+            tracing::warn!("argument pass: its shader did not compile: {}", String::from_utf8_lossy(text));
         }
         return Err(e);
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
-    let root = root_signature(device)?;
     // SAFETY: the blob's own bytes.
     unsafe {
         let bytes =
             std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
             CS: D3D12_SHADER_BYTECODE {
                 pShaderBytecode: bytes.as_ptr().cast(),
                 BytecodeLength: bytes.len(),
             },
             ..Default::default()
-        })?;
-        Ok(Clamp { root, pso })
+        })
     }
 }
 
@@ -575,9 +585,16 @@ pub(crate) const PART: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
 pub(crate) const PART_BYTES: u64 = size_of::<D3D12_DISPATCH_ARGUMENTS>() as u64;
 const SPLIT_BYTES: u64 = SPLIT as u64 * PART_BYTES;
 
+fn adaptive_split_setting(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
 pub(crate) fn adaptive_split_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_INDIRECT_ADAPTIVE_SPLIT").is_ok_and(|s| s.trim() == "1"))
+    *ON.get_or_init(|| adaptive_split_setting(std::env::var("LARP_INDIRECT_ADAPTIVE_SPLIT").ok().as_deref()))
 }
 
 /// Only one-dimensional lists with a known entry layout. A texture by
@@ -628,12 +645,17 @@ fn tile_list(hash: &str, threads: Option<[u32; 3]>) -> Option<TileList> {
 pub(crate) struct PipelineFlags {
     pub(crate) bound: Option<Bound>,
     pub(crate) guarded: bool,
+    /// [`CAPPED`]: bounded whatever `LARP_GUARD_RT_DISPATCH` says.
+    pub(crate) capped: bool,
     pub(crate) water_resolve: bool,
     pub(crate) hair_resolve: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) hair_views: &'static [(usize, u64)],
     window_mask: bool,
     pub(crate) writes_buffers: bool,
     pub(crate) rr_view: bool,
     pub(crate) rr_hit_distance: bool,
+    pub(crate) rr_water_fallback: bool,
     pub(crate) rr_water: bool,
     pub(crate) split_flags: SplitFlags,
     layout: Option<TileList>,
@@ -648,8 +670,10 @@ impl PipelineFlags {
         Self {
             bound: first.and_then(|_| bounded(hash)),
             guarded: guarded(hash),
+            capped: hash == CAPPED,
             water_resolve: hash.eq_ignore_ascii_case("9a33a94e28209a2f"),
             hair_resolve: crate::hairtables::resolves(hash),
+            hair_views: crate::hairtables::views(hash),
             // PS_DistantWindowEmissivesDeferred reads arguments and instances
             // written by window culling (#3340, #4360 by @BUZZARDGTA and @Obuk0).
             window_mask: stages.iter().any(|s| s.shader.stage == "pixel" && s.shader.hash == "a09dcf112c9345a7"),
@@ -658,6 +682,7 @@ impl PipelineFlags {
                 t.stores || t.replaced
             }),
             rr_view: stages.iter().any(|s| s.shader.hash == "71883e40620a567a"),
+            rr_water_fallback: hash == "441c0b3940ddfa2d",
             rr_hit_distance: stages.iter().any(|s| s.shader.hash == "63381c3250b287fa"),
             // The title's water ray prepass, without and with screen-space hits.
             rr_water: matches!(hash, "049459e0c78e0d50" | "11276d0c8bbe180a"),
@@ -685,7 +710,7 @@ impl PipelineFlags {
 /// one dispatch that a program with a group base runs
 /// (`larp_shader::emit::USER_GROUP_BASE`), from [`OVER`] or a large
 /// redirected full-resolution water resolve, into a
-/// device-local scratch buffer ([`record_clamp_at`]). Each of the [`SPLIT`]
+/// device-local scratch buffer ([`clamp_into_at`]). Each of the [`SPLIT`]
 /// consecutive records covers up to [`PART`] groups in x, with unused
 /// records set to zero groups. Returns the buffer and its starting offset.
 pub(crate) fn bound_split(
@@ -838,8 +863,9 @@ pub(crate) fn expand_rect_vertices(count: u32) -> u32 {
 /// Records, in `list`, a fast zero-GS compute pass that expands `TOPO(19)`
 /// indirect `DRAW` (`kind == 0`) or `DRAW_INDEXED` (`kind == 1`) argument
 /// records (`3 -> 6` vertices per rectangle) into device-local scratch memory
-/// followed by [`crate::barriers::Wait::ClampAfter`]. Returns the scratch
-/// buffer, byte offset, and resulting `DRAW` record stride.
+/// bracketed by [`crate::barriers::clamp_before`] and
+/// [`crate::barriers::clamp_after`]. Returns the scratch buffer, byte offset,
+/// and resulting `DRAW` record stride.
 pub(crate) fn expand_rect_draw(
     list: &HostList,
     src: (&ID3D12Resource, u64),
@@ -879,7 +905,7 @@ pub(crate) enum Bound {
     Writer = 1,
     /// The writer adds once per 16x16 tile (32,640 at padded 3840x2176).
     /// The separate packed lighting list also needs its X coordinate
-    /// widened past 4096 render pixels (larp-ultrawide's tiles module).
+    /// widened past 4096 render pixels (larp-shader's wide_tiles module).
     Screen = 2,
     /// No bound is read for it, and nothing read says its record can pass
     /// the limit (it is not one of [`OVER`]); a diagnostics build checks
@@ -894,10 +920,13 @@ pub(crate) enum Bound {
 const OVER: &[&str] = &[
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
     "0f303afc7d91c03a", // TrailMapBlitBlurCombineFade_indirect: 65,536 at any size
+    "1069ceb574bc92ca", // raw reflections' alpha resolve: taken to go as 34992f2b65a789a5
     "1a90e86251be0059", // IndirectApplyDiffusionInScattering: 58,320 at 2160p Quality, ~130,000 native
     "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
     "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
+    "4031c6c05fa7ec48", // raw reflections' opaque resolve: taken to go as 71883e40620a567a
+    "441c0b3940ddfa2d", // raw reflections' water resolve: taken to go as 9a33a94e28209a2f at full size
     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
     "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
     "731a39171b568298", // IndirectApplyDiffusionInScattering_HeatHaze: as 1a90e86251be0059
@@ -1022,6 +1051,24 @@ const GUARDED: &[&str] = &[
     "f76abe011ea678b3", // ScreenProbes_TraceRays_BVH_Mixed_ShaderBinning
 ];
 
+/// The program whose dispatches are always held to the clamp's limits, direct
+/// and indirect: `ptfx_CS_PreRenderViewportSprite`. Two device removals during
+/// explosions ended in it, once behind each kind of dispatch (issue #17).
+const CAPPED: &str = "186de5778eb555c8";
+
+/// The most groups of one dispatch, as the clamp has it (`GROUPS` in
+/// [`SOURCE`]); one of more runs empty.
+const MOST_GROUPS: u64 = 1 << 20;
+
+/// What [`bound_guarded`] makes of one record, for a direct dispatch: at most
+/// [`PART`] groups an axis, and none at all past [`MOST_GROUPS`].
+pub(crate) fn cap_direct(groups: [u32; 3]) -> [u32; 3] {
+    let groups = groups.map(|n| n.min(PART));
+    // Three axes of 16 bits each: the product fits.
+    let all: u64 = groups.into_iter().map(u64::from).product();
+    if all > MOST_GROUPS { [0; 3] } else { groups }
+}
+
 pub(crate) fn guard_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_GUARD_RT_DISPATCH").is_ok_and(|s| s.trim() == "1"))
@@ -1061,11 +1108,10 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
 /// program [`bounded`] exempts, one group of the clamp's pipeline that reads
 /// the record and notes in the list's budget words whether a dimension
 /// passes [`PART`] (word 7) and the largest x (word 8). It writes no record
-/// and charges no budget: no barrier after it. The title's barrier that
-/// orders the clamp's read of a record (`crate::barriers` `Read::widen`)
-/// orders it. Replaces the list's compute root signature and pipeline
-/// (callers bind theirs after). False, with nothing recorded, if the
-/// record or the clamp is not there.
+/// and charges no budget; `crate::barriers::clamp_before` and
+/// `crate::barriers::clamp_after_check` bracket its read of `src`. Replaces
+/// the list's compute root signature and pipeline (callers bind theirs after).
+/// False, with nothing recorded, if the record or the clamp is not there.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource, u64), tag: u32) -> bool {
     let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
@@ -1082,6 +1128,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
     let constants = [2u32, 12, 1, args_offset, CHECK, tag];
     list.note_gpu_work();
+    crate::barriers::clamp_before(list, src, None);
     // SAFETY: an open list; our root signature and pipeline; the record's
     // buffer and the list's budget words, live. Nothing is written but the
     // budget's words 7 and 8, by atomics.
@@ -1097,6 +1144,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
         l.SetComputeRootUnorderedAccessView(3, budget);
         l.Dispatch(1, 1, 1);
     }
+    crate::barriers::clamp_after_check(list, src);
     true
 }
 
@@ -1110,9 +1158,10 @@ pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
 
 /// The clamp into `list`'s scratch buffer `dst` from `at` bytes on, a place
 /// no earlier clamp of the recording wrote (`HostList::indirect_slot`):
-/// the scratch stays common, nothing orders the clamp's write after earlier
-/// work (the title's barrier, widened, orders the record it reads), and one
-/// global barrier orders it before the fetch.
+/// validates layout and GPU addresses before recording anything, then
+/// `crate::barriers::clamp_before` orders `src` (and optional GPU `count`) for
+/// the clamp's compute read, and `crate::barriers::clamp_after` orders `dst`,
+/// `src`, and GPU `count` before the fetch.
 #[allow(clippy::too_many_arguments)]
 fn clamp_into_at(
     list: &HostList,
@@ -1124,77 +1173,88 @@ fn clamp_into_at(
     spec: (u32, u32, u32),
     how: u32,
 ) -> bool {
+    let Some(pass) = prepare_clamp_pass((dst, at), budget, src, count, spec, how) else {
+        return false;
+    };
+    if pass.4 == 0 {
+        return true;
+    }
+    // `REPEAT_RECORD` passes a CPU-written upload scratch word (`bound_run`)
+    // that the GPU never writes and `ExecuteIndirect` never reads.
+    let gpu_count = (how & REPEAT_RECORD == 0).then_some(count).flatten().map(|(b, _)| b);
     // The clamp reads GPU-written arguments and counts before note_gpu_work below.
     list.flush_pending_barriers();
-    let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
-    if recorded {
-        list.note_gpu_work();
-        crate::barriers::clamp_after(list, dst);
-    }
-    recorded
+    crate::barriers::clamp_before(list, src.0, gpu_count);
+    record_passes(c, &list.list, budget, &[pass]);
+    list.note_gpu_work();
+    crate::barriers::clamp_after(list, dst, src.0, gpu_count);
+    true
 }
 
-/// Records the clamp, the records written from `dst_at` bytes into `dst`,
-/// with no barrier and no transition ([`record_passes`]). `how`:
-/// [`IN_PARTS`], one dispatch in parts ([`bound_split`]); 0, not. False,
-/// with nothing recorded, if the layout or the addresses do not fit the
-/// clamp.
+/// Validates layout and computes GPU addresses for one clamp pass without
+/// touching the command list. `how`: [`IN_PARTS`], one dispatch in parts
+/// ([`bound_split`]); 0, not. Returns `None` if the layout or addresses do
+/// not fit the clamp.
 #[allow(clippy::too_many_arguments)]
-fn record_clamp_at(
-    c: &Clamp,
-    l: &ID3D12GraphicsCommandList,
+fn prepare_clamp_pass(
     (dst, dst_at): (&ID3D12Resource, u64),
     budget: u64,
     (src, src_offset): (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
     how: u32,
-) -> bool {
-    let Some(bytes) = validate_layout(
+) -> Option<Pass> {
+    let bytes = validate_layout(
         (kind, stride, records),
         src_offset,
         count.map(|(_, off)| off),
-    ) else {
-        return false;
-    };
+    )?;
     // SAFETY: live D3D12 buffer resources.
     let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
     if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
-        return false;
+        return None;
     }
     let (src_gpu, args_offset) = match src_offset
         .checked_add(bytes)
         .filter(|&end| end <= u64::from(u32::MAX))
     {
         Some(_) => (src_base, src_offset as u32),
-        None => {
-            let Some(rebased) = src_base.checked_add(src_offset) else {
-                return false;
-            };
-            (rebased, 0)
-        }
+        None => (src_base.checked_add(src_offset)?, 0),
     };
     let (count_gpu, has_count, count_offset) = match count {
         Some((buf, off)) => {
             // SAFETY: a live D3D12 buffer resource.
             let base = unsafe { buf.GetGPUVirtualAddress() };
             if !base.is_multiple_of(4) {
-                return false;
+                return None;
             }
             match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
                 Some(_) => (base, 1u32, off as u32),
-                None => {
-                    let Some(rebased) = base.checked_add(off) else {
-                        return false;
-                    };
-                    (rebased, 1u32, 0u32)
-                }
+                None => (base.checked_add(off)?, 1u32, 0u32),
             }
         }
         None => (src_gpu, 0u32, 0u32),
     };
     let constants = [kind, stride, records, args_offset, has_count | how, count_offset];
-    record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records)]);
+    Some((src_gpu, count_gpu, dst_gpu, constants, records))
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_at(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    dst: (&ID3D12Resource, u64),
+    budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    how: u32,
+) -> bool {
+    let Some(pass) = prepare_clamp_pass(dst, budget, src, count, spec, how) else {
+        return false;
+    };
+    record_passes(c, l, budget, &[pass]);
     true
 }
 
@@ -1276,6 +1336,27 @@ mod guarded_tests {
             assert!(guarded(h), "{h}");
         }
         assert!(!guarded("0000000000000000"));
+    }
+
+    #[test]
+    fn the_capped_program_is_in_no_other_list() {
+        // In parts it would pass the cap; among the guarded it would wait for the variable.
+        assert_eq!(bounded(CAPPED), Some(Bound::Unread));
+        assert!(!guarded(CAPPED));
+    }
+
+    #[test]
+    fn a_direct_dispatch_is_capped_as_the_clamp_caps_a_record() {
+        assert!(SOURCE.contains("static const uint GROUPS = 1u << 20;"));
+        assert_eq!(MOST_GROUPS, 1 << 20);
+        for kept in [[0; 3], [1; 3], [PART, 1, 1], [1024, 1024, 1], [0, PART, PART]] {
+            assert_eq!(cap_direct(kept), kept);
+        }
+        assert_eq!(cap_direct([PART + 1, 1, 1]), [PART, 1, 1]);
+        assert_eq!(cap_direct([u32::MAX, 0, 1]), [PART, 0, 1]);
+        for runaway in [[1024, 1024, 2], [1025, 1024, 1], [PART, 17, 1], [u32::MAX; 3]] {
+            assert_eq!(cap_direct(runaway), [0; 3], "{runaway:?}");
+        }
     }
 
     #[test]
@@ -1410,15 +1491,17 @@ mod tests {
     fn pipeline_flags_match_indirect_program_classification() {
         let empty = PipelineFlags::new(&[]);
         assert_eq!(empty.bound, None);
-        assert!(!empty.water_resolve && !empty.guarded && !empty.writes_buffers && !empty.window_mask);
+        assert!(!empty.water_resolve && !empty.guarded && !empty.capped && !empty.writes_buffers && !empty.window_mask);
         for hash in OVER.iter().copied().chain(BOUNDED.iter().map(|s| s.0)).chain(GUARDED.iter().copied())
-            .chain(["9a33a94e28209a2f", "9A33A94E28209A2F", "63381c3250b287fa", "049459e0c78e0d50", "11276d0c8bbe180a", "unknown"])
+            .chain([CAPPED, "441c0b3940ddfa2d", "9a33a94e28209a2f", "9A33A94E28209A2F", "63381c3250b287fa", "049459e0c78e0d50", "11276d0c8bbe180a", "unknown"])
         {
             let flags = dispatch_flags(hash, None);
             assert_eq!(flags.bound, bounded(hash), "{hash}");
             assert_eq!(flags.guarded, guarded(hash), "{hash}");
+            assert_eq!(flags.capped, hash == CAPPED, "{hash}");
             assert_eq!(flags.split_flags, split_flags(hash), "{hash}");
             assert_eq!(flags.water_resolve, hash.eq_ignore_ascii_case("9a33a94e28209a2f"));
+            assert_eq!(flags.rr_water_fallback, hash == "441c0b3940ddfa2d");
             assert_eq!(flags.rr_view, hash == "71883e40620a567a");
             assert_eq!(flags.rr_hit_distance, hash == "63381c3250b287fa");
             assert_eq!(flags.rr_water, ["049459e0c78e0d50", "11276d0c8bbe180a"].contains(&hash));
@@ -1428,7 +1511,13 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_split_is_opt_in_and_requires_a_known_one_dimensional_list() {
+    fn adaptive_split_defaults_on_with_kill_switch_and_requires_known_list() {
+        for on in [None, Some(""), Some("1"), Some("true"), Some("on"), Some("yes")] {
+            assert!(adaptive_split_setting(on), "{on:?}");
+        }
+        for off in ["0", " 0 \n", "false", "FALSE", "off", "no"] {
+            assert!(!adaptive_split_setting(Some(off)), "{off:?}");
+        }
         fn active_parts(
             enabled: bool,
             hash: &str,
@@ -1529,6 +1618,23 @@ mod tests {
             // today's split wherever the unsplit one-group tile passes fit.
             assert_eq!(tiles <= PART, parts <= 8);
             assert_eq!(tiles * 4 <= SPLIT * PART, parts <= 8);
+        }
+    }
+
+    // Raw reflections cut the title's history, and it then resolves with these
+    // and not with the temporal ones. Taken to go by the same tiles, four
+    // groups each (no record of theirs was read): past one dispatch at native
+    // 4K, within it at Quality (issue #15). A smaller record is one part.
+    #[test]
+    fn raw_reflection_resolves_run_in_parts_like_the_temporal_ones() {
+        use crate::rrraw::state;
+        for program in [state::RESOLVE, state::WATER_RESOLVE, state::ALPHA_RESOLVE] {
+            let hash = format!("{program:016x}");
+            assert_eq!(bounded(&hash), None, "{hash}");
+        }
+        for (width, height, parts) in [(2560u32, 1440u32, 1), (3840, 2160, 2), (3840, 2176, 2)] {
+            let groups = width.div_ceil(16) * height.div_ceil(16) * 4;
+            assert_eq!(groups.div_ceil(PART), parts, "{width}x{height}");
         }
     }
 

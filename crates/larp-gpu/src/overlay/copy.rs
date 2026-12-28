@@ -378,6 +378,18 @@ mod tests {
         ask_panel_position(PanelPosition::BottomRight);
         assert_ne!(snapshot()[0], initial[0]);
         assert_eq!(&snapshot()[1..], &initial[1..]);
+        for position in [PanelPosition::TopCenter, PanelPosition::BottomCenter] {
+            ask_panel_position(position);
+            let out = snapshot();
+            assert_eq!(out[0].position, position);
+            assert_eq!(&out[1..], &initial[1..]);
+            let compact = larp_overlay::PerfView { fps: Some(40.0), ..Default::default() }.size();
+            let fit = fit::corner((1920, 1080), compact, 100, position).unwrap();
+            let w = (compact.width * fit.scale).round() as u32;
+            let h = (compact.height * fit.scale).round() as u32;
+            assert!(w > 0 && h > 0);
+            assert!(fit.x + w <= 1920 && fit.y + h <= 1080);
+        }
         ask_panel_position(PanelPosition::TopLeft);
         for percent in [0, 75, 115, 500, 100] {
             ask_menu_scale(percent);

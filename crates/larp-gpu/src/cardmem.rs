@@ -130,6 +130,20 @@ fn fg_headroom(generated: u32) -> u64 {
     }
 }
 
+// Tight (< 10 GiB) cards already keep a wider 1/24 (~305 MiB) base margin,
+// and XeSS/FSR FG allocate their working buffers upfront instead of spiking
+// on a DLSS map-resume. Reserving another 384 MiB on top of 1/24 (~689 MiB
+// total) triggers continuous FgReserve compaction churn on 8 GB cards with
+// >500 MiB of real free VRAM. Keep 128 MiB (+64 MiB per extra frame) on top
+// of the 1/24 margin (~433 MiB total safety buffer below DXGI budget).
+fn fg_headroom_for(budget: u64, dlss_generated: u32, non_dlss_generated: u32) -> u64 {
+    if dlss_generated == 0 && non_dlss_generated > 0 && budget < SHARE_UNDER {
+        (128 + 64 * u64::from(non_dlss_generated - 1)) << 20
+    } else {
+        fg_headroom(dlss_generated.max(non_dlss_generated))
+    }
+}
+
 /// Keep the larger of a thirty-second of the budget and [`MARGIN_LEAST`]
 /// (or 1/24, at least 224 MiB, on `< 10 GiB` cards so streaming thins before
 /// the WDDM cliff), plus any frame generation headroom.
@@ -148,12 +162,16 @@ thread_local! {
     pub(super) static TEST_GENERATED_EACH: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-fn configured_fg_headroom() -> u64 {
+fn configured_fg_headroom_for(budget: u64) -> u64 {
     #[cfg(test)]
     if let Some(generated) = TEST_GENERATED_EACH.get() {
         return fg_headroom(generated);
     }
-    fg_headroom(crate::dlssfg::generated_each().max(crate::xefg::reserved_generated_each()))
+    let layer_fg = crate::dlssfg::generated_each();
+    let is_dlss = crate::dlssfg::running() == Some(crate::dlssfg::Generator::Dlss);
+    let dlss_generated = if is_dlss { layer_fg } else { 0 };
+    let non_dlss_generated = (if is_dlss { 0 } else { layer_fg }).max(crate::xefg::reserved_generated_each());
+    fg_headroom_for(budget, dlss_generated, non_dlss_generated)
 }
 
 impl Figures {
@@ -165,7 +183,7 @@ impl Figures {
     /// The usual margin plus burst room at the configured rate, even when
     /// a menu temporarily stops generation. XeSS reports its SDK-clamped count.
     pub(crate) fn target(&self) -> u64 {
-        target_for(self.budget, configured_fg_headroom())
+        target_for(self.budget, configured_fg_headroom_for(self.budget))
     }
 
     /// Respect a lower launch budget. A zero DXGI budget gives no usable limit.
@@ -406,6 +424,9 @@ pub(crate) struct Pressure {
 pub(crate) struct Sample {
     /// Refusals remaining after accounting for an increase in the pool budget.
     pub(crate) refused: u64,
+    /// Whether the budget would have grown for them if the PC itself were not
+    /// short of memory: the card has room, so the nearest textures stay whole.
+    pub(crate) ram_held: bool,
     /// The pool's use in thousandths of its budget.
     pub(crate) pool_milli: u64,
     card: CardPressure,
@@ -468,7 +489,11 @@ impl Pressure {
         if self.since_lower != u32::MAX && self.since_lower.is_multiple_of(bounce_frames) {
             self.bounces = self.bounces.saturating_sub(1);
         }
-        let floor = if s.refused > 0 { MOST_PRESSURE } else { s.card.floor() };
+        let floor = match s.refused {
+            0 => s.card.floor(),
+            _ if s.ram_held => s.card.floor().max(CARD_OVER),
+            _ => MOST_PRESSURE,
+        };
         if self.level < floor {
             self.calm = 0;
             self.hot += 1;
@@ -587,31 +612,42 @@ pub(crate) fn pressure_tick(frame: u64) {
     let refused = delta.budget.saturating_add(delta.space);
     // Without a usable budget, keep the pool size and count real refusals.
     let valid_card = pressure_figures(card);
-    let next_budget = valid_card
-        .and_then(|f| crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), delta.budget));
+    let (next_budget, held) = valid_card
+        .map_or((None, false), |f| crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), delta.budget));
+    // An allocation the arena has no space for needs the full relief.
+    let ram_held = held && delta.space == 0;
     let pressure = sample.pressure();
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     let shortage = shortage(refused, delta.space, budget, next_budget);
-    if let Some(level) = p.step(Sample { refused: shortage, pool_milli, card: pressure }) {
+    let changed = p.step(Sample { refused: shortage, ram_held, pool_milli, card: pressure });
+    let level = p.level;
+    if changed.is_some() {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+    }
+    if let Some(f) = card {
+        window.world.sample(f, level);
+    }
+    let periodic = window.observe(frame, card, refused);
+    drop(g);
+    if changed.is_some() {
         tracing::info!(
+            budget_refused_total = budget_total,
+            space_refused_total = space_total,
+            memory = %crate::hostmem::snapshot(),
+            cause = ?pressure,
             level,
             pool_mb = used >> 20,
             budget_mb = budget >> 20,
             refused,
             shortage,
+            ram_held,
             card_over = pressure.floor() != 0,
             card_over_budget = pressure == CardPressure::OverBudget,
             "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
              chooses); the nearest keep their detail longest"
         );
     }
-    if let Some(f) = card {
-        window.world.sample(f, p.level);
-    }
-    if let Some((f, interval)) = window.observe(frame, card, refused) {
-        let level = p.level;
-        drop(g);
+    if let Some((f, interval)) = periodic {
         interval.world.publish();
         summary(level, used, budget, refused, f, interval);
     }
@@ -793,11 +829,20 @@ pub fn texture_drop_status() -> String {
 /// Price both texture and DEFAULT copy heap growth since the DXGI sample.
 /// Published and in-flight slab capacity are counted once in reserved().
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    may_grow_after(look(), crate::texheap::bytes().map(|[heaps, _]| heaps), crate::ownedslab::reserved(), bytes)
+    may_grow_after(look(), bytes, || {
+        (crate::texheap::bytes().map(|[heaps, _]| heaps), crate::ownedslab::reserved())
+    })
 }
 
-fn may_grow_after(l: Look, heaps: Option<u64>, slabs: u64, bytes: u64) -> bool {
+fn may_grow_after(l: Look, bytes: u64, sample: impl FnOnce() -> (Option<u64>, u64)) -> bool {
     let Some(f) = l.figures else { return true };
+    // Growth since the look can only add to the charge. Even without
+    // frame generation headroom, this request may already be too large.
+    // Keep the live samples before the configured target on the full path.
+    if !fits_growth(f.base_target(), f.used, l.placed, 0, 0, bytes) {
+        return false;
+    }
+    let (heaps, slabs) = sample();
     let grown = heaps.map_or(0, |heaps| heaps.saturating_sub(l.heaps));
     fits_growth(f.target(), f.used, l.placed, grown, slabs.saturating_sub(l.slabs), bytes)
 }
@@ -827,7 +872,8 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 
 impl Look {
     fn record(&mut self, frame: u64, figures: Option<Figures>) {
-        self.record_with_headroom(frame, figures, configured_fg_headroom());
+        let headroom = figures.map_or(0, |f| configured_fg_headroom_for(f.budget));
+        self.record_with_headroom(frame, figures, headroom);
     }
 
     fn record_with_headroom(&mut self, frame: u64, figures: Option<Figures>, headroom: u64) {
@@ -858,32 +904,41 @@ impl Look {
         }
     }
 
-    fn demote_due(&self, pending: u64, force: bool) -> bool {
-        let Some(f) = pressure_figures(self.figures) else { return false };
-        let sustained = self.over_since.is_some_and(|first| self.frame.saturating_sub(first) >= 2);
-        (force || f.budget < SHARE_UNDER)
-            && (f.used >= f.budget || sustained)
-            && f.used.saturating_sub(pending) > f.target().saturating_sub(128 << 20)
+    fn room(&self, f: Figures) -> u64 {
+        self.room_under(f, Self::copy_cap(f), crate::ownedslab::reserved())
     }
 
-    fn room(&self, f: Figures) -> u64 {
+    fn room_under(&self, f: Figures, cap: u64, reserved: u64) -> u64 {
+        let slabs = reserved.saturating_sub(self.slabs);
+        cap.saturating_sub(f.used).saturating_sub(self.placed).saturating_sub(slabs)
+    }
+
+    fn copy_cap(f: Figures) -> u64 {
         static RESERVE: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
             std::env::var("LARP_COPY_ADMIT_RESERVE_MB").ok()?.trim().parse::<u64>().ok()
                 .map(|mib| mib.saturating_mul(1 << 20))
         });
         // Keep the configured floor through loading and pauses. Only stack
         // reserves for live features, reading published state under LOOK.
-        let cap = if RESERVE.is_some() {
+        if RESERVE.is_some() {
             copy_placement_cap(f.budget, upscaler_on(), 0, *RESERVE)
         } else {
             let rr = crate::dlss::rr_resident();
             let fg = crate::dlssfg::reserved_generated_each().max(crate::xefg::reserved_generated_each());
             let features = feature_reserve_bytes(rr, crate::dlss::nr::reserve_active(), fg, crate::framewarp::reserve_active());
             copy_placement_cap(f.budget, upscaler_on() || crate::xefg::presents(), features, None)
-        };
-        let slabs = crate::ownedslab::reserved().saturating_sub(self.slabs);
-        cap.saturating_sub(f.used).saturating_sub(self.placed).saturating_sub(slabs)
+        }
     }
+}
+
+/// Report the mover's own sample and charges, which can differ from a
+/// fresh DXGI reading. Never refresh the sample or reset placement here.
+pub(crate) fn copy_admission_mb() -> Option<[u64; 3]> {
+    let look = *LOOK.try_lock().ok()?;
+    let f = pressure_figures(look.figures)?;
+    let cap = Look::copy_cap(f);
+    let room = look.room_under(f, cap, crate::ownedslab::reserved());
+    Some([f.used >> 20, cap >> 20, room >> 20])
 }
 
 const NR_ROOM: u64 = 768 << 20;
@@ -924,21 +979,6 @@ fn copy_placement_cap(budget: u64, upscaler: bool, features: u64, reserve: Optio
         None => features.max(512 << 20),
     };
     (budget / 10 * 8).saturating_sub(room).max(budget / 2)
-}
-
-/// Nonblocking recheck for the shadow owner. The caller owns the mode
-/// switch and supplies bytes already scheduled for release.
-#[allow(dead_code)]
-pub(crate) fn demote_due(pending: u64, force: bool) -> bool {
-    LOOK.try_lock().is_ok_and(|l| {
-        l.frame == crate::frame::current() && l.at.is_some_and(|at| at.elapsed() < HELD) && l.demote_due(pending, force)
-    })
-}
-
-/// Arm the promotion cooldown after publishing a cold mirror demotion.
-#[allow(dead_code)]
-pub(crate) fn note_demotion(frame: u64) {
-    placeline::COOLDOWN_UNTIL.fetch_max(frame.saturating_add(600), Relaxed);
 }
 
 /// What the copies leave on a card under [`SHARE_UNDER`] for Ray
@@ -985,7 +1025,7 @@ fn placement_room() -> u64 {
 
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`): on a card whose
-/// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
+/// budget is under [`SHARE_POOL_UNDER`]. Sharing saves memory and nothing else,
 /// so a card with room keeps a host copy of its own for each resource.
 /// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
@@ -998,7 +1038,7 @@ pub(crate) fn share_pool() -> bool {
     // By the first usable figures, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
     static BY_BUDGET: OnceLock<bool> = OnceLock::new();
-    ASKED.unwrap_or_else(|| cached_tight_budget(&BY_BUDGET, figures))
+    ASKED.unwrap_or_else(|| cached_budget_under(&BY_BUDGET, SHARE_POOL_UNDER, figures))
 }
 
 /// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
@@ -1006,21 +1046,27 @@ pub(crate) fn share_pool() -> bool {
 /// pool blocks to curb heap slack and WDDM paging near the VRAM budget.
 pub(crate) fn tight_budget() -> bool {
     static TIGHT: OnceLock<bool> = OnceLock::new();
-    cached_tight_budget(&TIGHT, figures)
+    cached_budget_under(&TIGHT, SHARE_UNDER, figures)
 }
 
-fn cached_tight_budget(cache: &OnceLock<bool>, sample: impl FnOnce() -> Option<Figures>) -> bool {
+fn cached_budget_under(cache: &OnceLock<bool>, limit: u64, sample: impl FnOnce() -> Option<Figures>) -> bool {
     match cache.get() {
         Some(&tight) => tight,
-        None => pressure_figures(sample()).is_some_and(|f| *cache.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => pressure_figures(sample()).is_some_and(|f| *cache.get_or_init(|| f.budget < limit)),
     }
 }
 
+/// The budget of a tight card ([`tight_budget`]): as a Series S, with a host
+/// copy of the alias pool each, the layer held 9.4 to 9.7 GB on the card.
+/// (The system's budget is under the card's size: a card of 10 GB has about 9.)
+pub(crate) const SHARE_UNDER: u64 = 10 << 30;
+
 /// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+/// ([`share_pool`]). It covers 12 GB cards (a budget of 10.3 to 11 GB): as a
+/// Series X at 1440p, with a host copy each, one ran at its target of about
+/// 10 GB and paused Neural Rendering for memory. The rest of the tight policy,
+/// which moves copies to the PC's memory, stays at [`SHARE_UNDER`].
+const SHARE_POOL_UNDER: u64 = 12 << 30;
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -1144,11 +1190,20 @@ mod tests {
         let tight = Figures { budget: 7 * GIB, system: 7 * GIB, ..roomy };
         for (initial, expected) in [(roomy, false), (tight, true)] {
             let cache = OnceLock::new();
-            assert!(!cached_tight_budget(&cache, || None));
-            assert!(!cached_tight_budget(&cache, || Some(unknown)));
+            assert!(!cached_budget_under(&cache, SHARE_UNDER, || None));
+            assert!(!cached_budget_under(&cache, SHARE_UNDER, || Some(unknown)));
             assert_eq!(cache.get(), None);
-            assert_eq!(cached_tight_budget(&cache, || Some(initial)), expected);
-            assert_eq!(cached_tight_budget(&cache, || panic!("valid budget already latched")), expected);
+            assert_eq!(cached_budget_under(&cache, SHARE_UNDER, || Some(initial)), expected);
+            assert_eq!(cached_budget_under(&cache, SHARE_UNDER, || panic!("valid budget already latched")), expected);
+        }
+    }
+
+    #[test]
+    fn twelve_gb_cards_share_the_alias_pool_without_the_tight_policy() {
+        for (budget_mb, shares, tight) in [(7_000, true, true), (10_265, true, false), (10_971, true, false), (15_000, false, false)] {
+            let f = Figures { budget: budget_mb << 20, system: budget_mb << 20, used: GIB };
+            let under = |limit| cached_budget_under(&OnceLock::new(), limit, || Some(f));
+            assert_eq!((under(SHARE_POOL_UNDER), under(SHARE_UNDER)), (shares, tight), "{budget_mb} MB");
         }
     }
 
@@ -1161,6 +1216,24 @@ mod tests {
     }
 
     #[test]
+    fn decisive_growth_checks_skip_live_samples() {
+        let no_sample = || panic!("unexpected live growth sample");
+        assert!(may_grow_after(Look::default(), u64::MAX, no_sample));
+        let f = Figures { budget: 8 * GIB, system: 8 * GIB, used: 6 * GIB };
+        let l = Look { figures: Some(f), placed: 1, ..Look::default() };
+        let room = f.base_target() - f.used - l.placed;
+        assert!(!may_grow_after(l, room + 1, no_sample));
+        assert!(!may_grow_after(l, u64::MAX, no_sample));
+
+        let mut sampled = false;
+        assert!(!may_grow_after(l, room, || {
+            sampled = true;
+            (Some(1), 0)
+        }));
+        assert!(sampled);
+    }
+
+    #[test]
     fn heap_growth_check_counts_copies_admitted_since_the_look() {
         let f = Figures { budget: 8 * GIB, system: 8 * GIB, used: 6 * GIB };
         let room = f.target() - f.used;
@@ -1169,11 +1242,11 @@ mod tests {
         let at_look = GIB;
         let heaps = Some(at_look + grown);
         let mut l = Look { figures: Some(f), heaps: at_look, ..Look::default() };
-        assert!(may_grow_after(l, heaps, 0, room - grown));
+        assert!(may_grow_after(l, room - grown, || (heaps, 0)));
         l.placed = 1;
-        assert!(!may_grow_after(l, heaps, 0, room - grown));
-        assert!(may_grow_after(l, heaps, 0, room - grown - 1));
-        assert!(may_grow_after(Look::default(), heaps, u64::MAX, u64::MAX));
+        assert!(!may_grow_after(l, room - grown, || (heaps, 0)));
+        assert!(may_grow_after(l, room - grown - 1, || (heaps, 0)));
+        assert!(may_grow_after(Look::default(), u64::MAX, || (heaps, u64::MAX)));
     }
 
     #[test]
@@ -1182,11 +1255,11 @@ mod tests {
         let mut f = Figures { budget: 8 * GIB, system: 8 * GIB, used: 0 };
         f.used = f.target() - slab - 3;
         let l = Look { figures: Some(f), slabs: GIB, heaps: GIB, placed: 1, ..Look::default() };
-        assert!(may_grow_after(l, Some(GIB + 2), GIB, slab));
-        assert!(!may_grow_after(l, Some(GIB + 2), GIB + slab, slab));
-        assert!(may_grow_after(l, Some(GIB + 2), GIB + slab, 0));
-        assert!(!may_grow_after(l, Some(GIB + 2), GIB + slab, 1));
-        assert!(may_grow_after(l, Some(GIB + 2), 0, slab));
+        assert!(may_grow_after(l, slab, || (Some(GIB + 2), GIB)));
+        assert!(!may_grow_after(l, slab, || (Some(GIB + 2), GIB + slab)));
+        assert!(may_grow_after(l, 0, || (Some(GIB + 2), GIB + slab)));
+        assert!(!may_grow_after(l, 1, || (Some(GIB + 2), GIB + slab)));
+        assert!(may_grow_after(l, slab, || (Some(GIB + 2), 0)));
     }
 
     #[cfg(windows)]
@@ -1239,29 +1312,6 @@ mod tests {
         assert_eq!(plain - upscaled, UPSCALER_ROOM);
         assert_eq!(copy_placement_cap(EIGHT_GB_BUDGET, true, 0, Some(0)), upscaled);
         assert_eq!(copy_placement_cap(EIGHT_GB_BUDGET, false, 0, Some(0)), plain);
-    }
-
-    #[test]
-    fn demotion_needs_consecutive_samples_and_stops_at_projected_headroom() {
-        let mut l = Look::default();
-        let mut f = Figures { budget: 6 * GIB, system: 6 * GIB, used: 0 };
-        f.used = f.target() + 1;
-        for frame in [1, 1, 2, 4, 5] {
-            l.record(frame, Some(f));
-            assert!(!l.demote_due(0, false));
-        }
-        l.record(6, Some(f));
-        assert!(l.demote_due(128 << 20, false));
-        assert!(!l.demote_due((128 << 20) + 1, false));
-        l.record(7, None);
-        assert!(!l.demote_due(0, true));
-        l.record(8, Some(Figures { used: f.budget, ..f }));
-        assert!(l.demote_due(0, false));
-        l.record(9, Some(Figures { used: SHARE_UNDER, budget: SHARE_UNDER, ..f }));
-        assert!(!l.demote_due(0, false));
-        assert!(l.demote_due(0, true));
-        l.record(10, Some(Figures { budget: 0, ..f }));
-        assert!(!l.demote_due(0, true));
     }
 
     #[test]
@@ -1331,6 +1381,20 @@ mod tests {
     }
 
     #[test]
+    fn a_clear_card_can_still_have_no_room_for_copy_promotion() {
+        let budget = 7133 << 20;
+        let f = Figures { budget, system: 8 * GIB, used: 6200 << 20 };
+        let cap = copy_placement_cap(budget, true, 0, None);
+        let look = Look { placed: 8 << 20, slabs: 32 << 20, ..Look::default() };
+        assert!(f.used < f.base_target());
+        assert_eq!(cap >> 20, 4938);
+        assert_eq!(look.room_under(f, cap, 32 << 20), 0);
+        let f = Figures { used: cap - (64 << 20), ..f };
+        assert_eq!(look.room_under(f, cap, 48 << 20), 40 << 20);
+        assert_eq!(look.room_under(f, cap, 16 << 20), 56 << 20);
+    }
+
+    #[test]
     fn cards_with_room_place_as_before_with_the_upscaler_on() {
         for budget in [SHARE_UNDER, 15 * GIB, 16 * GIB, 22 * GIB, 24 * GIB] {
             assert_eq!(placement_cap(budget, true), budget / 10 * 8, "budget {} MB", budget >> 20);
@@ -1363,8 +1427,8 @@ mod tests {
     }
 
     // LarpCity PR #5691: the streaming pressure.
-    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card: CardPressure::Clear };
-    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card: CardPressure::Clear };
+    const PRESSED: Sample = Sample { refused: 1000, ram_held: false, pool_milli: 1000, card: CardPressure::Clear };
+    const CALM: Sample = Sample { refused: 0, ram_held: false, pool_milli: 700, card: CardPressure::Clear };
     const OVER_TARGET: Sample = Sample { card: CardPressure::Margin, ..CALM };
 
     fn first_pressure(f: Figures) -> CardPressure {
@@ -1456,6 +1520,20 @@ mod tests {
         assert_eq!(run(&mut p, over, RAISE_FRAMES * MOST_PRESSURE), [CARD_OVER]);
     }
 
+    /// The PC short of memory keeps the pool from growing. With room on the
+    /// card that thins what is far, never what stands in front of the camera.
+    #[test]
+    fn refusals_held_by_the_pcs_memory_leave_the_nearest_textures_whole() {
+        let held = Sample { ram_held: true, ..PRESSED };
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, held, 10_000), [1, CARD_OVER]);
+        assert_eq!(adaptive_drop(p.level, 3), 0);
+        // The card's own pressure and refusals nothing would have absorbed still count.
+        assert_eq!(run(&mut p, Sample { card: CardPressure::OverBudget, ..held }, 1000), [3, 4]);
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, PRESSED, 1000), [1, 2, 3, 4]);
+    }
+
     #[test]
     fn refusals_raise_fast_and_calm_lowers_slowly() {
         let mut p = Pressure::default();
@@ -1508,6 +1586,21 @@ mod tests {
         let f = Figures { budget, system: budget, used: budget };
         assert!(!f.over_budget());
         assert!(Figures { used: budget + 1, ..f }.over_budget());
+    }
+
+    #[test]
+    fn tight_non_dlss_fg_headroom_avoids_over_reserving_eight_gb_cards() {
+        let budget_8g = 7_313 << 20;
+        let budget_12g = 10_837 << 20;
+        // 8 GB card running XeSS/FSR FG 2x reserves 128 MiB on top of 1/24 (~305 MiB) = ~433 MiB cushion.
+        assert_eq!(fg_headroom_for(budget_8g, 0, 1), 128 << 20);
+        assert_eq!(fg_headroom_for(budget_8g, 0, 2), 192 << 20);
+        assert_eq!(fg_headroom_for(budget_8g, 0, 3), 256 << 20);
+        assert_eq!(target_for(budget_8g, fg_headroom_for(budget_8g, 0, 1)) >> 20, 6_880);
+        // DLSS FG and >= 10 GiB cards keep the full 384 MiB map-resume reserve.
+        assert_eq!(fg_headroom_for(budget_8g, 1, 0), 384 << 20);
+        assert_eq!(fg_headroom_for(budget_12g, 0, 1), 384 << 20);
+        assert_eq!(fg_headroom_for(budget_8g, 0, 0), 0);
     }
 
     #[test]
@@ -1784,7 +1877,7 @@ mod tests {
     }
 
     /// A full pool with nothing refused; `card` says what the card reports.
-    const FULL: Sample = Sample { refused: 0, pool_milli: 950, card: CardPressure::Clear };
+    const FULL: Sample = Sample { refused: 0, ram_held: false, pool_milli: 950, card: CardPressure::Clear };
 
     #[test]
     fn a_full_pool_with_confirmed_room_recovers_faster_as_lowerings_hold() {

@@ -94,7 +94,7 @@ fn incomplete_promoted_replacement_falls_back_to_translation() {
             assert!(summary.contains("usable=1 ") && summary.contains("refused=0"), "{log}");
         } else {
             assert!(summary.contains("usable=0 ") && summary.contains("refused=1"), "{log}");
-            assert!(log.contains("VODKA-Setup.exe") && log.contains("vodka-win64.zip"), "{log}");
+            assert!(log.contains("Vodka-Continued-Setup.exe") && log.contains("vodka-continued-win64.zip"), "{log}");
         }
     };
     check(false);

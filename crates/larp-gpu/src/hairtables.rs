@@ -1,17 +1,22 @@
-//! Snapshot hair colour uploads when recording the copy (#4932, larpcity/larp#3450).
+//! Snapshot hair colour and strand-width uploads when recording the copy (#4932, larpcity/larp#3450).
 //!
-//! The title fills two small textures from a buffer every frame. Each character
-//! references rows whose positions can change as characters come and go. At
-//! 30 fps the title can reuse the buffer before submission, so a deferred copy
-//! can pair this frame's row indices with next frame's colours.
+//! The title fills three small textures from buffers every frame: two with
+//! strand colours and one with strand widths. Each character references rows
+//! whose positions can change as characters come and go. At 30 fps the title
+//! can reuse the buffer before submission, so a deferred copy can pair this
+//! frame's row indices with next frame's rows.
 //!
-//! The hair resolve's descriptor table identifies the two textures ([`note_with`]).
-//! Subsequent uploads to either texture are read at recording in `crate::list`.
+//! The compute programs' descriptor tables identify the three textures
+//! ([`views`], [`note_entries`]). Subsequent uploads to any of them are read
+//! at recording in `crate::list`.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 use crate::descriptor::View;
+
+/// The three tables: two for strand colours and one for strand widths.
+const TABLE_COUNT: usize = 3;
 
 /// The hair resolve's programs (`CS_ResolveToGBufferTiled_0` to `_7`).
 const RESOLVE: [&str; 8] = [
@@ -24,17 +29,22 @@ const RESOLVE: [&str; 8] = [
     "0c0380d9ec648626",
     "54bcc8478432ba15",
 ];
-/// Where the resolve's first table (root slot 0) holds their views, in bytes.
+/// Makes vertices of hair strands using the width table.
+const STRAND_WIDTH: &str = "72f552f4553fb5f9";
+/// Where the resolve's first table (root slot 0) holds the colour views, in bytes.
 pub(crate) const VIEWS_AT: [u64; 2] = [31 * 32, 32 * 32];
+const RESOLVE_VIEWS: [(usize, u64); 2] = [(0, VIEWS_AT[0]), (1, VIEWS_AT[1])];
+/// Where `STRAND_WIDTH`'s first table (root slot 0) holds the width view, in bytes (240 dwords).
+const WIDTH_VIEWS: [(usize, u64); 1] = [(2, 30 * 32)];
 
-/// The two textures, as the last resolve named them (0: none yet).
+/// The three textures, as the last resolve or width shader named them (0: none yet).
 ///
-/// `holds()` stays lock-free on the recording hot path, while `note_with()`
+/// `holds()` stays lock-free on the recording hot path, while `note_entries()`
 /// and `forget()` synchronize through `lock` + `forgets` so a translator that
 /// resolved a view right before `Resource::drop` revoked it can never publish
 /// a stale address after `forget()` ran.
 struct Tables {
-    slots: [AtomicUsize; 2],
+    slots: [AtomicUsize; TABLE_COUNT],
     forgets: AtomicU64,
     lock: Mutex<()>,
 }
@@ -44,7 +54,7 @@ static TABLES: Tables = Tables::new();
 impl Tables {
     const fn new() -> Tables {
         Tables {
-            slots: [const { AtomicUsize::new(0) }; 2],
+            slots: [const { AtomicUsize::new(0) }; TABLE_COUNT],
             forgets: AtomicU64::new(0),
             lock: Mutex::new(()),
         }
@@ -56,23 +66,53 @@ impl Tables {
     }
 
     /// Resolve views outside our lock (avoiding lock ordering with the
-    /// descriptor registry) and publish them only if no resource release
-    /// interleaved between lookup and publication.
-    fn note_with(&self, mut read_views: impl FnMut() -> [Option<View>; 2]) {
+    /// descriptor registry) and publish only the listed `(table_index, byte_offset)`
+    /// slots if no resource release interleaved between lookup and publication.
+    fn note_entries(&self, entries: &[(usize, u64)], mut read_view: impl FnMut(u64) -> Option<View>) {
+        if entries.is_empty() {
+            return;
+        }
         for _ in 0..2 {
             let before = self.forgets.load(Acquire);
-            let views = read_views();
+            let mut resolved = [None; TABLE_COUNT];
+            let mut unchanged = true;
+            for &(table, at) in entries {
+                if table < TABLE_COUNT && let Some(View::Shader(resource, _)) = read_view(at) {
+                    resolved[table] = Some(resource);
+                    if self.slots[table].load(Acquire) != resource {
+                        unchanged = false;
+                    }
+                }
+            }
+            // Steady-state fast path: when every resolved slot already holds
+            // the same resource and no `forget()` interleaved, skip taking the
+            // mutex completely (0 locks/frame after warmup).
+            if unchanged && self.forgets.load(Acquire) == before {
+                return;
+            }
             let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             if self.forgets.load(Acquire) != before {
                 continue;
             }
-            for (table, view) in self.slots.iter().zip(views) {
-                if let Some(View::Shader(resource, _)) = view {
-                    table.store(resource, Release);
+            for (slot, resource) in self.slots.iter().zip(resolved) {
+                if let Some(resource) = resource {
+                    slot.store(resource, Release);
                 }
             }
             return;
         }
+    }
+
+    fn note_with(&self, mut read_views: impl FnMut() -> [Option<View>; 2]) {
+        let mut views = [None, None];
+        self.note_entries(&RESOLVE_VIEWS, |at| {
+            if at == VIEWS_AT[0] {
+                views = read_views();
+                views[0].take()
+            } else {
+                views[1].take()
+            }
+        });
     }
 
     fn holds(&self, resource: usize) -> bool {
@@ -80,7 +120,7 @@ impl Tables {
     }
 
     /// The title released `resource`: a new object at its address is not a
-    /// table until a resolve names it.
+    /// table until a resolve or width shader names it.
     fn forget(&self, resource: usize) {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.forgets.fetch_add(1, Release);
@@ -92,12 +132,31 @@ impl Tables {
     }
 }
 
-/// Whether the program `hash` is one of the hair resolve's.
+/// The `(table_index, byte_offset)` entries in root table 0 read by compute program `hash`.
+pub(crate) fn views(hash: &str) -> &'static [(usize, u64)] {
+    if RESOLVE.contains(&hash) {
+        &RESOLVE_VIEWS
+    } else if hash == STRAND_WIDTH {
+        &WIDTH_VIEWS
+    } else {
+        &[]
+    }
+}
+
+/// Whether the program `hash` reads any of the hair table textures.
 pub(crate) fn resolves(hash: &str) -> bool {
-    RESOLVE.contains(&hash)
+    !views(hash).is_empty()
+}
+
+/// Record the hair table textures listed in `entries`, resolving each descriptor
+/// byte offset outside the tables lock.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn note_entries(entries: &[(usize, u64)], read_view: impl FnMut(u64) -> Option<View>) {
+    TABLES.note_entries(entries, read_view);
 }
 
 /// The hair resolve runs with views read by `read_views` at [`VIEWS_AT`].
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn note_with(read_views: impl FnMut() -> [Option<View>; 2]) {
     TABLES.note_with(read_views);
 }
@@ -183,11 +242,91 @@ mod tests {
 
         for hash in RESOLVE {
             let stage = Stage::test_stage("compute", hash, None);
-            assert!(PipelineFlags::new(&[stage]).hair_resolve, "{hash}");
+            let flags = PipelineFlags::new(&[stage]);
+            assert!(flags.hair_resolve, "{hash}");
+            assert_eq!(flags.hair_views, &[(0, 31 * 32), (1, 32 * 32)][..], "{hash}");
         }
+        let width = Stage::test_stage("compute", STRAND_WIDTH, None);
+        let width_flags = PipelineFlags::new(&[width]);
+        assert!(width_flags.hair_resolve);
+        assert_eq!(width_flags.hair_views, &[(2, 30 * 32)][..]);
+
         let water = Stage::test_stage("compute", "9a33a94e28209a2f", None);
-        assert!(!PipelineFlags::new(&[water]).hair_resolve);
+        let water_flags = PipelineFlags::new(&[water]);
+        assert!(!water_flags.hair_resolve);
+        assert!(water_flags.hair_views.is_empty());
         assert!(!PipelineFlags::new(&[]).hair_resolve);
+        assert!(PipelineFlags::new(&[]).hair_views.is_empty());
+    }
+
+    #[test]
+    fn views_identify_colour_resolve_and_strand_width_shaders() {
+        for hash in RESOLVE {
+            assert_eq!(views(hash), &[(0, 31 * 32), (1, 32 * 32)][..], "{hash}");
+            assert!(resolves(hash), "{hash}");
+        }
+        assert_eq!(views("72f552f4553fb5f9"), &[(2, 30 * 32)][..]);
+        assert!(resolves("72f552f4553fb5f9"));
+        for other in [
+            "9f1e01df5796c330",
+            "bff3758517ad9142",
+            "1c81",
+            "1C8165626A581DE4",
+            "72F552F4553FB5F9",
+            "",
+        ] {
+            assert!(views(other).is_empty(), "{other}");
+            assert!(!resolves(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn note_entries_updates_width_slot_without_clobbering_colours_and_forget_clears_it() {
+        let tables = Tables::new();
+        tables.note_entries(views("1c8165626a581de4"), |at| match at {
+            992 => Some(View::Shader(0x10, None)),
+            1024 => Some(View::Shader(0x20, None)),
+            _ => None,
+        });
+        assert!(tables.holds(0x10) && tables.holds(0x20));
+
+        // Recording slot 2 (30 * 32 = 960) leaves slots 0 and 1 intact.
+        tables.note_entries(views("72f552f4553fb5f9"), |at| {
+            assert_eq!(at, 30 * 32);
+            Some(View::Shader(0x30, None))
+        });
+        assert!(tables.holds(0x10) && tables.holds(0x20) && tables.holds(0x30));
+
+        // Updating slots 0 and 1 leaves slot 2 intact.
+        tables.note_entries(views("54bcc8478432ba15"), |at| match at {
+            992 => Some(View::Shader(0x40, None)),
+            1024 => Some(View::Shader(0x50, None)),
+            _ => None,
+        });
+        assert!(!tables.holds(0x10) && !tables.holds(0x20));
+        assert!(tables.holds(0x40) && tables.holds(0x50) && tables.holds(0x30));
+
+        // Replacing and forgetting slot 2 leaves colour tables untouched.
+        tables.note_entries(views("72f552f4553fb5f9"), |_| Some(View::Shader(0x60, None)));
+        assert!(!tables.holds(0x30) && tables.holds(0x60));
+        tables.forget(0x60);
+        assert!(!tables.holds(0x60) && tables.holds(0x40) && tables.holds(0x50));
+
+        // Interleaving forget during slot-2 lookup must not publish a released width texture.
+        let mut live = true;
+        let mut calls = 0;
+        tables.note_entries(views("72f552f4553fb5f9"), |_| {
+            calls += 1;
+            if live {
+                live = false;
+                tables.forget(0x70);
+                Some(View::Shader(0x70, None))
+            } else {
+                None
+            }
+        });
+        assert_eq!(calls, 2);
+        assert!(!tables.holds(0x70) && tables.holds(0x40) && tables.holds(0x50));
     }
 
     #[test]

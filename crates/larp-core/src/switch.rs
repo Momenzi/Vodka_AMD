@@ -30,6 +30,18 @@ fn value_on(name: &str, value: Option<&OsStr>) -> bool {
     }
 }
 
+/// Whether a value already read turns on a switch that is off by default:
+/// only an on word does.
+pub fn is_on(value: Option<&str>) -> bool {
+    said(value.map(OsStr::new)) == Said::On
+}
+
+/// Whether a value already read turns off a switch that is on by default:
+/// only an off word does. An empty value leaves it on, as unset does.
+pub fn is_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| !v.trim().is_empty()) && said(value.map(OsStr::new)) == Said::Off
+}
+
 /// Read the word variable `name` from the environment: the one of `words`
 /// it is set to, `None` when unset or empty, and `None` with a warning for
 /// any other value (the caller decides what `None` means). Each call reads the variable again and warns again, so
@@ -129,6 +141,19 @@ mod tests {
         assert!(!on(Some("")), "empty");
         assert!(on(Some("1")), "\"1\"");
         assert!(on(Some("garbage")), "an unknown word reads as on");
+    }
+
+    #[test]
+    fn a_default_changes_only_on_the_opposite_word() {
+        for value in ["1", " ON ", "TrUe", "yes", "\ton\r\n"] {
+            assert!(super::is_on(Some(value)) && !super::is_off(Some(value)), "{value:?}");
+        }
+        for value in ["0", "OFF", "false", " No ", "\t0\r\n"] {
+            assert!(super::is_off(Some(value)) && !super::is_on(Some(value)), "{value:?}");
+        }
+        for value in [None, Some(""), Some(" "), Some("2"), Some("other")] {
+            assert!(!super::is_on(value) && !super::is_off(value), "{value:?}");
+        }
     }
 
     const WORDS: &[&str] = &["fast", "title", "free"];

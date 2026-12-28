@@ -1,5 +1,5 @@
 use super::PerfView;
-use super::draw::{left, low, right};
+use super::draw::{card, left, low, right};
 use super::layout::{CAPTION, LABEL, PAD, ROW, VALUE};
 use crate::text::{Face, TextStyle, fit};
 use crate::{Canvas, Point, Rect, Rgb, Theme};
@@ -105,10 +105,11 @@ fn caption(c: &mut Canvas, t: &Theme, r: Rect, view: &PerfView) {
 }
 
 pub(super) fn draw(c: &mut Canvas, t: &Theme, r: Rect, view: &PerfView) {
-    c.surface(r, 0.0, t.panel);
+    c.surface(card(r), 12.0, t.panel);
     caption(c, t, r, view);
-    let axis = if view.full.is_some() { AXIS } else { 0.0 };
-    let plot = Rect::new(r.x + axis, r.y + CAPTION, r.width - axis, r.height - CAPTION);
+    let axis = if view.full.is_some() { AXIS } else { PAD };
+    // Clear of the card's round corners.
+    let plot = Rect::new(r.x + axis, r.y + CAPTION, r.width - axis - PAD, r.height - CAPTION - 8.0);
     let (samples, threshold) = trace(&view.frames_ms, plot.width);
     let longest = samples.iter().copied().fold(0.0, f32::max);
     // Keep ordinary frames readable even when a loading stall hits the ceiling.
@@ -181,14 +182,15 @@ mod tests {
     }
 
     #[test]
-    fn edge_spikes_survive_the_panel_outline_in_both_sizes() {
+    fn edge_spikes_stay_whole_in_both_sizes() {
         let mut view = PerfView { frames_ms: vec![16.0; 480], ..Default::default() };
         view.frames_ms[0] = 41.7;
         view.frames_ms[479] = 41.7;
-        for axis in [0, AXIS as usize] {
+        for axis in [PAD as usize, AXIS as usize] {
             let picture = view.draw(&Theme::EMBER, 1.0);
             let width = picture.width as usize;
-            for range in [axis..axis + 4, width - 4..width] {
+            let right = width - PAD as usize;
+            for range in [axis..axis + 4, right - 4..right] {
                 let colored_rows = picture.pixels.chunks_exact(width)
                     .filter(|row| row[range.clone()].contains(&Theme::EMBER.danger.0)).count();
                 assert!(colored_rows >= 5, "only {colored_rows} rows at {range:?}");
@@ -252,8 +254,8 @@ mod tests {
         let mut plot = picture.pixels.chunks_exact(281).skip(CAPTION as usize);
         // Above the 16 ms trace only the narrow spike should disturb the panel.
         assert!(plot.next().unwrap()[132..149].contains(&theme.danger.0));
-        for row in plot.take(81) {
-            assert!(row[..130].iter().chain(&row[151..]).all(|&pixel| pixel == theme.panel.0));
+        for row in plot.take(72) {
+            assert!(row[6..130].iter().chain(&row[151..275]).all(|&pixel| pixel == theme.panel.0));
         }
         assert_eq!(picture.pixels[(CAPTION as usize + 86) * 281 + 20], theme.panel.mix(theme.accent, 0.2).0);
     }

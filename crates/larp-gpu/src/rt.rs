@@ -99,7 +99,7 @@
 mod prebuild;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -202,6 +202,56 @@ unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
+// Slab usage can be zero for successful in-place builds. Remember actual
+// title builds instead, excluding our own empty top level and idle menus.
+static RECORDED_BUILD: AtomicBool = AtomicBool::new(false);
+
+// Diagnostic counter reports reset C_CALL_BUILDS and C_CALL_REHYDRATES.
+// A first request is durable evidence even if every job was refused.
+static FIRST_REQUEST: OnceLock<std::time::Instant> = OnceLock::new();
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Lighting {
+    Pending,
+    Healthy,
+    Warning(&'static str),
+}
+
+pub(crate) fn lighting() -> Lighting {
+    lighting_status(
+        off() || no_rt(),
+        matches!(READY.get(), Some(None)),
+        FIRST_REQUEST.get().map(std::time::Instant::elapsed),
+        RECORDED_BUILD.load(Ordering::Relaxed),
+    )
+}
+
+fn lighting_status(off: bool, failed: bool, requested: Option<std::time::Duration>, recorded: bool) -> Lighting {
+    if off {
+        Lighting::Warning("Ray tracing is turned off")
+    } else if recorded {
+        Lighting::Healthy
+    } else if failed || requested.is_some_and(|age| age >= std::time::Duration::from_secs(5)) {
+        Lighting::Warning("Ray tracing has not started")
+    } else {
+        Lighting::Pending
+    }
+}
+
+#[test]
+fn lighting_needs_setup_failure_or_unanswered_work() {
+    use std::time::Duration;
+    let early = Some(Duration::from_secs(4));
+    let late = Some(Duration::from_secs(5));
+    assert_eq!(lighting_status(false, false, None, false), Lighting::Pending);
+    assert_eq!(lighting_status(false, false, early, false), Lighting::Pending);
+    assert_eq!(lighting_status(false, false, late, true), Lighting::Healthy);
+    assert_eq!(lighting_status(true, false, None, false), Lighting::Warning("Ray tracing is turned off"));
+    for (failed, request) in [(true, None), (false, late)] {
+        assert_eq!(lighting_status(false, failed, request, false), Lighting::Warning("Ray tracing has not started"));
+    }
+}
+
 /// `LARP_NO_RT=1` completely disables ray tracing: reports
 /// `D3D12_RAYTRACING_TIER_NOT_SUPPORTED`, allocates 0 MB of RT memory (no
 /// positions pool, no empty TLAS, no acceleration-structure blocks/slabs),
@@ -235,7 +285,7 @@ fn off() -> bool {
         let value = std::env::var("LARP_RT").unwrap_or_default();
         match value.trim().to_ascii_lowercase().as_str() {
             "off" => {
-                tracing::info!("host ray tracing: LARP_RT=off, rays trace against an empty TLAS");
+                tracing::warn!("LARP_RT=off: ray tracing is off. Rooms may look blue or white.");
                 true
             }
             "" | "hardware" => false,
@@ -456,24 +506,46 @@ impl Drop for Range {
 
 /// Free runs of a range of bytes, taken first fit: offset to length, none touching another. The
 /// positions' pool ([`Pool`]) and each buffer of the prebuilt structures ([`Slab`]) are one.
-struct Runs(BTreeMap<u64, u64>);
+struct Runs {
+    by_offset: BTreeMap<u64, u64>,
+    // No run before `from` fits `minimum` bytes. On a miss use u64::MAX,
+    // which cannot start a nonempty run.
+    from: u64,
+    minimum: u64,
+}
 
 impl Runs {
     /// `len` bytes, all free.
     fn new(len: u64) -> Runs {
-        Runs(BTreeMap::from([(0, len)]))
+        Runs { by_offset: BTreeMap::from([(0, len)]), from: 0, minimum: 0 }
     }
 
-    fn can_fit(&self, len: u64) -> bool {
-        self.0.values().any(|&free| free >= len)
+    fn first_fit(&mut self, len: u64) -> Option<u64> {
+        let found = if len < self.minimum || self.from == 0 {
+            self.by_offset.iter().find(|e| *e.1 >= len)
+        } else if self.from == u64::MAX {
+            return None;
+        } else {
+            self.by_offset.range(self.from..).find(|e| *e.1 >= len)
+        };
+        let at = found.map(|(&at, _)| at);
+        self.from = at.unwrap_or(u64::MAX);
+        self.minimum = len;
+        at
     }
 
     /// The first free run of `len` bytes.
     fn take(&mut self, len: u64) -> Option<u64> {
-        let (&at, &free) = self.0.iter().find(|e| *e.1 >= len)?;
-        self.0.remove(&at);
+        let at = self.first_fit(len)?;
+        self.take_at(at, len)
+    }
+
+    /// Consume a fit found under the same pool or slab lock.
+    fn take_at(&mut self, at: u64, len: u64) -> Option<u64> {
+        let free = self.by_offset.remove(&at)?;
+        debug_assert!(free >= len);
         if free > len {
-            self.0.insert(at + len, free - len);
+            self.by_offset.insert(at + len, free - len);
         }
         Some(at)
     }
@@ -481,17 +553,21 @@ impl Runs {
     /// `len` bytes at `at` free again, joined with the free runs beside them.
     fn give(&mut self, at: u64, len: u64) {
         let (mut from, mut n) = (at, len);
-        if let Some((&before, &l)) = self.0.range(..at).next_back()
+        if let Some((&before, &l)) = self.by_offset.range(..at).next_back()
             && before + l == at
         {
-            self.0.remove(&before);
+            self.by_offset.remove(&before);
             from = before;
             n += l;
         }
-        if let Some(l) = self.0.remove(&(at + len)) {
+        if let Some(l) = self.by_offset.remove(&(at + len)) {
             n += l;
         }
-        self.0.insert(from, n);
+        // Only a return can create a new fit before the previous one.
+        if n >= self.minimum {
+            self.from = self.from.min(from);
+        }
+        self.by_offset.insert(from, n);
     }
 }
 
@@ -794,16 +870,44 @@ struct TransientBuffer {
     _bytes: CountedBytes,
 }
 
-type TransientPools<T> = [TransientSpares<T>; 3];
-static TRANSIENT_POOLS: Mutex<TransientPools<TransientBuffer>> = Mutex::new([const { TransientSpares::new() }; 3]);
+struct TransientPools<T> {
+    spares: Mutex<[TransientSpares<T>; 3]>,
+    drains: AtomicU64,
+}
 
-fn drain_transients<T>(pools: &Mutex<TransientPools<T>>, limit: u64, mut release: impl FnMut(Vec<(u64, T)>, u64)) {
+impl<T> TransientPools<T> {
+    const fn new() -> Self {
+        Self { spares: Mutex::new([const { TransientSpares::new() }; 3]), drains: AtomicU64::new(0) }
+    }
+
+    fn put(&self, kind: TransientKind, cap: u64, buffer: T, sample: impl FnOnce() -> u64) -> Option<T> {
+        // Sampling can itself drain the pools. Keep it outside the lock, but
+        // never refill a drained pool from a decision made before the drain.
+        let before = self.drains.load(Ordering::Acquire);
+        let limit = sample();
+        if limit == 0 {
+            return Some(buffer);
+        }
+        let mut spares = self.spares.lock().unwrap_or_else(|e| e.into_inner());
+        if self.drains.load(Ordering::Relaxed) != before {
+            return Some(buffer);
+        }
+        spares[kind as usize].put(cap, buffer, limit)
+    }
+}
+
+static TRANSIENT_POOLS: TransientPools<TransientBuffer> = TransientPools::new();
+
+fn drain_transients<T>(pools: &TransientPools<T>, limit: u64, mut release: impl FnMut(Vec<(u64, T)>, u64)) {
     if limit != 0 {
         return;
     }
     let drained = {
-        let mut pools = pools.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut *pools, [const { TransientSpares::new() }; 3])
+        let mut spares = pools.spares.lock().unwrap_or_else(|e| e.into_inner());
+        // Even an empty pool may have a return in progress. Writers hold the lock.
+        let next = pools.drains.load(Ordering::Relaxed).wrapping_add(1);
+        pools.drains.store(next, Ordering::Release);
+        std::mem::replace(&mut *spares, [const { TransientSpares::new() }; 3])
     };
     // Each kind has its own capacity limit. Offer them separately so
     // a combined drain above the queue limit needn't all fall back.
@@ -835,10 +939,13 @@ struct TransientUav {
 impl TransientUav {
     fn take(kind: TransientKind, size: u64) -> Option<Self> {
         let need = size.max(256).checked_next_multiple_of(256)?;
+        // A concurrent drain can leave this limit stale. Taking a buffer
+        // cannot refill the pool. Before caching it, put samples again
+        // and checks for drains since that sample began.
         let limit = trim_transients();
         let poolable = need <= limit.min(32 << 20);
         if poolable {
-            let mut pools = TRANSIENT_POOLS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pools = TRANSIENT_POOLS.spares.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((cap, buffer)) = pools[kind as usize].take(need) {
                 return Some(Self { kind, cap, buffer: Some(buffer) });
             }
@@ -878,12 +985,10 @@ impl TransientUav {
 impl Drop for TransientUav {
     fn drop(&mut self) {
         let Some(buffer) = self.buffer.take() else { return };
-        let limit = if self.cap == 0 { 0 } else { trim_transients() };
-        let excess = if limit == 0 {
+        let excess = if self.cap == 0 {
             Some(buffer)
         } else {
-            TRANSIENT_POOLS.lock().unwrap_or_else(|e| e.into_inner())[self.kind as usize]
-                .put(self.cap, buffer, limit)
+            TRANSIENT_POOLS.put(self.kind, self.cap, buffer, trim_transients)
         };
         if let Some(buffer) = excess {
             // One-shot buffers have no pool cap. Charge their actual
@@ -911,13 +1016,9 @@ const C_COPY_WITHOUT: usize = 8;
 const C_NO_MEMORY: usize = 9;
 const C_NO_LIST: usize = 10;
 const C_IN_PLACE: usize = 11;
-const C_DECODED: usize = 12;
-/// Geometries of vertex format 16 decoded, and their vertices.
-const C_POSITIONS: usize = 13;
-const C_POSITION_VERTICES: usize = 14;
-/// Decoder dispatches saved by sharing the preceding result in the same call.
+// Slots 12 and 13 were the decoder dispatch totals, now derived from the split.
 #[cfg(feature = "diagnostics")]
-static DECODES_REUSED: AtomicU64 = AtomicU64::new(0);
+const C_POSITION_VERTICES: usize = 14;
 /// The title's build, rehydrate and copy calls.
 const C_CALL_BUILDS: usize = 15;
 const C_CALL_REHYDRATES: usize = 16;
@@ -1771,7 +1872,8 @@ mod generation_tests {
             access.recheck_scratch(dest, gpu, range, 1024)?;
             Some(v.record_on(1024, true, 3))
         };
-        assert!(super::title_scratch(0, &[], 256, true).is_err());
+        let mut cached = None;
+        assert!(super::title_scratch(0, &[], 0, 256, true, &mut cached).is_err());
         assert!(prepare(super::checked_title_scratch(0x1001, 1024, 256)).is_none());
         assert!(prepare(super::checked_title_scratch(0x1000, 512, 256)).is_none());
         assert!(!COPY_ACCESS.lock().unwrap().contains_key(&dest));
@@ -1781,6 +1883,82 @@ mod generation_tests {
         assert_eq!(v.pending.len(), 1);
         assert!(v.publish(&standing, submission));
         assert_eq!(super::checked_title_scratch(0x1000, 1024, 1024), Some((0x1000, 1024)));
+    }
+
+    #[test]
+    fn batch_standings_and_cached_scratch_match_interleaved_semantics() {
+        use super::{
+            ALLOW_COMPACTION, ALLOW_UPDATE, PERFORM_UPDATE, StandingQuery, resolve_batch_standings,
+            resolve_cached_scratch, standing_after_discards,
+        };
+        use crate::vendor::{HostPolicy, Vendor};
+
+        let amd_policy = HostPolicy::defaults(Vendor::Amd, 0, "", false, || None);
+
+        // Full builds only: MAP lookup closure is never invoked.
+        let mut map_calls = 0usize;
+        let full_only = [StandingQuery { dest: 0x1000, flags: ALLOW_UPDATE, top: false, geom_sig: 7 }];
+        let standings = resolve_batch_standings(full_only, full_only.len(), false, &amd_policy, |_| {
+            map_calls += 1;
+        });
+        assert_eq!(map_calls, 0);
+        assert_eq!(standings.as_slice(), &[None]);
+
+        // Mixed batch: one full build, one compatible refit, one incompatible refit,
+        // and a repeated dest whose first placement is refused (discarded).
+        let mixed = [
+            StandingQuery { dest: 0x1000, flags: ALLOW_UPDATE, top: false, geom_sig: 7 },
+            StandingQuery { dest: 0x2000, flags: ALLOW_UPDATE | PERFORM_UPDATE, top: false, geom_sig: 42 },
+            StandingQuery { dest: 0x3000, flags: ALLOW_UPDATE | PERFORM_UPDATE, top: false, geom_sig: 99 },
+            StandingQuery { dest: 0x2000, flags: ALLOW_UPDATE | PERFORM_UPDATE, top: false, geom_sig: 42 },
+        ];
+        let standings = resolve_batch_standings(mixed, mixed.len(), true, &amd_policy, |visit| {
+            map_calls += 1;
+            visit(&|dest| match dest {
+                0x2000 => Some(((false, true, ALLOW_UPDATE, 42), 8192)),
+                // Compaction mismatch on Radeon promotes refit to full build.
+                0x3000 => Some(((false, true, ALLOW_UPDATE | ALLOW_COMPACTION, 99), 4096)),
+                _ => None,
+            });
+        });
+        assert_eq!(map_calls, 1);
+        assert_eq!(standings.as_slice(), &[None, Some(8192), None, Some(8192)]);
+
+        // If job 1's `placed()` refuses 0x2000 and calls `discard(0x2000)`, job 3
+        // sees `None` instead of the pre-discard standing size.
+        let discarded = [0x2000u64];
+        assert_eq!(standing_after_discards(standings[1], 0x2000, &[]), Some(8192));
+        assert_eq!(standing_after_discards(standings[3], 0x2000, &discarded), None);
+        assert_eq!(standing_after_discards(Some(1024), 0x4000, &discarded), Some(1024));
+
+        // Cached scratch skips `pieces::holds` when outside range, rejects when
+        // pieces hold the address, and reuses when inside range and unheld.
+        let cached = Some(77u32);
+        let mut pieces_checked = 0usize;
+        assert_eq!(
+            resolve_cached_scratch(&cached, |_| false, || {
+                pieces_checked += 1;
+                false
+            }),
+            None
+        );
+        assert_eq!(pieces_checked, 0);
+        assert_eq!(
+            resolve_cached_scratch(&cached, |_| true, || {
+                pieces_checked += 1;
+                true
+            }),
+            None
+        );
+        assert_eq!(pieces_checked, 1);
+        assert_eq!(
+            resolve_cached_scratch(&cached, |_| true, || {
+                pieces_checked += 1;
+                false
+            }),
+            Some(77)
+        );
+        assert_eq!(pieces_checked, 2);
     }
 
     #[test]
@@ -2194,7 +2372,7 @@ impl Recordings {
         // STARTED includes this submission. Retiring here covers readers
         // submitted after recording and before this writer actually ran.
         if !old.is_empty() || !shown.is_empty() {
-            crate::host::retire((old, shown));
+            crate::host::retire_held((old, shown), crate::host::retire);
         }
         if !remakes.is_empty() {
             H[H_RETIRED].fetch_add(remakes.len() as u64, Ordering::Relaxed);
@@ -2259,7 +2437,7 @@ unsafe impl Sync for LiveSlab {}
 impl Drop for LiveSlab {
     fn drop(&mut self) {
         if let Some(resource) = self.resource.take() {
-            crate::host::retire((resource, self.bytes.take()));
+            crate::host::retire_held((resource, self.bytes.take()), crate::host::retire);
         }
     }
 }
@@ -2498,7 +2676,7 @@ pub(crate) fn trim_live_tables() {
     }
     static PREVIOUS: AtomicU64 = AtomicU64::new(0);
     if let Some(old) = take_stale_tables(&LIVE, BOTTOMS.load(Ordering::Acquire), &PREVIOUS) {
-        crate::host::retire(old);
+        crate::host::retire_held(old, crate::host::retire);
     }
 }
 
@@ -2506,6 +2684,46 @@ pub(crate) fn trim_live_tables() {
 /// `list` may use, else made here (the map is locked for the reading of its entries only).
 fn live(list: u64) -> Arc<Live> {
     live_with(list, &LIVE, upload_live_tables)
+}
+
+/// Entries of a table that start outside the buffer their record holds: how
+/// many, and the first one's address. The instance pass ([`INSTANCES`]) puts
+/// these addresses in place of the title's, so a wrong one here gives a top level
+/// a bottom level that is not there. It is only said.
+#[derive(Default, Debug, PartialEq)]
+struct Outside {
+    count: usize,
+    first: u64,
+}
+
+impl Outside {
+    fn look(&mut self, at: u64, (from, to): (u64, u64)) {
+        if at < from || at >= to {
+            if self.count == 0 {
+                self.first = at;
+            }
+            self.count += 1;
+        }
+    }
+
+    /// Said for one table in half a minute at most.
+    fn say(&self, entries: u32) {
+        const EVERY_US: u64 = 30_000_000;
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if self.count == 0 {
+            return;
+        }
+        let now = crate::host::now_us().max(1);
+        let due = |said: u64| (said == 0 || now.saturating_sub(said) >= EVERY_US).then_some(now);
+        if SAID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, due).is_ok() {
+            tracing::warn!(
+                "host ray tracing: {} of {entries} bottom levels for top levels start outside the buffer that holds \
+                 them, the first at {:#x}",
+                self.count,
+                self.first
+            );
+        }
+    }
 }
 
 fn live_with(
@@ -2518,7 +2736,7 @@ fn live_with(
         return live;
     }
     let mut kept = cache.write().unwrap_or_else(|e| e.into_inner());
-    let (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited) = {
+    let (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited, outside) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
         if let Some(live) = kept.get(at, list) {
@@ -2528,7 +2746,9 @@ fn live_with(
         let cap = m.as_ref().map_or(0, BTreeMap::len);
         let mut table: Vec<u64> = Vec::with_capacity(cap * 2);
         let mut offsets: Vec<u32> = Vec::with_capacity(cap);
-        let mut seen_bufs: crate::host::FastSet<usize> = crate::host::FastSet::default();
+        // (each buffer's card addresses: where it begins and ends)
+        let mut seen_bufs: crate::host::FastMap<usize, (u64, u64)> = crate::host::FastMap::default();
+        let mut outside = Outside::default();
         let mut buffers: Vec<ID3D12Resource> = Vec::with_capacity(32);
         let mut ranges: Vec<Arc<Range>> = Vec::with_capacity(cap);
         // Leases (prebuilt levels) and spans (reserved blocks) are each a
@@ -2560,9 +2780,13 @@ fn live_with(
                 table.push(a);
                 table.push(s.gpu);
                 offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
-                if seen_bufs.insert(s.resource.as_raw() as usize) {
+                let held = *seen_bufs.entry(s.resource.as_raw() as usize).or_insert_with(|| {
                     buffers.push(s.resource.clone());
-                }
+                    // SAFETY: plain queries of a live buffer.
+                    let (at, bytes) = unsafe { (s.resource.GetGPUVirtualAddress(), s.resource.GetDesc().Width) };
+                    (at, at + bytes)
+                });
+                outside.look(s.gpu, held);
                 if let Some(r) = &s.range {
                     ranges.push(r.clone());
                 }
@@ -2574,7 +2798,7 @@ fn live_with(
                 }
             }
         }
-        (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited)
+        (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited, outside)
     };
     let entries = (table.len() / 2) as u32;
     let gpu = upload(&table, &offsets);
@@ -2595,6 +2819,7 @@ fn live_with(
     let old = kept.put(at, live.list, live.clone());
     drop(kept);
     drop(old);
+    outside.say(entries);
     live
 }
 
@@ -2760,7 +2985,7 @@ fn ended(_at: u64, gone: Option<Displaced>) {
         with(&TOPS, |m| m.remove(&_at));
     }
     if let Some(old) = gone {
-        crate::host::retire(old);
+        crate::host::retire_held(old, crate::host::retire);
     }
 }
 
@@ -3043,11 +3268,11 @@ impl Lease {
         } else if segregate {
             // Keep short-lived builds out of compacted slabs. Fill holes in
             // the busiest compatible slab first so quieter slabs can drain.
-            let best = s.by_id.iter()
-                .filter(|(_, b)| !b.own && b.compacted == compacted && b.len - b.used >= len && b.free.can_fit(len))
-                .max_by_key(|(_, b)| b.used)
-                .map(|(&id, _)| id);
-            best.and_then(|id| s.by_id.get_mut(&id)?.free.take(len).map(|at| (id, at)))
+            let best = s.by_id.iter_mut()
+                .filter(|(_, b)| !b.own && b.compacted == compacted && b.len - b.used >= len)
+                .filter_map(|(&id, b)| b.free.first_fit(len).map(|at| (b.used, id, at)))
+                .max_by_key(|&(used, _, _)| used);
+            best.and_then(|(_, id, at)| s.by_id.get_mut(&id)?.free.take_at(at, len).map(|at| (id, at)))
         } else {
             s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
         };
@@ -3100,7 +3325,7 @@ impl Drop for Lease {
         if let Some(b) = emptied {
             SLABS_BYTES.fetch_sub(b.len, Ordering::Relaxed);
             C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
-            crate::host::retire(b.resource);
+            crate::host::retire_held(b.resource, crate::host::retire);
         }
     }
 }
@@ -3388,7 +3613,7 @@ pub(crate) fn freed(at: u64) -> bool {
         arrays_end(at, block.len);
         C[C_BLOCKS_RELEASED].fetch_add(1, Ordering::Relaxed);
         // (a reserved block's memory goes once no span of it is left either)
-        crate::host::retire((block.resource, block.sparse, block.whole));
+        crate::host::retire_held((block.resource, block.sparse, block.whole), crate::host::retire);
         return false;
     }
     if !title {
@@ -3605,7 +3830,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
         let old = s.by_handle.insert(handle, (title, None));
         drop(guard);
         if let Some((_, Some(old))) = old {
-            crate::host::retire(old);
+            crate::host::retire_held(old, crate::host::retire);
         }
         return None;
     };
@@ -3626,7 +3851,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     let old = s.by_handle.insert(handle, (title, Some(shown)));
     drop(guard);
     if let Some((_, Some(old))) = old {
-        crate::host::retire(old);
+        crate::host::retire_held(old, crate::host::retire);
     }
     Some(resource)
 }
@@ -3669,7 +3894,7 @@ impl Drop for Remake {
         }
         H[H_RUN].fetch_add(1, Ordering::Relaxed);
         if !old.is_empty() {
-            crate::host::retire(old);
+            crate::host::retire_held(old, crate::host::retire);
         }
         refresh_handles(handles);
     }
@@ -3704,7 +3929,7 @@ fn remove_stale(stale: &[(u64, u64)]) {
         }
     }
     if !old.is_empty() {
-        crate::host::retire(old);
+        crate::host::retire_held(old, crate::host::retire);
     }
 }
 
@@ -3998,6 +4223,8 @@ struct Job {
     /// Bottom level: where each geometry's triangles are in title memory, for the report.
     #[cfg(feature = "diagnostics")]
     sources: Vec<Source>,
+    #[cfg(feature = "diagnostics")]
+    decode_counts: decode_stats::Decodes,
 }
 
 /// In place of the DLL's `BuildRaytracingAccelerationStructureBatched2X(list, count, descs)`:
@@ -4021,13 +4248,17 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         return;
     }
     let Some(ready) = ready() else { return };
+    if count != 0 {
+        FIRST_REQUEST.get_or_init(std::time::Instant::now);
+    }
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
     let scratches: smallvec::SmallVec<[u64; 16]> =
         (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
     let ordered_scratches = ordered_scratch_addresses(&scratches);
-    let mut jobs = Vec::new();
+    let mut pending: smallvec::SmallVec<[(Job, usize); 16]> = smallvec::SmallVec::with_capacity(count as usize);
+    let mut has_updates = false;
     for i in 0..count {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
@@ -4035,41 +4266,114 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
             size_job(ready, &mut job);
-            // An update writes where its source stands and needs the source's bytes (D3D12: "the
-            // memory requirement for the output acceleration structure is the same as in the
-            // input"), not a full build's: the title updates a compacted structure in the range
-            // it allocated at the compacted size. An update with no structure to update is made
-            // a full build ([`record_jobs`]) and needs a full build's.
-            // In particular a Radeon compaction-flag mismatch promotes the
-            // refit to a full build. Place an oversized BLAS in a slab now,
-            // while it is safe to consult the title's allocation table.
-            let standing = if job.flags & PERFORM_UPDATE != 0 {
-                let m = map_read();
-                m.as_ref().and_then(|m| m.get(&dest)).and_then(|s| {
-                    let flags = resolved_build_flags(
-                        job.flags, Some(s.update_source()), job.top, job.geom_sig, ready.rt_host,
-                    );
-                    (flags & PERFORM_UPDATE != 0).then_some(s.size)
-                })
-            } else {
-                None
-            };
-            let (need, what) = match standing {
-                Some(size) => (size, "an update"),
-                None if job.flags & PERFORM_UPDATE != 0 => (job.info.ResultDataMaxSizeInBytes, "a rebuilt structure"),
-                None => (job.info.ResultDataMaxSizeInBytes, "a build"),
-            };
-            let scratch_need = job.scratch_size(standing.is_some());
-            let full_tlas = job.top && ready.rt_host.full_tlas_builds;
-            let Ok(scratch) = title_scratch(scratches[i as usize], &ordered_scratches, scratch_need, full_tlas)
-            else { continue };
-            let Some(placement) = placed(dest, need, job.top, what) else { continue };
-            job.placement = placement;
-            job.scratch = scratch;
-            jobs.push(job);
+            has_updates |= job.flags & PERFORM_UPDATE != 0;
+            pending.push((job, i as usize));
         }
     }
+    // Look up standing sizes for all update jobs under a single `MAP` read lock
+    // instead of acquiring the global RwLock once per job.
+    let standings = resolve_batch_standings(
+        pending.iter().map(|(job, _)| StandingQuery {
+            dest: job.dest,
+            flags: job.flags,
+            top: job.top,
+            geom_sig: job.geom_sig,
+        }),
+        pending.len(),
+        has_updates,
+        ready.rt_host,
+        |visit| {
+            let m = map_read();
+            visit(&|dest| m.as_ref().and_then(|m| m.get(&dest)).map(|s| (s.update_source(), s.size)));
+        },
+    );
+    let mut last_scratch: Option<Arc<crate::shadow::Shadow>> = None;
+    let mut discarded: smallvec::SmallVec<[u64; 4]> = smallvec::SmallVec::new();
+    let mut jobs = Vec::with_capacity(pending.len());
+    for ((mut job, i), standing) in pending.into_iter().zip(standings) {
+        // Mirror per-job `placed()` -> `discard(dest)` semantics when a batch
+        // mentions the same destination twice and the earlier placement fails.
+        let standing = standing_after_discards(standing, job.dest, &discarded);
+        // An update writes where its source stands and needs the source's bytes (D3D12: "the
+        // memory requirement for the output acceleration structure is the same as in the
+        // input"), not a full build's: the title updates a compacted structure in the range
+        // it allocated at the compacted size. An update with no structure to update is made
+        // a full build ([`record_jobs`]) and needs a full build's.
+        // In particular a Radeon compaction-flag mismatch promotes the
+        // refit to a full build. Place an oversized BLAS in a slab now,
+        // while it is safe to consult the title's allocation table.
+        let (need, what) = match standing {
+            Some(size) => (size, "an update"),
+            None if job.flags & PERFORM_UPDATE != 0 => (job.info.ResultDataMaxSizeInBytes, "a rebuilt structure"),
+            None => (job.info.ResultDataMaxSizeInBytes, "a build"),
+        };
+        let scratch_need = job.scratch_size(standing.is_some());
+        let full_tlas = job.top && ready.rt_host.full_tlas_builds;
+        let Ok(scratch) = title_scratch(scratches[i], &ordered_scratches, i, scratch_need, full_tlas, &mut last_scratch)
+        else { continue };
+        let Some(placement) = placed(job.dest, need, job.top, what) else {
+            discarded.push(job.dest);
+            continue;
+        };
+        job.placement = placement;
+        job.scratch = scratch;
+        jobs.push(job);
+    }
     record(list, jobs, false);
+}
+
+#[derive(Clone, Copy)]
+struct StandingQuery {
+    dest: u64,
+    flags: u32,
+    top: bool,
+    geom_sig: u64,
+}
+
+fn resolve_batch_standings(
+    queries: impl IntoIterator<Item = StandingQuery>,
+    len: usize,
+    has_updates: bool,
+    rt_host: &crate::vendor::HostPolicy,
+    with_map: impl FnOnce(&mut dyn FnMut(&dyn Fn(u64) -> Option<((bool, bool, u32, u64), u64)>)),
+) -> smallvec::SmallVec<[Option<u64>; 16]> {
+    let mut standings: smallvec::SmallVec<[Option<u64>; 16]> = smallvec::smallvec![None; len];
+    if !has_updates {
+        return standings;
+    }
+    let mut queries = Some(queries);
+    with_map(&mut |lookup| {
+        if let Some(iter) = queries.take() {
+            for (slot, q) in standings.iter_mut().zip(iter) {
+                if q.flags & PERFORM_UPDATE != 0 {
+                    *slot = lookup(q.dest).and_then(|(source, size)| {
+                        let flags = resolved_build_flags(q.flags, Some(source), q.top, q.geom_sig, rt_host);
+                        (flags & PERFORM_UPDATE != 0).then_some(size)
+                    });
+                }
+            }
+        }
+    });
+    standings
+}
+
+#[inline]
+fn standing_after_discards(standing: Option<u64>, dest: u64, discarded: &[u64]) -> Option<u64> {
+    if !discarded.is_empty() && discarded.contains(&dest) {
+        None
+    } else {
+        standing
+    }
+}
+
+#[inline]
+fn resolve_cached_scratch<T: Clone>(
+    cached: &Option<T>,
+    offset_in: impl FnOnce(&T) -> bool,
+    pieces_held: impl FnOnce() -> bool,
+) -> Option<T> {
+    let hit = cached.as_ref()?;
+    (offset_in(hit) && !pieces_held()).then(|| hit.clone())
 }
 
 impl Job {
@@ -4105,24 +4409,39 @@ fn checked_title_scratch(gpu: u64, range: u64, need: u64) -> Option<(u64, u64)> 
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted, when missing, unowned or misaligned. A short range is refused
 /// except for full TLAS builds, which can use private scratch (Ok(None)).
-fn title_scratch(at: u64, all: &[u64], need: u64, full_tlas: bool) -> Result<Option<(u64, u64, ID3D12Resource)>, ()> {
+fn title_scratch(
+    at: u64,
+    all: &[u64],
+    index: usize,
+    need: u64,
+    full_tlas: bool,
+    cached: &mut Option<Arc<crate::shadow::Shadow>>,
+) -> Result<Option<(u64, u64, ID3D12Resource)>, ()> {
     if at == 0 {
         C[C_SCRATCH_NONE].fetch_add(1, Ordering::Relaxed);
         return Err(());
     }
-    let Some(copy) = crate::shadow::find(at, 1).filter(|c| c.owned()) else {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(
-                at = format_args!("{at:#x}"),
-                "host ray tracing: a build's scratch is not in memory the card owns; refused"
-            );
-        });
-        C[C_SCRATCH_NOT_OWNED].fetch_add(1, Ordering::Relaxed);
-        return Err(());
+    let copy = if let Some(hit) =
+        resolve_cached_scratch(cached, |c| c.offset_in(at).is_some(), || crate::pieces::holds(at, 1))
+    {
+        hit
+    } else {
+        let Some(found) = crate::shadow::find(at, 1).filter(|c| c.owned()) else {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    at = format_args!("{at:#x}"),
+                    "host ray tracing: a build's scratch is not in memory the card owns; refused"
+                );
+            });
+            C[C_SCRATCH_NOT_OWNED].fetch_add(1, Ordering::Relaxed);
+            return Err(());
+        };
+        *cached = Some(found.clone());
+        found
     };
     let left = copy.left(at);
-    let range = scratch_range(all, at, left);
+    let range = scratch_range(all, index, at, left);
     let gpu = copy.gpu(at);
     if private_tlas_scratch(full_tlas, gpu, range, need) {
         return Ok(None);
@@ -4152,7 +4471,18 @@ fn ordered_scratch_addresses(addresses: &[u64]) -> std::borrow::Cow<'_, [u64]> {
     std::borrow::Cow::Owned(sorted)
 }
 
-fn scratch_range(sorted: &[u64], at: u64, left: u64) -> u64 {
+fn scratch_range(sorted: &[u64], index: usize, at: u64, left: u64) -> u64 {
+    // If the batch assigned scratch in build order and the next start
+    // differs, it bounds this build. Otherwise find the next distinct one.
+    if sorted[index] == at {
+        let Some(&next) = sorted.get(index + 1) else { return left };
+        if next != at {
+            return (next - at).min(left);
+        }
+        if sorted.last() == Some(&at) {
+            return left;
+        }
+    }
     let after = sorted.partition_point(|&address| address <= at);
     sorted.get(after).map_or(left, |&next| (next - at).min(left))
 }
@@ -4234,6 +4564,9 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         return;
     }
     let Some(ready) = ready() else { return };
+    if count != 0 {
+        FIRST_REQUEST.get_or_init(std::time::Instant::now);
+    }
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
@@ -4410,7 +4743,7 @@ impl Drop for Landed {
             COMPACTED_TO.fetch_add(to, Ordering::Relaxed);
             // Later flights may have read the old table while the copy ran.
             // Retire against their submission tags, outside both locks.
-            crate::host::retire(replaced);
+            crate::host::retire_held(replaced, crate::host::retire);
         }
     }
 }
@@ -5007,6 +5340,8 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         described: Vec::new(),
         #[cfg(feature = "diagnostics")]
         sources: Vec::new(),
+        #[cfg(feature = "diagnostics")]
+        decode_counts: decode_stats::Decodes::default(),
     };
     if count == 0 {
         return Some(job);
@@ -5333,6 +5668,48 @@ mod compaction_tests {
     fn rt_policy(wine: bool, nvidia: bool) -> crate::vendor::HostPolicy {
         use crate::vendor::{HostPolicy, Vendor};
         HostPolicy::defaults(if nvidia { Vendor::Nvidia } else { Vendor::Amd }, 0, "", wine, || None)
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn decode_counts_follow_resolved_blas_flags_and_reconcile() {
+        use super::{ALLOW_UPDATE, LastDecode, decode_stats};
+        use std::sync::atomic::AtomicU64;
+
+        let totals = decode_stats::Split::<AtomicU64>::default();
+        let policy = rt_policy(false, true);
+        let request = ALLOW_UPDATE | PERFORM_UPDATE;
+        let mut indices = LastDecode::default();
+        let mut positions = LastDecode::default();
+        let mut calls = 0;
+        let mut attempts = 0;
+        // Both jobs ask to refit. Only the second has a compatible source.
+        let matching = Some((false, true, ALLOW_UPDATE, 123));
+        for (source, views) in [(None, &[2][..]), (matching, &[2, 3][..])] {
+            for _ in 0..2 {
+                indices.output(1, [1; 5], 10 + attempts, || calls += 1);
+                attempts += 1;
+            }
+            for &view in views {
+                positions.output(view, [2; 4], 20 + attempts, || calls += 1);
+                attempts += 1;
+            }
+            let counts = decode_stats::Decodes {
+                indices: std::mem::take(&mut indices.counts),
+                positions: std::mem::take(&mut positions.counts),
+            };
+            let flags = resolved_build_flags(request, source, false, 123, &policy);
+            totals.record(flags & PERFORM_UPDATE != 0, &counts);
+        }
+        let split = totals.take();
+        let pair = |c: &decode_stats::Counts| (c.dispatches, c.reused);
+        assert_eq!(pair(&split.rebuilds.indices), (1, 1));
+        assert_eq!(pair(&split.rebuilds.positions), (1, 0));
+        assert_eq!(pair(&split.refits.indices), (0, 2));
+        assert_eq!(pair(&split.refits.positions), (1, 1));
+        let all = split.totals();
+        assert_eq!(all.indices.dispatches + all.positions.dispatches, calls);
+        assert_eq!(all.indices.reused + all.positions.reused, attempts - calls);
     }
 
     #[test]
@@ -5828,6 +6205,59 @@ const T_CHANGED: usize = 1;
 #[cfg(feature = "diagnostics")]
 const T_UNREADABLE: usize = 2;
 
+/// Splits a batch of acceleration-structure jobs so every TLAS build runs in a
+/// strictly later chunk than any preceding BLAS build in the same title call.
+///
+/// A single `record_jobs` pass snapshots [`MAP`] via [`live`] before publishing
+/// the pass's own BLAS builds, so a TLAS following a BLAS in the same pass
+/// would translate instance BLAS pointers against a stale table. Splitting
+/// before each TLAS that follows a BLAS ensures prior BLASes are published to
+/// [`MAP`] and synchronized by the preceding pass's trailing UAV barrier before
+/// the dependent TLAS pass runs.
+///
+/// Batches with no BLAS-before-TLAS order (empty, BLAS-only, TLAS-only, or
+/// `[TLAS..., BLAS...]`) are returned unsplit without moving or reallocating
+/// the input vector.
+fn split_mixed_rt_batches<T>(
+    items: Vec<T>,
+    is_top: impl Fn(&T) -> bool,
+) -> smallvec::SmallVec<[Vec<T>; 2]> {
+    let mut chunks = smallvec::SmallVec::new();
+    if items.is_empty() {
+        return chunks;
+    }
+    let mut seen_blas = false;
+    let needs_split = items.iter().any(|item| {
+        if is_top(item) {
+            seen_blas
+        } else {
+            seen_blas = true;
+            false
+        }
+    });
+    if !needs_split {
+        chunks.push(items);
+        return chunks;
+    }
+    let mut current = Vec::new();
+    let mut chunk_has_blas = false;
+    for item in items {
+        let top = is_top(&item);
+        if top && chunk_has_blas {
+            chunks.push(std::mem::take(&mut current));
+            chunk_has_blas = false;
+        }
+        if !top {
+            chunk_has_blas = true;
+        }
+        current.push(item);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
 /// Records `jobs` on the host list of the title's list `list`: the decodes and instance
 /// passes, then the builds and the compacted sizes.
 fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
@@ -5836,6 +6266,7 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         return;
     }
     let Some(ready) = made() else { return };
+    let chunks = split_mixed_rt_batches(jobs, |j| j.top);
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
@@ -5853,7 +6284,15 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
                 }
             }
         }
-        let passes = record_jobs(ready, l, jobs, rehydrate, &inputs);
+        let mut passes = false;
+        for chunk in chunks {
+            // Each non-empty `record_jobs` call publishes its builds to `MAP`
+            // and finishes with `rt_barriers` over its destinations, scratch,
+            // UAV inputs and shared pool (or a global UAV barrier when
+            // unscoped), so a dependent TLAS chunk sees the published BLAS
+            // entries in `live()` and is ordered after their builds.
+            passes |= record_jobs(ready, l, chunk, rehydrate, &inputs);
+        }
         if passes {
             // Our passes set the compute root signature and pipeline.
             state.host_compute_lost();
@@ -5861,6 +6300,127 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     });
     if done.is_none() {
         C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod mixed_batch_split_tests {
+    use super::split_mixed_rt_batches;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Item {
+        id: usize,
+        top: bool,
+    }
+
+    fn blas(id: usize) -> Item {
+        Item { id, top: false }
+    }
+
+    fn tlas(id: usize) -> Item {
+        Item { id, top: true }
+    }
+
+    #[test]
+    fn empty_batch_returns_no_chunks() {
+        let chunks = split_mixed_rt_batches(Vec::<Item>::new(), |i| i.top);
+        assert!(chunks.is_empty());
+    }
+
+    #[test]
+    fn single_kind_and_tlas_before_blas_batches_stay_unsplit_without_reallocation() {
+        for batch in [
+            vec![blas(0)],
+            vec![blas(0), blas(1), blas(2)],
+            vec![tlas(0)],
+            vec![tlas(0), tlas(1)],
+            vec![tlas(0), blas(1)],
+            vec![tlas(0), tlas(1), blas(2), blas(3)],
+        ] {
+            let expected = batch.clone();
+            let ptr = batch.as_ptr();
+            let chunks = split_mixed_rt_batches(batch, |i| i.top);
+            assert_eq!(chunks.len(), 1);
+            assert_eq!(chunks[0], expected);
+            assert_eq!(chunks[0].as_ptr(), ptr);
+        }
+    }
+
+    #[test]
+    fn blas_followed_by_tlas_splits_before_tlas() {
+        assert_eq!(
+            split_mixed_rt_batches(vec![blas(0), tlas(1)], |i| i.top).as_slice(),
+            &[vec![blas(0)], vec![tlas(1)]],
+        );
+        assert_eq!(
+            split_mixed_rt_batches(vec![blas(0), blas(1), tlas(2)], |i| i.top).as_slice(),
+            &[vec![blas(0), blas(1)], vec![tlas(2)]],
+        );
+        assert_eq!(
+            split_mixed_rt_batches(vec![blas(0), blas(1), tlas(2), tlas(3)], |i| i.top).as_slice(),
+            &[vec![blas(0), blas(1)], vec![tlas(2), tlas(3)]],
+        );
+    }
+
+    #[test]
+    fn alternating_batches_isolate_every_tlas_after_preceding_blases() {
+        assert_eq!(
+            split_mixed_rt_batches(vec![blas(0), tlas(1), blas(2), tlas(3)], |i| i.top).as_slice(),
+            &[vec![blas(0)], vec![tlas(1), blas(2)], vec![tlas(3)]],
+        );
+        assert_eq!(
+            split_mixed_rt_batches(vec![tlas(0), blas(1), tlas(2)], |i| i.top).as_slice(),
+            &[vec![tlas(0), blas(1)], vec![tlas(2)]],
+        );
+    }
+
+    #[test]
+    fn exhaustive_patterns_preserve_order_and_dependency_invariants() {
+        for len in 0..=6usize {
+            for mask in 0..(1usize << len) {
+                let items: Vec<Item> = (0..len)
+                    .map(|i| Item { id: i, top: (mask & (1 << i)) != 0 })
+                    .collect();
+                let chunks = split_mixed_rt_batches(items.clone(), |i| i.top);
+
+                // Exact order preservation and no empty chunks.
+                assert!(chunks.iter().all(|c| !c.is_empty()));
+                let flattened: Vec<Item> = chunks.iter().flatten().copied().collect();
+                assert_eq!(flattened, items);
+
+                // Every TLAS must be in a strictly later chunk than every earlier BLAS.
+                let mut chunk_of = vec![0usize; len];
+                for (ci, chunk) in chunks.iter().enumerate() {
+                    let mut saw_blas_in_chunk = false;
+                    for item in chunk {
+                        if item.top {
+                            assert!(!saw_blas_in_chunk, "TLAS followed BLAS in chunk {ci} for mask {mask:#b}");
+                        } else {
+                            saw_blas_in_chunk = true;
+                        }
+                        chunk_of[item.id] = ci;
+                    }
+                }
+                for b in 0..len {
+                    if !items[b].top {
+                        for t in (b + 1)..len {
+                            if items[t].top {
+                                assert!(
+                                    chunk_of[t] > chunk_of[b],
+                                    "TLAS {t} not in a strictly later chunk than BLAS {b} for mask {mask:#b}",
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Zero unnecessary splits when no BLAS precedes a TLAS.
+                let has_inversion = (0..len).any(|b| !items[b].top && ((b + 1)..len).any(|t| items[t].top));
+                if !has_inversion {
+                    assert!(chunks.len() <= 1, "unexpected split for mask {mask:#b}");
+                }
+            }
+        }
     }
 }
 
@@ -5940,6 +6500,99 @@ mod indexed_table_tests {
     }
 }
 
+#[cfg(feature = "diagnostics")]
+mod decode_stats {
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[derive(Default)]
+    pub(super) struct Counts<T = u64> {
+        pub dispatches: T,
+        pub reused: T,
+    }
+
+    impl Counts<AtomicU64> {
+        fn add(&self, counts: &Counts) {
+            if counts.dispatches != 0 {
+                self.dispatches.fetch_add(counts.dispatches, Ordering::Relaxed);
+            }
+            if counts.reused != 0 {
+                self.reused.fetch_add(counts.reused, Ordering::Relaxed);
+            }
+        }
+
+        fn take(&self) -> Counts {
+            Counts {
+                dispatches: self.dispatches.swap(0, Ordering::Relaxed),
+                reused: self.reused.swap(0, Ordering::Relaxed),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct Decodes<T = u64> {
+        pub indices: Counts<T>,
+        pub positions: Counts<T>,
+    }
+
+    impl Decodes<AtomicU64> {
+        fn take(&self) -> Decodes {
+            Decodes { indices: self.indices.take(), positions: self.positions.take() }
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct Split<T = u64> {
+        pub refits: Decodes<T>,
+        pub rebuilds: Decodes<T>,
+    }
+
+    impl Split<AtomicU64> {
+        pub(super) fn record(&self, updating: bool, counts: &Decodes) {
+            let bucket = if updating { &self.refits } else { &self.rebuilds };
+            bucket.indices.add(&counts.indices);
+            bucket.positions.add(&counts.positions);
+        }
+
+        pub(super) fn take(&self) -> Split {
+            Split { refits: self.refits.take(), rebuilds: self.rebuilds.take() }
+        }
+    }
+
+    impl Split {
+        pub(super) fn totals(&self) -> Decodes {
+            let sum = |a: &Counts, b: &Counts| Counts {
+                dispatches: a.dispatches + b.dispatches,
+                reused: a.reused + b.reused,
+            };
+            Decodes {
+                indices: sum(&self.refits.indices, &self.rebuilds.indices),
+                positions: sum(&self.refits.positions, &self.rebuilds.positions),
+            }
+        }
+    }
+
+    pub(super) static TOTALS: LazyLock<Split<AtomicU64>> = LazyLock::new(Split::default);
+
+    #[test]
+    fn decode_reports_accumulate_jobs_and_drain_each_counter_once() {
+        let totals = Split::<AtomicU64>::default();
+        let job = Decodes {
+            indices: Counts { dispatches: 1, reused: 2 },
+            positions: Counts { dispatches: 3, reused: 4 },
+        };
+        for updating in [true, false, true] {
+            totals.record(updating, &job);
+        }
+        let read = || {
+            let all = totals.take().totals();
+            [all.indices.dispatches, all.indices.reused, all.positions.dispatches, all.positions.reused]
+        };
+        assert_eq!(read(), [3, 6, 9, 12]);
+        assert_eq!(read(), [0; 4]);
+    }
+}
+
 /// The last output of one decoder in one recording call. All source refreshes
 /// precede this pass and only its private output buffer is written. Equal SRV
 /// addresses and *all* root constants therefore produce identical bytes. The
@@ -5947,20 +6600,31 @@ mod indexed_table_tests {
 /// Never carry this across calls: even an in-place refit can change the bytes
 /// behind the same address, and other lists may run in a different order.
 #[derive(Default)]
-struct LastDecode<const N: usize>(Option<(u64, [u32; N], u64)>);
+struct LastDecode<const N: usize> {
+    last: Option<(u64, [u32; N], u64)>,
+    // Drain per job without forgetting the output shared across jobs in this call.
+    #[cfg(feature = "diagnostics")]
+    counts: decode_stats::Counts,
+}
 
 impl<const N: usize> LastDecode<N> {
     fn output(&mut self, source: u64, constants: [u32; N], next: u64, dispatch: impl FnOnce()) -> u64 {
-        if let Some((old, params, output)) = self.0
+        if let Some((old, params, output)) = self.last
             && old == source
             && params == constants
         {
             #[cfg(feature = "diagnostics")]
-            DECODES_REUSED.fetch_add(1, Ordering::Relaxed);
+            {
+                self.counts.reused += 1;
+            }
             return output;
         }
         dispatch();
-        self.0 = Some((source, constants, next));
+        #[cfg(feature = "diagnostics")]
+        {
+            self.counts.dispatches += 1;
+        }
+        self.last = Some((source, constants, next));
         next
     }
 }
@@ -6167,10 +6831,13 @@ fn record_jobs(
                         l.list.SetComputeRootUnorderedAccessView(2, base + at);
                         l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
                     }
-                    C[C_DECODED].fetch_add(1, Ordering::Relaxed);
                 });
                 job.geometries[g].Anonymous.Triangles.IndexBuffer = gpu;
                 at += decoded_indices(triangles);
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                job.decode_counts.indices = std::mem::take(&mut indices.counts);
             }
         }
         if jobs.iter().any(|j| !j.positions.is_empty()) {
@@ -6188,11 +6855,15 @@ fn record_jobs(
                         l.list.SetComputeRootUnorderedAccessView(2, base + at);
                         l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
                     }
-                    C[C_POSITIONS].fetch_add(1, Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
                     C[C_POSITION_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
                 });
                 job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = gpu;
                 at += (u64::from(vertices) * 12).next_multiple_of(256);
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                job.decode_counts.positions = std::mem::take(&mut positions.counts);
             }
         }
         passes = true;
@@ -6296,6 +6967,12 @@ fn record_jobs(
                 flags &= !PERFORM_UPDATE;
             }
             let updating = flags & PERFORM_UPDATE != 0;
+            // Count work already recorded even if scratch or placement later fails.
+            // Both source compatibility and a fresh slab can force a full build.
+            #[cfg(feature = "diagnostics")]
+            if !job.top {
+                decode_stats::TOTALS.record(updating, &job.decode_counts);
+            }
             if job.flags & PERFORM_UPDATE != 0 && !updating {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
             }
@@ -6646,11 +7323,18 @@ fn record_jobs(
                 DestBuffer: post_gpu + 8 * u64::from(s.index),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
-            if build_log_take() {
-                tracing::info!("rt build: {}", describe_build(desc, scratch_size, result_size));
+            if let Some(n) = build_log_take() {
+                tracing::info!("rt build #{n}: {}", describe_build(desc, scratch_size, result_size));
+                // With device-removed data on, the report names the command
+                // after this marker `rt build #n`, matching the line above.
+                #[cfg(not(feature = "diagnostics"))]
+                l.note_program(|| build_marker(n));
+                #[cfg(feature = "diagnostics")]
+                l.note_op(|| build_marker(n));
             }
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
+        RECORDED_BUILD.store(true, Ordering::Relaxed);
         // Also order the shared position/instance pool, counters, title scratch
         // and later title writes to inputs read here, including on rehydrate.
         let mut after = rt_barriers(scoped, destinations.chain(inputs)
@@ -6729,16 +7413,31 @@ fn parse_build_log(value: Option<&str>) -> u64 {
 
 const BUILD_LOG_DEFAULT: u64 = 256;
 
-/// Whether the next build is one `LARP_RT_BUILD_LOG` logs (counts it).
-fn build_log_take() -> bool {
+/// The number of the next build `LARP_RT_BUILD_LOG` logs (counts it), or
+/// `None` once the log is spent. Numbers start at 1 and run in the order
+/// the builds are logged, the same in the log line and the DRED marker.
+fn build_log_take() -> Option<u64> {
     static LEFT: OnceLock<AtomicU64> = OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(1);
     let left = LEFT.get_or_init(|| AtomicU64::new(parse_build_log(std::env::var("LARP_RT_BUILD_LOG").ok().as_deref())));
-    take_one(left)
+    take_numbered(left, &NEXT)
 }
 
 /// Counts one build off `left`; false, without a write, once it is zero.
 fn take_one(left: &AtomicU64) -> bool {
     left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok()
+}
+
+/// As [`take_one`], numbering each build taken from `next` (no number is
+/// used up once `left` is zero).
+fn take_numbered(left: &AtomicU64, next: &AtomicU64) -> Option<u64> {
+    take_one(left).then(|| next.fetch_add(1, Ordering::Relaxed))
+}
+
+/// The DRED marker text before a logged build: device-removed reports list
+/// it with the command it precedes (`in_flight` in `host.rs`).
+fn build_marker(n: u64) -> String {
+    format!("rt build #{n}")
 }
 
 /// One line for a structure build as it is recorded: its level, flags,
@@ -6962,11 +7661,24 @@ mod build_batch_tests {
     fn scratch_ranges_follow_address_order_and_ignore_duplicate_starts() {
         let inputs = [0x5000, 0x1000, 0, 0x1100, 0x1000];
         let sorted = ordered_scratch_addresses(&inputs);
-        assert_eq!(scratch_range(&sorted, 0x1000, 0x1000), 0x100);
-        assert_eq!(scratch_range(&sorted, 0x1100, 0x200), 0x200);
-        assert_eq!(scratch_range(&sorted, 0x5000, 0x800), 0x800);
+        assert_eq!(scratch_range(&sorted, 1, 0x1000, 0x1000), 0x100);
+        assert_eq!(scratch_range(&sorted, 3, 0x1100, 0x200), 0x200);
+        assert_eq!(scratch_range(&sorted, 0, 0x5000, 0x800), 0x800);
         assert_eq!(inputs[0], 0x5000);
         assert!(matches!(ordered_scratch_addresses(&sorted), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn scratch_neighbors_match_the_next_distinct_start_in_any_order() {
+        for inputs in [[0, 256, 256, 512, 1024], [512, 256, 0, 1024, 256], [1024, 512, 256, 256, 0]] {
+            let sorted = ordered_scratch_addresses(&inputs);
+            for (i, &at) in inputs.iter().enumerate() {
+                let next = inputs.iter().copied().filter(|&a| a > at).min();
+                for left in [128, 1024] {
+                    assert_eq!(scratch_range(&sorted, i, at, left), next.map_or(left, |n| (n - at).min(left)));
+                }
+            }
+        }
     }
 
     #[test]
@@ -7057,6 +7769,19 @@ mod build_batch_tests {
         assert!(!take_one(&left));
         assert!(!take_one(&left));
         assert_eq!(left.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn logged_builds_are_numbered_in_order_until_the_log_is_spent() {
+        use super::{build_marker, take_numbered};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let left = AtomicU64::new(2);
+        let next = AtomicU64::new(1);
+        assert_eq!(take_numbered(&left, &next), Some(1));
+        assert_eq!(take_numbered(&left, &next), Some(2));
+        assert_eq!(take_numbered(&left, &next), None);
+        assert_eq!(next.load(Ordering::Relaxed), 3);
+        assert_eq!(build_marker(2), "rt build #2");
     }
 
     #[test]
@@ -8758,6 +9483,10 @@ pub(crate) fn report(frames: f64) {
     let leaves: Vec<u64> = LEAVES[0].iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
     let all: Vec<u64> = LEAVES[1].iter().map(|v| v.load(Ordering::Relaxed)).collect();
     let lp = |k: usize| format!("{:.1} ({})", leaves[k] as f64 / frames, all[k]);
+    let decodes = decode_stats::TOTALS.take();
+    let totals = decodes.totals();
+    let refits = &decodes.refits;
+    let rebuilds = &decodes.rebuilds;
     tracing::debug!(
         "  host ray tracing (tier {}.{}), per frame: builds {:.2}, updates {:.2}, top-level builds \
          {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2}, quantised \
@@ -8777,8 +9506,8 @@ pub(crate) fn report(frames: f64) {
         per(C_REHYDRATES),
         per(C_COPIES),
         per(C_IN_PLACE),
-        per(C_DECODED),
-        per(C_POSITIONS),
+        totals.indices.dispatches as f64 / frames,
+        totals.positions.dispatches as f64 / frames,
         per(C_POSITION_VERTICES),
         per(C_UPDATE_WITHOUT),
         per(C_COPY_WITHOUT),
@@ -8803,7 +9532,20 @@ pub(crate) fn report(frames: f64) {
         lp(L_NO_GEOMETRY),
         lp(L_UNREADABLE),
         lp(L_TAKEN),
-        DECODES_REUSED.swap(0, Ordering::Relaxed) as f64 / frames,
+        (totals.indices.reused + totals.positions.reused) as f64 / frames,
+    );
+    tracing::debug!(
+        "  host ray tracing, BLAS decodes per frame (dispatches/reuses): \
+         refits packed indices {:.2}/{:.2}, positions {:.2}/{:.2}; \
+         full builds packed indices {:.2}/{:.2}, positions {:.2}/{:.2}",
+        refits.indices.dispatches as f64 / frames,
+        refits.indices.reused as f64 / frames,
+        refits.positions.dispatches as f64 / frames,
+        refits.positions.reused as f64 / frames,
+        rebuilds.indices.dispatches as f64 / frames,
+        rebuilds.indices.reused as f64 / frames,
+        rebuilds.positions.dispatches as f64 / frames,
+        rebuilds.positions.reused as f64 / frames,
     );
     {
         let (leases, leased, slabs, slab_bytes, own) = slab_counts();
@@ -9081,6 +9823,24 @@ fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY
         }
     }
     h.finish()
+}
+
+#[cfg(test)]
+mod outside_tests {
+    use super::Outside;
+
+    #[test]
+    fn an_entry_outside_its_buffer_is_counted_and_the_first_kept() {
+        let mut found = Outside::default();
+        for at in [0x1000, 0x1fff] {
+            found.look(at, (0x1000, 0x2000));
+        }
+        assert_eq!(found, Outside::default());
+        for at in [0x2000, 0xfff, 0] {
+            found.look(at, (0x1000, 0x2000));
+        }
+        assert_eq!(found, Outside { count: 3, first: 0x2000 });
+    }
 }
 
 #[cfg(test)]
@@ -9745,31 +10505,61 @@ mod prebuilt_tests {
         f.used = f.target() - f.reserve() - 1;
         let limit = transient_limit(true, 0, Some(f));
         assert_eq!(limit, 16 << 20);
-        let pools = Mutex::new([const { TransientSpares::new() }; 3]);
-        for pool in pools.lock().unwrap().iter_mut() {
+        let pools = TransientPools::new();
+        for pool in pools.spares.lock().unwrap().iter_mut() {
             assert_eq!(pool.put(limit, (), limit), None);
         }
         drain_transients(&pools, limit, |_, _| panic!("released below pressure threshold"));
-        assert!(pools.lock().unwrap().iter().all(|p| p.bytes == limit));
+        assert!(pools.spares.lock().unwrap().iter().all(|p| p.bytes == limit));
         assert_eq!(transient_limit(false, 1, None), 0);
         f.used += 1;
         let near = transient_limit(true, 0, Some(f));
         assert_eq!(near, 0);
         let mut batches = 0;
         drain_transients(&pools, near, |buffers, bytes| {
-            assert!(pools.try_lock().unwrap().iter().all(|p| p.buffers.is_empty()));
+            assert!(pools.spares.try_lock().unwrap().iter().all(|p| p.buffers.is_empty()));
             assert_eq!(buffers, [(limit, ())]);
             assert_eq!(bytes, limit);
             batches += 1;
         });
         assert_eq!(batches, 3);
-        for pool in pools.lock().unwrap().iter_mut() {
+        for pool in pools.spares.lock().unwrap().iter_mut() {
             assert!(pool.buffers.is_empty());
             assert_eq!(pool.bytes, 0);
             assert_eq!(pool.put(64 << 10, (), near), Some(()));
         }
         f.used = f.budget;
         assert_eq!(transient_limit(false, 0, Some(f)), 0);
+    }
+
+    #[test]
+    fn a_late_return_cannot_refill_the_pool_after_a_pressure_drain() {
+        let pools = TransientPools::new();
+        let cap = 1 << 20;
+        for kind in [TransientKind::Scratch, TransientKind::Decoded, TransientKind::Instances] {
+            // Pause between sampling a healthy limit and locking the pool.
+            // Even with no spare to release, pressure invalidates that sample.
+            let excess = pools.put(kind, cap, 1, || {
+                assert!(pools.spares.try_lock().is_ok());
+                let limit = transient_limit(true, 0, None);
+                drain_transients(&pools, 0, |_, _| panic!("empty pool"));
+                limit
+            });
+            assert_eq!(excess, Some(1));
+            assert!(pools.spares.lock().unwrap().iter().all(|p| p.bytes == 0));
+
+            // A fresh decision after recovery may cache the next return.
+            assert_eq!(pools.put(kind, cap, 2, || cap), None);
+            let excess = pools.put(kind, cap, 3, || {
+                drain_transients(&pools, 0, |buffers, bytes| {
+                    assert!(pools.spares.try_lock().is_ok());
+                    assert_eq!(buffers, [(cap, 2)]);
+                    assert_eq!(bytes, cap);
+                });
+                2 * cap
+            });
+            assert_eq!(excess, Some(3));
+        }
     }
 
     #[test]
@@ -9866,6 +10656,27 @@ mod prebuilt_tests {
     fn lease(device: &ID3D12Device, size: u64, title: bool) -> Arc<Lease> {
         let make = |bytes, _| warp_buffer_of(device, bytes);
         Arc::new(Lease::take_with(size, title, false, true, slab_size(false), make).unwrap())
+    }
+
+    #[test]
+    fn first_fit_revisits_smaller_holes_and_merged_returns() {
+        let mut runs = super::Runs::new(12 * 256);
+        for i in 0..12 {
+            assert_eq!(runs.take(256), Some(i * 256));
+        }
+        for i in [0, 2, 4, 7, 8, 9] {
+            runs.give(i * 256, 256);
+        }
+        assert_eq!(runs.first_fit(512), Some(7 * 256));
+        assert_eq!(runs.take(768), Some(7 * 256));
+        assert_eq!(runs.take(512), None);
+        assert_eq!(runs.take(768), None);
+        runs.give(256, 256);
+        assert_eq!(runs.take(512), Some(0));
+        assert_eq!(runs.first_fit(512), None);
+        assert_eq!(runs.take(256), Some(512));
+        assert_eq!(runs.take(256), Some(1024));
+        assert_eq!(runs.take(256), None);
     }
 
     #[test]

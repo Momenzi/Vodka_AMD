@@ -56,6 +56,26 @@ const MI_OPTION_PURGE_DELAY: i32 = 15;
 #[cfg(windows)]
 const MI_OPTION_PAGE_COMMIT_ON_DEMAND: i32 = 40;
 
+#[cfg(any(windows, test))]
+const HIGH_RAM_BYTES: u64 = 24 << 30;
+
+#[cfg(windows)]
+#[repr(C)]
+struct MemoryStatusEx {
+    dw_length: u32,
+    dw_memory_load: u32,
+    ull_total_phys: u64,
+    ull_avail_phys: u64,
+    ull_total_page_file: u64,
+    ull_avail_page_file: u64,
+    ull_total_virtual: u64,
+    ull_avail_virtual: u64,
+    ull_avail_extended_virtual: u64,
+}
+
+#[cfg(windows)]
+const _: () = assert!(size_of::<MemoryStatusEx>() == 64);
+
 #[cfg(windows)]
 unsafe extern "C" {
     // Exported by the mimalloc library the `mimalloc` crate links (without
@@ -63,15 +83,50 @@ unsafe extern "C" {
     fn mi_option_set_default(option: i32, value: std::ffi::c_long);
 }
 
-/// Sets mimalloc's defaults (DarlingLucia / MiniXS tuning above). Defaults
-/// only: a `MIMALLOC_PURGE_DELAY` / `MIMALLOC_PAGE_COMMIT_ON_DEMAND`
-/// environment variable marks its option initialised and still wins.
+#[cfg(windows)]
+fn total_physical_ram_bytes() -> Option<u64> {
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut mem = MemoryStatusEx {
+        dw_length: size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: valid initialized MEMORYSTATUSEX with dw_length == 64.
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ull_total_phys > 0).then_some(mem.ull_total_phys)
+}
+
+/// Returns `(purge_delay_ms, page_commit_on_demand)` for mimalloc v3.
+/// Hosts with `> 24 GiB` RAM keep pages committed with a 5 s purge delay to
+/// avoid 200 ms `MEM_DECOMMIT` TLB shootdowns across many threads; `<= 24 GiB`
+/// (or unknown) keeps the DarlingLucia / MiniXS low-spec commit preset.
+#[cfg(any(windows, test))]
+fn allocator_tuning(total_phys_bytes: Option<u64>) -> (std::ffi::c_long, std::ffi::c_long) {
+    if total_phys_bytes.is_some_and(|bytes| bytes > HIGH_RAM_BYTES) {
+        (5000, 0)
+    } else {
+        (200, 1)
+    }
+}
+
+/// Sets mimalloc's defaults (RAM-aware: low-spec preset on `<= 24 GiB`,
+/// low-shootdown preset on `> 24 GiB`). Defaults only: a `MIMALLOC_PURGE_DELAY`
+/// / `MIMALLOC_PAGE_COMMIT_ON_DEMAND` environment variable marks its option
+/// initialised and still wins.
 #[cfg(windows)]
 fn tune_allocator() {
+    let (purge_delay, commit_on_demand) = allocator_tuning(total_physical_ram_bytes());
     // SAFETY: writes mimalloc's option table for valid v3 option ids only.
     unsafe {
-        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
-        mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, purge_delay);
+        mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, commit_on_demand);
     }
 }
 
@@ -172,6 +227,9 @@ enum Command {
         digests: Option<PathBuf>,
         #[arg(long, requires = "digests", conflicts_with_all = ["pipelines", "list"])]
         profile: Option<String>,
+        /// Compare every retained value placement symbolically and report undecided forms.
+        #[arg(long, requires = "digests")]
+        check_placement: bool,
         #[arg(long, hide = true, requires = "digests")]
         promoted_only: bool,
         #[arg(long, hide = true, requires = "digests")]
@@ -276,6 +334,13 @@ enum Command {
     Nvprofile,
 }
 
+impl Command {
+    /// Whether this starts the title: only `run` with `--execute` does.
+    fn starts_title(&self) -> bool {
+        matches!(self, Command::Run { execute: true, .. })
+    }
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Unimplemented {
     Trap,
@@ -288,9 +353,23 @@ enum Console {
     SeriesS,
 }
 
+#[cfg(windows)]
+#[path = "../../../native/bridge.rs"]
+mod native_bridge;
+
 fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
+    #[cfg(windows)]
+    native_bridge::dispatch(None);
+    let cli = Cli::try_parse();
+    // The title's 32-bit graphics heap needs 185 MB in one piece below 4 GB.
+    // Keep its place before the log's thread, the mods, the title's images
+    // and the drivers can take it. Nothing but a run of the title needs it.
+    let low_memory = cli
+        .as_ref()
+        .is_ok_and(|cli| cli.command.starts_title())
+        .then(larp_hle::modules::xmem::reserve_low4g_cushion);
     larp_gpu::overlay::set_version(env!("CARGO_PKG_VERSION"));
     larp_core::logging::init();
     struct LogFlushGuard;
@@ -322,9 +401,12 @@ fn main() -> Result<()> {
         build = std::hint::black_box(BUILD_ID),
         "vodka build"
     );
+    if let Some(low_memory) = low_memory {
+        low_memory.log("at the start");
+    }
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    let cli = Cli::try_parse().unwrap_or_else(|error| {
+    let cli = cli.unwrap_or_else(|error| {
         larp_core::logging::flush();
         error.exit()
     });
@@ -359,6 +441,7 @@ fn main() -> Result<()> {
             paths,
             digests,
             profile,
+            check_placement,
             promoted_only,
             reverse,
             validate,
@@ -371,8 +454,9 @@ fn main() -> Result<()> {
                     validated_cache: None,
                     validate,
                     jobs: jobs.unwrap_or_else(|| {
-                        std::thread::available_parallelism().map_or(4, usize::from)
+                        larp_core::processors().map_or(4, usize::from)
                     }),
+                    check_placement,
                     promoted_only,
                     reverse,
                 };
@@ -436,6 +520,7 @@ fn main() -> Result<()> {
         } => {
             // Mods load before the title is mapped and started, as LarpCity's do.
             if execute {
+                run::remember_window(&exe);
                 mods::start_ultrawide(exe.parent());
                 mods::load_mods();
             }
@@ -500,10 +585,54 @@ mod tests {
         assert!(matches!(Cli::try_parse_from(args).unwrap().command, Command::Translate {
             promoted_only: false, reverse: false, ..
         }));
+        assert!(Cli::try_parse_from(["vodka", "translate", "--check-placement"]).is_err());
+        let audit = Cli::try_parse_from(args.into_iter().chain(["--check-placement"])).unwrap();
+        assert!(matches!(audit.command, Command::Translate { check_placement: true, .. }));
         let child = Cli::try_parse_from(args.into_iter().chain(["--promoted-only", "--reverse"])).unwrap();
         assert!(matches!(child.command, Command::Translate {
             promoted_only: true, reverse: true, validate: false, ..
         }));
+    }
+
+    #[test]
+    fn only_a_run_of_the_title_reserves_low_memory() {
+        let starts = |args: &[&str]| {
+            Cli::try_parse_from([&["vodka"], args].concat()).is_ok_and(|cli| cli.command.starts_title())
+        };
+        // As the launcher starts it, and as the title starts itself again.
+        assert!(starts(&["run", "game.exe", "--execute"]));
+        assert!(starts(&["run", "game.exe", "--execute", "--console", "series-s", "--", "-again"]));
+        for other in [
+            &["run", "game.exe"][..],
+            &["run", "game.exe", "--", "--execute"],
+            &["prepare-shaders", "folder", "--pipelines"],
+            &["translate", "folder"],
+            &["shader-key"],
+            &["inspect", "game.exe"],
+            &["config"],
+            &["nvprofile"],
+            &["--version"],
+            &["--help"],
+            &["run", "--execute"],
+            &[],
+        ] {
+            assert!(!starts(other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn low_memory_is_reserved_before_anything_is_loaded_or_started() {
+        let source = include_str!("main.rs");
+        let body = &source[source.find("fn main() -> Result<()> {").unwrap()..];
+        let at = |text: &str| body.find(text).unwrap_or_else(|| panic!("{text}"));
+        let reserved = at("xmem::reserve_low4g_cushion");
+        for later in ["logging::init()", "wait_for_profiler()", "start_ultrawide(", "load_mods()", "run::run("] {
+            assert!(reserved < at(later), "{later}");
+        }
+        // The second try, before the device and its drivers.
+        let run = include_str!("run.rs");
+        let again = run.find("reserve_low4g_cushion().log(\"before device creation\")").unwrap();
+        assert!(again < run.find("require_gameplay_device()").unwrap());
     }
 
     #[test]
@@ -533,5 +662,15 @@ mod tests {
         let text = help.to_string();
         assert!(text.split_whitespace().any(|word| word == "nvprofile"), "{text}");
         assert!(text.contains("nv-profile"), "{text}");
+    }
+
+    #[test]
+    fn allocator_tuning_keeps_low_spec_preset_at_or_below_24_gib_and_relaxes_above() {
+        assert_eq!(super::allocator_tuning(None), (200, 1));
+        assert_eq!(super::allocator_tuning(Some(16 << 30)), (200, 1));
+        assert_eq!(super::allocator_tuning(Some(24 << 30)), (200, 1));
+        assert_eq!(super::allocator_tuning(Some((24 << 30) + 1)), (5000, 0));
+        assert_eq!(super::allocator_tuning(Some(31 << 30)), (5000, 0));
+        assert_eq!(super::allocator_tuning(Some(63 << 30)), (5000, 0));
     }
 }

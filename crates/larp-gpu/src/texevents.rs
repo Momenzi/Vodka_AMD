@@ -783,7 +783,7 @@ impl Hosted {
     }
 
     /// A read of `shape`'s levels at `address` for a copy into it found
-    /// `missing` bytes of them not there: the first level from which all
+    /// missing blocks when `missing` is nonzero: the first level from which all
     /// were there is noted ([`complete_from`]). Returns the level noted
     /// before.
     fn read_for_copy(&self, address: u64, shape: &Shape, missing: u64) -> u32 {
@@ -1132,8 +1132,9 @@ impl Drop for Hosted {
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
-        // A running submission may still read it.
-        crate::host::retire(texture);
+        // A running submission (and, where freed memory is held, any list
+        // recorded before this release) may still read it.
+        crate::host::retire_held(texture, crate::host::retire);
     }
 }
 
@@ -1529,6 +1530,14 @@ impl Registry {
         crate::descriptor::stage::left(address, address + 1);
     }
 
+    fn wait_for_send(&mut self, handle: u64, entry: Entry, loaded: bool) {
+        // Loaded handles wait for the current texture to reach the card
+        // before another move. Ordinary mip changes can arrive in bursts.
+        self.waiting.entry(handle).or_insert_with(|| {
+            if loaded { Vec::with_capacity(1) } else { Vec::new() }
+        }).push(entry);
+    }
+
     /// The entry at `address` leaves the registry, and those waiting
     /// behind it (a mip handle's, [`handle_shows`]).
     fn remove_entry(&mut self, address: u64) {
@@ -1578,6 +1587,9 @@ struct Late {
     shape: Arc<Shape>,
     address: u64,
     read_by: ReadBy,
+    // The shard and the upload queue share this event. Whichever takes
+    // it out of the worker backlog first clears its one pressure marker.
+    pressure: Mutex<Option<crate::list::DetileQueued>>,
     state: Mutex<Bytes>,
     /// Both readers must finish this event before advancing in queue order.
     settled: Condvar,
@@ -1638,10 +1650,16 @@ impl Late {
     fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64, read_by: ReadBy) -> Arc<Late> {
         Arc::new(Late {
             hosted, shape, address, read_by,
+            pressure: Mutex::new(None),
             state: Mutex::new(Bytes::Waiting),
             settled: Condvar::new(),
             deferred: OnceLock::new(),
         })
+    }
+
+    fn leave_backlog(&self) {
+        let marker = lock(&self.pressure).take();
+        drop(marker);
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, Bytes> {
@@ -1692,6 +1710,9 @@ impl Late {
     // event mutex, never the shard, registry or upload queue.
     fn read_turn(&self, turn: ReadTurn<'_>, read: impl FnOnce(&mut Option<UploadCharge>) -> Bytes) -> bool {
         let by_drain = matches!(turn, ReadTurn::Drain);
+        if by_drain {
+            self.leave_backlog();
+        }
         {
             let mut state = self.state();
             // A drain-only event holds the worker's place even before its
@@ -1787,6 +1808,7 @@ impl Late {
     // reader still owns its turn. Read was already settled, so neither
     // release nor take may send a second wake for a now different head.
     fn discard(&self) -> Option<u64> {
+        self.leave_backlog();
         let mut state = self.state();
         let (next, freed, resume) = match *state {
             Bytes::Dropped | Bytes::Cancelled => return None,
@@ -1907,7 +1929,15 @@ fn read_bytes(late: &Late, by_drain: bool, charge: &mut Option<UploadCharge>) ->
     Bytes::Read(Some((buffer, offset)), 0)
 }
 
-type QueuedRead = (Arc<Late>, crate::list::DetileQueued);
+struct QueuedRead(Arc<Late>);
+
+impl Drop for QueuedRead {
+    fn drop(&mut self) {
+        // Includes shutdown with pending reads in either the shard or
+        // its per-address queues. The upload itself stays drainable.
+        self.0.leave_backlog();
+    }
+}
 
 enum ShardWork {
     Read(QueuedRead),
@@ -1926,8 +1956,8 @@ struct Shard {
 
 impl Shard {
     fn push(&self, late: Arc<Late>) {
-        let queued = (late, crate::list::DetileQueued::new());
-        lock(&self.waiting).push_back(ShardWork::Read(queued));
+        *lock(&late.pressure) = Some(crate::list::DetileQueued::new());
+        lock(&self.waiting).push_back(ShardWork::Read(QueuedRead(late)));
         self.ready.notify_one();
     }
 
@@ -1950,18 +1980,19 @@ impl Shard {
     }
 
     fn pop(&self) -> Arc<Late> {
-        let ShardWork::Read((late, _)) = self.next() else {
+        let ShardWork::Read(queued) = self.next() else {
             unreachable!("a sequential shard never defers an address");
         };
-        late
+        queued.0.clone()
     }
 
     fn run_deferred(self: &Arc<Self>, mut read: impl FnMut(&Late, &mut Option<UploadCharge>) -> Bytes) {
         // A key means the head is still owned by the drain. Only its
-        // followers live here and keep their queue-pressure markers until
-        // actually dequeued. The upload queue still owns every event.
+        // followers live here. They stay counted until dequeued, read by
+        // the drain or discarded. The upload queue still owns every event.
         let mut blocked = HashMap::<u64, VecDeque<QueuedRead>>::new();
-        let mut try_read = |(late, queued): QueuedRead| {
+        let mut try_read = |queued: QueuedRead| {
+            let late = queued.0.clone();
             drop(queued);
             late.read_turn(ReadTurn::Defer(self), |charge| read(&late, charge))
         };
@@ -2046,7 +2077,7 @@ fn init_reader_flags() -> bool {
 fn texture_shards() -> &'static [Arc<Shard>] {
     static POOL: OnceLock<Vec<Arc<Shard>>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let logical = larp_core::processors().map_or(1, |n| n.get());
         let count = texture_threads(logical, std::env::var("LARP_TEXEVENT_THREADS").ok().as_deref());
         let defer_blocked = init_reader_flags();
         let mut shards = Vec::with_capacity(count);
@@ -2267,8 +2298,18 @@ static ARENA_MADE: std::sync::Condvar = std::sync::Condvar::new();
 /// outside it. After each unlock, recheck both the caller's condition and
 /// the available space. An oversized upload always gets its own buffer.
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
-    let shared = crate::perf_flags::upload_arena_shared();
+    upload_then_with(len, crate::perf_flags::upload_arena_shared(), may, then, make_upload)
+}
+
+fn upload_then_with<R>(
+    len: u64,
+    shared: bool,
+    may: impl Fn(&Queue) -> bool,
+    then: impl FnOnce(&mut Queue, Cut) -> R,
+    mut make: impl FnMut(Want) -> Option<Made>,
+) -> Option<R> {
     let mut waiting = None;
+    let mut failed = false;
     // COM releases can enter the driver. Retire arenas after unlocking.
     let mut gone: Vec<Arena> = Vec::new();
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2281,7 +2322,8 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         }
         match q.cut(len, None) {
             Ok((cut, _)) => {
-                let ahead = shared && q.make_ahead();
+                // Do not immediately repeat a refused allocation on the worker.
+                let ahead = shared && !failed && q.make_ahead();
                 let r = then(q, cut);
                 drop(g);
                 drop(gone);
@@ -2292,6 +2334,9 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             }
             Err(want @ Want::Own(_)) => break want,
             Err(want) if !shared => break want,
+            // A timed-out maker can finish alongside us. After failure take
+            // any space it supplied, without waiting or allocating again.
+            Err(Want::Arena) if failed && q.spares.is_empty() => return None,
             Err(Want::Arena) => match short(
                 q.spares.len(),
                 q.making,
@@ -2313,19 +2358,17 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
                     let mine = !q.making;
                     q.making = true;
                     drop(g);
-                    let made = make_upload(Want::Arena);
+                    let made = make(Want::Arena);
                     g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                     let q = g.get_or_insert_with(Queue::default);
                     if mine {
                         q.making = false;
                     }
-                    let Some(Made::Arena(arena)) = made else {
-                        ARENA_MADE.notify_all();
-                        drop(g);
-                        drop(gone);
-                        return None;
-                    };
-                    gone.extend(q.keep_spare(arena));
+                    if let Some(Made::Arena(arena)) = made {
+                        gone.extend(q.keep_spare(arena));
+                    } else {
+                        failed = true;
+                    }
                     ARENA_MADE.notify_all();
                 }
             },
@@ -2333,7 +2376,11 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     };
     drop(g);
     drop(gone);
-    let made = make_upload(want)?;
+    // With sharing disabled, another caller can still install an arena.
+    let made = make(want);
+    if made.is_none() && len > OWN_UPLOAD {
+        return None;
+    }
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
@@ -2341,7 +2388,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         drop(made);
         return None;
     }
-    let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    let (cut, spare) = q.cut(len, made).ok()?;
     let r = then(q, cut);
     drop(g);
     drop(spare);
@@ -2415,9 +2462,9 @@ enum Reader {
 /// `f` with `size` bytes from `address` of which only the pieces `runs`
 /// (offset, length) are read from title memory (pages not there read as
 /// zeros; counted by `reader`); the bytes between them are whatever this
-/// thread's buffer held, and nothing may look at them. Also returns, in
-/// diagnostics builds, the bytes of the runs that were not there (by
-/// 64 KiB block, `crate::texture::mapped_bytes`; 0 in other builds).
+/// thread's buffer held, and nothing may look at them. Diagnostics count
+/// missing bytes by 64 KiB block. Otherwise only report whether any are
+/// missing for filled-level selection (0 or 1, always 0 when disabled).
 fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, f: impl FnOnce(&[u8]) -> R) -> (R, u64) {
     READ.with(|read| {
         let mut read = read.borrow_mut();
@@ -2432,8 +2479,10 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
             let from = address + at as u64;
             if !crate::host::read_title(from as *const u8, piece) {
                 add(UNREADABLE + reader as usize, 1);
-                if cfg!(feature = "diagnostics") || filled_on() {
+                if cfg!(feature = "diagnostics") {
                     missing += (len as u64).saturating_sub(crate::texture::mapped_bytes(from as *const u8, len));
+                } else if missing == 0 && filled_on() {
+                    missing = u64::from(!crate::texture::blocks_present(from as *const u8, len));
                 }
                 // The piecewise copy skips what is not there: zeros first,
                 // not the bytes of an earlier read of this thread's.
@@ -2476,13 +2525,13 @@ fn not_there(r: &Registry, entry: (u64, u64), shape: &Shape, missing: u64, at_dr
 
 /// The first title level of `shape` from which every level's
 /// bytes at `address` are there now (by 64 KiB block,
-/// `crate::texture::mapped_bytes`), the levels from `l` on being the pieces
+/// `crate::texture::blocks_present`), the levels from `l` on being the pieces
 /// [`runs`] gives for `l` (the smaller levels first in each slice). Where
 /// the layout's slices are not the title's (3D, thick), all or nothing.
 /// `NONE_THERE`: not even the smallest level.
 fn complete_from(address: u64, shape: &Shape) -> u32 {
     first_complete(shape, |at, len| {
-        crate::texture::mapped_bytes((address + at) as *const u8, len as usize) >= len
+        crate::texture::blocks_present((address + at) as *const u8, len as usize)
     })
 }
 
@@ -4177,7 +4226,9 @@ pub(crate) fn handle_released(handle: u64) {
 /// texture at a handle with no entry yet (its first: no older texture to
 /// show; the records written before it are its creation view, null).
 /// Either way a staged view of the handle is made again at its next use.
-pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>) {
+pub(crate) fn handle_shows(
+    handle: u64, key: [u32; 14], first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, loaded: bool,
+) {
     let serial = SERIAL.fetch_add(1, Relaxed);
     let frame = crate::frame::current();
     let replaced = with_registry(|r| {
@@ -4196,7 +4247,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
             chain: Default::default(),
         };
         if waits {
-            r.waiting.entry(handle).or_default().push(entry);
+            r.wait_for_send(handle, entry, loaded);
             add(HANDLE_WAITED, 1);
             return false;
         }
@@ -7581,6 +7632,41 @@ mod registry_tests {
     }
 
     #[test]
+    fn settled_followers_leave_pressure_before_the_worker_resumes() {
+        let shard = Arc::new(Shard::default());
+        let hosted = Hosted::for_compaction_test(0);
+        let head = queued_texture(&hosted, 1, 3, ReadBy::DrainOnly);
+        let drained = queued_texture(&hosted, 1, 2, ReadBy::Either);
+        let cancelled = queued_texture(&hosted, 1, 1, ReadBy::Either);
+        let live = queued_texture(&hosted, 1, 0, ReadBy::Either);
+        for event in [&head, &drained, &cancelled, &live] {
+            shard.push(event.clone());
+        }
+        shard.push(queued_texture(&hosted, 2, 0, ReadBy::Either));
+        lock(&shard.waiting).push_back(ShardWork::Stop);
+
+        let counted = |event: &Late| lock(&event.pressure).is_some();
+        let mut reads = Vec::new();
+        shard.run_deferred(|event, _| {
+            reads.push(event.address);
+            assert!(!counted(event));
+            if event.address == 2 {
+                // The worker passed the blocked address. The drain can
+                // reach its followers before the queued wake is consumed.
+                assert!(counted(&drained) && counted(&cancelled) && counted(&live));
+                head.read_with(true, |_| Bytes::Read(None, 0));
+                drained.read_with(true, |_| Bytes::Read(None, 0));
+                assert_eq!(cancelled.discard(), Some(0));
+                assert!(!counted(&drained) && !counted(&cancelled));
+                assert!(counted(&live));
+            }
+            Bytes::Read(None, 0)
+        });
+        assert_eq!(reads, [2, 1]);
+        assert!(!counted(&live));
+    }
+
+    #[test]
     fn release_resumes_followers_only_until_the_next_blocker() {
         let shard = Arc::new(Shard::default());
         let hosted = Hosted::for_compaction_test(0);
@@ -7628,6 +7714,7 @@ mod registry_tests {
         shard.run_deferred(|_, _| unreachable!());
         assert!(head.deferred.get().is_some());
         assert_eq!(Arc::strong_count(&follower), 1);
+        assert!(lock(&follower.pressure).is_none());
         drop(shard);
         assert!(weak.upgrade().is_none());
         assert_eq!(head.discard(), Some(0));
@@ -7716,7 +7803,9 @@ mod registry_tests {
         };
         let (old, passed, shown, later) = (make(), make(), make(), make());
         registry.entries.insert(handle, entry(&old, 1));
-        registry.waiting.insert(handle, vec![entry(&passed, 2), entry(&shown, 3), entry(&later, 4)]);
+        registry.wait_for_send(handle, entry(&passed, 2), false);
+        registry.wait_for_send(handle, entry(&shown, 3), false);
+        registry.wait_for_send(handle, entry(&later, 4), false);
         assert!(!handle_sent_in(&mut registry, handle, &make()));
         assert_eq!(registry.entries[&handle].serial, 1);
         assert_eq!(registry.waiting[&handle].len(), 3);
@@ -7733,6 +7822,14 @@ mod registry_tests {
         assert!(!later.left.load(Relaxed));
         registry.remove_entry(handle);
         assert!(later.left.load(Relaxed));
+
+        // A loaded handle holds just the pending move until it is sent or cancelled.
+        registry.entries.insert(handle, entry(&old, 5));
+        registry.wait_for_send(handle, entry(&later, 6), true);
+        assert_eq!(registry.waiting[&handle].capacity(), 1);
+        registry.remove_entry(handle);
+        assert!(old.left.load(Relaxed) && later.left.load(Relaxed));
+        assert!(registry.waiting.is_empty());
     }
 
     #[test]
@@ -7778,7 +7875,7 @@ mod registry_tests {
         // Seed handle_shows' waiting state without touching the shared registry or watchers.
         let pending = entry(1, 2);
         let fine = pending.hosted.clone();
-        registry.waiting.insert(handle, vec![pending]);
+        registry.wait_for_send(handle, pending, false);
         visible(&registry, &coarse, 3, 4);
 
         let unrelated = Arc::new(Hosted::described(Default::default(), fine.title, MIP_HANDLE));
@@ -8653,6 +8750,65 @@ mod filled_tests {
 #[cfg(test)]
 mod arena_tests {
     use super::{ARENA, SPARES, Short, ahead, short};
+
+    #[test]
+    fn failed_arena_creation_rechecks_space_and_permission_once() {
+        use super::{Made, PLACEMENT, Want, make_upload, upload_then_with, with_queue};
+
+        if crate::descriptor::stage::run_isolated(
+            "texevents::arena_tests::failed_arena_creation_rechecks_space_and_permission_once",
+        ) {
+            return;
+        }
+        let len = PLACEMENT + 1;
+        for (shared, spare, allowed) in [
+            (true, true, true),
+            (true, false, true),
+            (false, false, true),
+            (true, true, false),
+        ] {
+            let mut other = make_upload(Want::Arena);
+            let mut calls = 0;
+            let result = upload_then_with(
+                len,
+                shared,
+                |q| allowed || q.spares.is_empty(),
+                |_, (_, at, _)| at,
+                |want| {
+                    assert!(matches!(want, Want::Arena));
+                    calls += 1;
+                    // Another maker finishes while this one is outside the lock.
+                    let Some(Made::Arena(mut arena)) = other.take() else { panic!("missing arena") };
+                    with_queue(|q| {
+                        if spare {
+                            assert!(q.keep_spare(arena).is_none());
+                        } else {
+                            arena.used = ARENA - 2 * PLACEMENT;
+                            q.arena = Some(arena);
+                        }
+                    });
+                    None
+                },
+            );
+            assert_eq!(calls, 1);
+            let start = if spare { 0 } else { ARENA - 2 * PLACEMENT };
+            assert_eq!(result, allowed.then_some(start));
+            let q = with_queue(std::mem::take);
+            assert!(!q.making);
+            assert_eq!(q.spares.len(), usize::from(!allowed));
+            assert_eq!(q.arena.map(|a| a.used), allowed.then_some(start + 2 * PLACEMENT));
+        }
+
+        let mut calls = 0;
+        let miss = upload_then_with(len, true, |_| true, |_, _| (), |_| {
+            calls += 1;
+            assert_eq!(calls, 1, "do not retry allocation");
+            None
+        });
+        assert_eq!(miss, None);
+        assert_eq!(calls, 1);
+        assert!(!with_queue(|q| q.making));
+    }
 
     #[test]
     fn dedicated_uploads_bypass_an_in_progress_arena() {

@@ -73,7 +73,7 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (x, y, width, height) = fit(ex_style, style, parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -99,7 +99,7 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (x, y, width, height) = fit(ex_style, style, parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
@@ -114,13 +114,26 @@ pub extern "system" fn CreateWindowExA(
 /// the title: 3840x2160 on a Series X), which can exceed the host's screen.
 /// A top-level window larger than the work area is shrunk to fit, keeping
 /// its proportions, and centred; what it shows is scaled to it (the swap
-/// chain stretches).
-fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+/// chain stretches). The main window reopens on the display it was last
+/// used on instead (`larp_gpu::windowplace`), if that is attached.
+fn fit(
+    ex_style: u32,
+    style: u32,
+    parent: HWND,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> (i32, i32, i32, i32) {
+    if let Some(place) = larp_gpu::windowplace::restore(ex_style, style, parent, width, height) {
+        return place;
+    }
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
     let known =
         unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
-    let fitted = fit_into(&area, width, height);
+    let room = (area.right - area.left, area.bottom - area.top);
+    let fitted = larp_gpu::windowplace::fit_into(room, width, height);
     if !parent.is_null() || known == 0 || fitted == (width, height) {
         return (x, y, width, height);
     }
@@ -129,23 +142,6 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
     let left = area.left + (area.right - area.left - w) / 2;
     let top = area.top + (area.bottom - area.top - h) / 2;
     (left, top, w, h)
-}
-
-/// `width` x `height` scaled down to fit `area`, or unchanged if it fits
-/// (or is `CW_USEDEFAULT`).
-fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
-    let (aw, ah) = (area.right - area.left, area.bottom - area.top);
-    if width <= 0 || height <= 0 || aw <= 0 || ah <= 0 || (width <= aw && height <= ah) {
-        return (width, height);
-    }
-    let scale = f64::min(
-        f64::from(aw) / f64::from(width),
-        f64::from(ah) / f64::from(height),
-    );
-    (
-        (f64::from(width) * scale) as i32,
-        (f64::from(height) * scale) as i32,
-    )
 }
 
 /// Puts our procedure in front of the title's.
@@ -160,6 +156,7 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
+    larp_gpu::disable_ime(hwnd);
 }
 
 /// A later subclass gets first refusal on cursor and mouse messages.
@@ -226,9 +223,11 @@ pub(crate) fn window_gone() {
 }
 
 /// Stop accepting async saves and drain pending commits while the save
-/// workers are still running. Call only when the title is ending.
+/// workers are still running. Flush window placement after the game saves.
+/// Call only when the title is ending.
 pub fn drain_saves() {
     super::xgamesave::shutdown();
+    larp_gpu::windowplace::flush();
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`
@@ -255,9 +254,10 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         end();
     };
     let late = finish.clone();
+    let refused = finish.clone();
     // Not on the calling thread: titles hand the suspend to their window
     // thread and wait for it inside the routine.
-    std::thread::spawn(move || {
+    let suspending = on_thread(std::thread::Builder::new(), move || {
         larp_tracy::thread_name("larp: title suspend routines");
         super::placement::title_thread();
         for (_, routine, context) in suspend {
@@ -265,10 +265,25 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         }
         finish("suspended");
     });
-    std::thread::spawn(move || {
+    if !suspending {
+        // The routines cannot run, but the saves already submitted still can.
+        refused("no thread for the suspend routines");
+        return;
+    }
+    on_thread(std::thread::Builder::new(), move || {
         std::thread::sleep(SUSPEND_DEADLINE);
         late("did not finish suspending in time");
     });
+}
+
+/// Runs `run` on a thread of its own; false if Windows refuses one (the
+/// system is out of commit memory), where `thread::spawn` would panic and so
+/// end the process inside the title's call.
+fn on_thread(thread: std::thread::Builder, run: impl FnOnce() + Send + 'static) -> bool {
+    thread
+        .spawn(run)
+        .inspect_err(|error| tracing::error!(%error, "title: no thread to end it on"))
+        .is_ok()
 }
 
 /// Set in the environment of a relaunched `larp`: an inherited handle
@@ -522,6 +537,18 @@ mod close_tests {
     const CHILD: &str = "VODKA_TEST_WINDOW_LOST";
 
     #[test]
+    fn a_refused_thread_is_reported_and_does_not_panic() {
+        let (ran, runs) = std::sync::mpsc::channel();
+        let refused = ran.clone();
+        // No address space holds this stack.
+        let huge = std::thread::Builder::new().stack_size(1 << 47);
+        assert!(!on_thread(huge, move || refused.send("refused").unwrap()));
+        assert!(on_thread(std::thread::Builder::new(), move || ran.send("ran").unwrap()));
+        assert_eq!(runs.recv_timeout(Duration::from_secs(5)), Ok("ran"));
+        assert!(runs.recv_timeout(Duration::from_secs(5)).is_err());
+    }
+
+    #[test]
     fn lost_window_suspends_once_and_has_a_deadline() {
         let test = concat!(module_path!(), "::lost_window_suspends_once_and_has_a_deadline")
             .split_once("::")
@@ -571,6 +598,61 @@ mod close_tests {
             let log = String::from_utf8_lossy(&result.stderr);
             assert_eq!(log.matches("entered suspend").count(), 1, "{mode}: {log}");
             assert_eq!(log.contains("returned from suspend"), mode == "quick", "{mode}: {log}");
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod ime_tests {
+    use super::*;
+
+    /// Whether `hwnd`, a window of this thread, has an input context.
+    pub(crate) fn has_ime(hwnd: HWND) -> bool {
+        #[link(name = "imm32")]
+        unsafe extern "system" {
+            fn ImmGetContext(hwnd: HWND) -> *mut c_void;
+            fn ImmReleaseContext(hwnd: HWND, context: *mut c_void) -> i32;
+        }
+        // SAFETY: the context is released before anything else uses it.
+        unsafe {
+            let context = ImmGetContext(hwnd);
+            if !context.is_null() {
+                ImmReleaseContext(hwnd, context);
+            }
+            !context.is_null()
+        }
+    }
+
+    #[test]
+    fn title_windows_have_no_ime_and_other_windows_keep_theirs() {
+        let null = std::ptr::null_mut();
+        // SAFETY: invisible windows, made and destroyed on this thread.
+        unsafe {
+            let make = || {
+                wm::CreateWindowExW(
+                    0, w!("STATIC"), w!(""), wm::WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, null, null, null, std::ptr::null(),
+                )
+            };
+            let before = make();
+            let had = has_ime(before);
+            let wide = CreateWindowExW(
+                0, w!("STATIC"), w!(""), wm::WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, null, null, null, std::ptr::null(),
+            );
+            let ansi = CreateWindowExA(
+                0, c"STATIC".as_ptr().cast(), c"".as_ptr().cast(), wm::WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, null, null,
+                null, std::ptr::null(),
+            );
+            let after = make();
+            for hwnd in [before, wide, ansi, after] {
+                assert!(!hwnd.is_null());
+            }
+            assert!(!has_ime(wide));
+            assert!(!has_ime(ansi));
+            // Same thread, not the title's: unchanged.
+            assert_eq!((has_ime(before), has_ime(after)), (had, had));
+            for hwnd in [before, wide, ansi, after] {
+                wm::DestroyWindow(hwnd);
+            }
         }
     }
 }

@@ -27,18 +27,49 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
+#[path = "build_support/exe_icon.rs"]
+mod exe_icon;
 #[path = "build_support/shader_output.rs"]
 mod shader_output;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // Set by hand for a training build (Cargo.toml, `pgo-flush`).
+    println!("cargo:rustc-check-cfg=cfg(pgo_flush)");
+    println!("cargo:rerun-if-changed=build_support/exe_icon.rs");
     println!("cargo:rerun-if-changed=build_support/shader_output.rs");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        icon();
     }
     replacements();
     build_id();
+}
+
+/// Gives `vodka-continued.exe` the launcher's icon, for Explorer and the taskbar,
+/// and says what it is (Explorer's Details).
+fn icon() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+    let from = repo.join("launcher/src-tauri/icons/icon.ico");
+    println!("cargo:rerun-if-changed={}", from.display());
+    let ico = std::fs::read(&from).unwrap_or_else(|e| panic!("{}: {e}", from.display()));
+    let res = exe_icon::resource(&ico).unwrap_or_else(|| panic!("{}: not a whole icon file", from.display()));
+    let version = env!("CARGO_PKG_VERSION");
+    let strings = [
+        ("CompanyName", "Vodka Continued"),
+        ("FileDescription", "Vodka Continued"),
+        ("FileVersion", version),
+        ("InternalName", "vodka-continued"),
+        ("LegalCopyright", "VODKA by skuza and contributors, GPL-3.0-or-later"),
+        ("OriginalFilename", "vodka-continued.exe"),
+        ("ProductName", "Vodka Continued"),
+        ("ProductVersion", version),
+    ];
+    let res = exe_icon::with_version(res, version, &strings).unwrap_or_else(|| panic!("no version in {version}"));
+    let to = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("vodka-icon.res");
+    std::fs::write(&to, res).unwrap_or_else(|e| panic!("{}: {e}", to.display()));
+    println!("cargo:rustc-link-arg-bins={}", to.display());
 }
 
 /// Embeds `VODKA_BUILD_ID` (set by `scripts/build-release.ps1` to the commit
