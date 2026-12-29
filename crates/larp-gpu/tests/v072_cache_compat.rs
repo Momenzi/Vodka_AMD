@@ -116,10 +116,13 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 #[test]
 fn translation_inputs() {
     // build() hashes both the translator and shader_cache.rs itself.
+    // The translator is the one this was last pinned for. shader_cache.rs moved the pin: in this
+    // fork `translation` asks the AnyX ahead-of-time pack for a base or quad program before it
+    // translates one, so translated shaders are not shared with a build without that hook.
     pin(
         "translator",
         larp_shader::sources().iter().copied().chain([SHADER]).map(stock),
-        "3a0fca7a4ab252750cc1c46a3499db74f8473758915bf3e6f479838fd2ec65ba",
+        "a56329004d330c913d211af653947cbc69c0d0cf64bd9dbc0820c6ebc9659b49",
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");
@@ -163,6 +166,8 @@ fn pipeline_keys() {
     // and so do all of them with the option off: measured, 6857 of 6857 were
     // read from an earlier build's cache, and 45 of 6859 made again with it on.
     // Smooth lamp shadows (`LARP_SHADOW_SMOOTHING`) moved the identity: `active` may give its form.
+    // Forms of a replacement without screen effects (`shader_replace::stripped_forms`) moved the
+    // code of `identity`, not its value for a folder that has none: it returns the same digest.
     pin(
         "warm identity",
         [
@@ -175,7 +180,7 @@ fn pipeline_keys() {
                 "fn folder()",
             )),
         ],
-        "2e907ba86cacda9d97b7773c93b73997076e1b01cc0fb788f06551921789b738",
+        "f898119018b38028800a7951dd742cbc17b6c17857f73102f1d034a5672ec294",
     );
     pin(
         "pipeline keys",
@@ -248,6 +253,10 @@ fn replacement_inputs() {
             ]
         });
     let build = include_str!("../../../apps/larp/build.rs");
+    // Moved by three sources: 2dc364df5d3278b8 (bilateral bent-normal filter), 7c649c422f6208e4
+    // (output dither clamp) and the new b30b0ce52e51bc0c (the copy's dither clamp). SHA256SUMS
+    // below still lists the earlier 2dc364df5d3278b8 and 7c649c422f6208e4 and has no entry for
+    // b30b0ce52e51bc0c: regenerate those three with the release DXC before a release.
     pin(
         "replacement sources and compiler options",
         sources.chain([
@@ -255,7 +264,7 @@ fn replacement_inputs() {
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        "469369d8fff264542f53971d750ad0006700ee722baa91244cb31cf17c167fd3",
+        "70bac9ca053f2973ea5711336d33beb218e157f9310b789a665526f0ac9b36a8",
     );
 }
 
