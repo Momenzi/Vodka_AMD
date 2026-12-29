@@ -1077,6 +1077,7 @@ pub fn restore_exe() {
 unsafe extern "system" {
     fn VirtualQuery(a: *const c_void, i: *mut Mbi, n: usize) -> usize;
     fn ReadProcessMemory(p: *mut c_void, a: *const c_void, b: *mut c_void, n: usize, read: *mut usize) -> i32;
+    fn WriteProcessMemory(p: *mut c_void, a: *mut c_void, b: *const c_void, n: usize, written: *mut usize) -> i32;
 }
 /// Copies n bytes, or None if any page is unreadable. Unlike a plain read it cannot fault: the host
 /// (Dar***) maps and reprotects memory on other threads, so a page checked readable can be gone a moment later.
@@ -1085,6 +1086,63 @@ fn peek(addr: usize, n: usize) -> Option<Vec<u8>> {
     let mut got = 0usize;
     let ok = unsafe { ReadProcessMemory(-1isize as *mut c_void, addr as *const c_void, v.as_mut_ptr().cast(), n, &mut got) };
     (ok != 0 && got == n).then_some(v)
+}
+
+/// MEMORY_BASIC_INFORMATION.Type of a module the Windows loader mapped.
+const MEM_IMAGE: u32 = 0x100_0000;
+/// For this long after its start the patcher takes only a module the Windows loader mapped for the game.
+/// VODKA loads the prepared image that way, and meanwhile holds copies of the image file in plain memory
+/// (read to prepare it, and to compare with the file on disk), which carry the same header and the same
+/// code. A copy is freed while its bytes are still being written (the crash [`poke`] names), and patching
+/// one leaves the game itself as it was. Later any committed memory counts again, as before.
+const IMAGE_ONLY_SECS: u64 = 30;
+
+/// Whether `base` is where a module of the Windows loader's list begins. A mapping of the image that is
+/// not in the list is not the game: one was seen for a few milliseconds at another address while the
+/// image was being loaded (1 start in 10), gone before the first patch was written.
+fn listed_module(base: usize) -> bool {
+    let mut module = std::ptr::null_mut();
+    // FROM_ADDRESS | UNCHANGED_REFCOUNT
+    unsafe { GetModuleHandleExW(0x4 | 0x2, base as *const c_void, &mut module) != 0 && module as usize == base }
+}
+
+/// Whether the page at `addr` is committed memory.
+fn committed(addr: usize) -> bool {
+    let mut m = Mbi { base: 0, alloc: 0, ap: 0, _p1: 0, size: 0, state: 0, protect: 0, ty: 0, _p2: 0 };
+    let got = unsafe { VirtualQuery(addr as *const c_void, &mut m, size_of::<Mbi>()) };
+    got != 0 && m.state == 0x1000
+}
+
+/// How often [`poke`] tries one patch, a millisecond apart.
+const POKE_TRIES: u32 = 2000;
+
+/// Writes a patch into the mapped image and reads it back; false if its bytes are not there after
+/// [`POKE_TRIES`] tries. Like [`peek`] it cannot fault. The host's loader patches the same code on its own
+/// thread at the same time: it makes a whole code section writable, patches it and puts the old protection
+/// back, so a page made writable here can be read-only again before the bytes are copied. A plain copy
+/// crashed there (0xc0000005 writing, a second after the start), as it did when the memory was a copy of
+/// the image that had been freed meanwhile ([`IMAGE_ONLY_SECS`]).
+fn poke(to: usize, new: &[u8]) -> bool {
+    poke_tries(to, new, POKE_TRIES)
+}
+
+fn poke_tries(to: usize, new: &[u8], tries: u32) -> bool {
+    for _ in 0..tries {
+        let (mut old, mut put) = (0u32, 0usize);
+        // The page is left writable: to put its old protection back here is the same race the other way
+        // round. It takes the page from under the loader between its own change of protection and its
+        // write (0xc0000005 on the main thread writing the image, two seconds after the start).
+        let wrote = unsafe {
+            VirtualProtect(to as *mut c_void, new.len(), 0x40, &mut old);
+            WriteProcessMemory(-1isize as *mut c_void, to as *mut c_void, new.as_ptr().cast(), new.len(), &mut put) != 0
+                && put == new.len()
+        };
+        if wrote && peek(to, new.len()).as_deref() == Some(new) { return true }
+        // Freed or unmapped: no later try can find it.
+        if !committed(to) { return false }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    false
 }
 
 /// VODKA: whether the patcher's writes may still land, for a host that has to size memory from the outcome
@@ -1112,6 +1170,12 @@ impl Gate {
                 Ordering::Acquire,
             )
             .is_ok()
+    }
+
+    /// The patcher, when what it began to write to was not the game after all (the memory went away or
+    /// stayed protected): open again, so that it can go on looking and a host that settles is not held.
+    pub(crate) fn reopen(&self) {
+        self.0.store(Self::OPEN, std::sync::atomic::Ordering::Release);
     }
 
     /// The patcher, after its last write.
@@ -1163,7 +1227,8 @@ pub fn memory_patcher(o: Options) {
         let mut m = Mbi { base: 0, alloc: 0, ap: 0, _p1: 0, size: 0, state: 0, protect: 0, ty: 0, _p2: 0 };
         while addr < 0x7fff_ffff_0000 && unsafe { VirtualQuery(addr as *const c_void, &mut m, size_of::<Mbi>()) } != 0 {
             // peek(), not a raw read: a plain read here crashed (0xc0000005) on Dar***.
-            if m.state == 0x1000 && m.base == m.alloc && m.base != own && m.size >= 0x1000 && peek(m.base, 2).is_some_and(|b| b == b"MZ") {
+            let kind_ok = m.ty == MEM_IMAGE || start.elapsed() >= std::time::Duration::from_secs(IMAGE_ONLY_SECS);
+            if kind_ok && m.state == 0x1000 && m.base == m.alloc && m.base != own && m.size >= 0x1000 && peek(m.base, 2).is_some_and(|b| b == b"MZ") {
                 let base = m.base;
                 let read = |rva: usize, n: usize| -> Option<Vec<u8>> { peek(base.wrapping_add(rva), n) };
                 let Some(id) = image_id(&read).filter(|id| id.1 >= GAME_MIN_SIZE) else { addr = m.base + m.size.max(0x1000); continue };
@@ -1176,6 +1241,11 @@ pub fn memory_patcher(o: Options) {
                     }
                 };
                 if !ok { addr = m.base + m.size.max(0x1000); continue }
+                // Not kept in `seen`: the game's module is mapped a moment before it is listed.
+                if start.elapsed() < std::time::Duration::from_secs(IMAGE_ONLY_SECS) && !listed_module(base) {
+                    addr = m.base + m.size.max(0x1000);
+                    continue;
+                }
                 if !hud_tried && hud_k(&o).is_some() && read(SETVP, 6) == Some(hex("56574883ec68")) {
                     hud_tried = true;
                     hud_mem = alloc_near(base, &read, HUD_MEM).map(|m| (base, m));
@@ -1207,13 +1277,24 @@ pub fn memory_patcher(o: Options) {
                         eprintln!("uw: the host went on without the patches; none made");
                         return;
                     }
-                    for (at, _, new) in &list {
-                        let (to, mut old) = (base.wrapping_add(*at), 0u32);
-                        unsafe {
-                            VirtualProtect(to as *mut c_void, new.len(), 0x40, &mut old);
-                            std::ptr::copy_nonoverlapping(new.as_ptr(), to as *mut u8, new.len());
-                            VirtualProtect(to as *mut c_void, new.len(), old, &mut old);
-                        }
+                    if let Some((at, _, _)) = list.iter().find(|(at, _, new)| !poke(base.wrapping_add(*at), new)) {
+                        // Not the game after all, or not now: nothing is claimed, and the search goes on.
+                        let gone = !committed(base);
+                        GATE.reopen();
+                        eprintln!(
+                            "uw: could not write the patch at {at:#x} of the image at {base:#x} ({}; type {:#x}, {} bytes, listed {}); looking again",
+                            if gone { "its memory went away" } else { "its page stayed protected" },
+                            m.ty,
+                            m.size,
+                            listed_module(base)
+                        );
+                        // What was set up next to that image is not next to the game.
+                        if hud_mem.is_none_or(|h| h.0 == base) { (hud_mem, hud_tried) = (None, false) }
+                        if pages_mem.is_none_or(|h| h.0 == base) { (pages_mem, pages_tried) = (None, false) }
+                        // Memory that is still there and cannot be written is not asked again.
+                        if !gone && let Some(s) = seen.iter_mut().find(|s| s.0 == base && s.1 == id) { s.2 = false }
+                        addr = m.base + m.size.max(0x1000);
+                        continue;
                     }
                     if let Some(at) = plane {
                         // SAFETY: alloc_near owns this writable page for the process
@@ -1624,3 +1705,57 @@ mod pool_tests {
     }
 }
 
+#[cfg(all(test, windows))]
+mod poke_tests {
+    use super::*;
+
+    /// The crash this guards: another thread keeps putting the page back to read and execute
+    /// while the patches are written (the host's loader does that to a whole code section).
+    #[test]
+    fn poke_lands_while_another_thread_reprotects_the_page() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let page = unsafe { VirtualAlloc(std::ptr::null_mut(), 4096, 0x3000, 0x20) } as usize;
+        assert_ne!(page, 0);
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let other = std::thread::spawn(move || {
+            let mut old = 0u32;
+            while !STOP.load(Ordering::Relaxed) {
+                unsafe {
+                    VirtualProtect(page as *mut c_void, 4096, 0x40, &mut old);
+                    VirtualProtect(page as *mut c_void, 4096, 0x20, &mut old);
+                }
+            }
+        });
+        for i in 0..2_000usize {
+            let at = page + (i * 7) % 4080;
+            let new = [(i % 251) as u8 + 1; 16];
+            assert!(poke(at, &new), "write {i} did not land");
+            assert_eq!(peek(at, 16).as_deref(), Some(&new[..]));
+        }
+        STOP.store(true, Ordering::Relaxed);
+        other.join().unwrap();
+    }
+
+    #[test]
+    fn poke_reports_a_page_that_is_gone() {
+        // Nothing is mapped in the first 64 KiB.
+        assert!(!poke_tries(0x1000, &[1, 2, 3, 4], 3));
+    }
+}
+
+#[cfg(test)]
+mod gate_reopen_tests {
+    use super::Gate;
+
+    #[test]
+    fn a_reopened_gate_can_be_begun_again_or_settled_without_the_patches() {
+        let gate = Gate::new();
+        assert!(gate.begin());
+        gate.reopen();
+        assert!(gate.begin());
+        gate.reopen();
+        assert!(!gate.settle());
+        assert!(gate.closed());
+        assert!(!gate.begin());
+    }
+}
