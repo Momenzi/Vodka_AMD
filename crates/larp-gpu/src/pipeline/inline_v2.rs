@@ -362,7 +362,13 @@ pub(super) fn legacy_pass() -> blake3::Hash {
         .replace(
             "\n            .or_else(|| inline_v2::specialize(container, hash, host))",
             "",
-        );
+        )
+        // A replacement's form without screen effects (`replace`, `shader_replace::stripped_forms`).
+        .replace(
+            "    let strips = if without { larp_shader::emit::Strips::default() } else { crate::shader_cache::postfx_strips(container) };\n    let stripped = strips.any();\n    // The replacement's own form without those effects stands in for the translation without them.\n    if stripped && crate::shader_replace::has_stripped(hash, stage, strips) {\n        return Ok(crate::shader_replace::apply_stripped(hash, stage, strips, host).is_some());\n    }\n",
+            "    let stripped = !without && crate::shader_cache::postfx_strips(container).any();\n",
+        )
+        .replace("            effects = %crate::shader_replace::strips_name(strips),\n", "");
     blake3::hash(if crlf { s.replace('\n', "\r\n") } else { s }.as_bytes())
 }
 
