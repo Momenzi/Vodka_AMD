@@ -2175,11 +2175,17 @@ fn replace(
     host: &mut larp_shader::emit::HostShader,
     without: bool,
 ) -> Result<bool, String> {
-    let stripped = !without && crate::shader_cache::postfx_strips(container).any();
+    let strips = if without { larp_shader::emit::Strips::default() } else { crate::shader_cache::postfx_strips(container) };
+    let stripped = strips.any();
+    // The replacement's own form without those effects stands in for the translation without them.
+    if stripped && crate::shader_replace::has_stripped(hash, stage, strips) {
+        return Ok(crate::shader_replace::apply_stripped(hash, stage, strips, host).is_some());
+    }
     if stripped && crate::shader_replace::has(hash, stage) {
         tracing::info!(
             stage,
             hash,
+            effects = %crate::shader_replace::strips_name(strips),
             "shader replacement not used: screen effects are left out of this program, \
              its replacement has them; the translation without them is used"
         );

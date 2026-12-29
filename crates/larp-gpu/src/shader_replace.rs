@@ -547,10 +547,26 @@ fn files() -> &'static Replacements {
 /// A deterministic digest of every active shader replacement (bytes, `.views`,
 /// and `.interface`), for the pipeline warm manifest (`pipeline::manifest`).
 pub(crate) fn identity() -> [u8; 32] {
-    match FOLDER.get() {
+    let base = match FOLDER.get() {
         Some(Ok(files)) => files.identity(crate::host::shadow_od()),
         _ => *blake3::hash(b"no shader replacements").as_bytes(),
+    };
+    // The forms without screen effects are pipelines' code too. A folder without any keeps its digest.
+    let Some(forms) = stripped_forms().filter(|forms| !forms.is_empty()) else { return base };
+    let mut forms: Vec<_> = forms.iter().collect();
+    forms.sort_unstable_by(|a, b| (a.0.0.0.0, a.0.0.1, &a.0.1).cmp(&(b.0.0.0.0, b.0.0.1, &b.0.1)));
+    let mut hash = blake3::Hasher::new();
+    hash.update(&base);
+    hash.update(b"stripped");
+    for ((key, effects), form) in forms {
+        hash.update(&key.0.0.to_le_bytes());
+        hash.update(key.1.as_bytes());
+        hash.update(&(effects.len() as u64).to_le_bytes());
+        hash.update(effects.as_bytes());
+        hash.update(&(form.bytes.len() as u64).to_le_bytes());
+        hash.update(&form.bytes);
     }
+    *hash.finalize().as_bytes()
 }
 
 impl Replacements {
@@ -1529,7 +1545,18 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    let file = file(hash, stage)?;
+    apply_file(file(hash, stage)?, hash, stage, host)
+}
+
+/// [`apply`] with the replacement's form that leaves the screen effects `strips` out itself
+/// ([`stripped_forms`]), if the folder has one: `host` is the translation without them.
+pub fn apply_stripped(
+    hash: &str, stage: &str, strips: larp_shader::emit::Strips, host: &mut HostShader,
+) -> Option<&'static Path> {
+    apply_file(stripped_file(hash, stage, strips)?, hash, stage, host)
+}
+
+fn apply_file(file: &'static File, hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -1699,6 +1726,83 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
 /// Whether the folder has a usable replacement for program `hash` of `stage`.
 pub fn has(hash: &str, stage: &str) -> bool {
     file(hash, stage).is_some()
+}
+
+/// Whether the folder has a form of the replacement for program `hash` of `stage` that leaves
+/// the screen effects `strips` out itself ([`stripped_forms`]).
+pub fn has_stripped(hash: &str, stage: &str, strips: larp_shader::emit::Strips) -> bool {
+    stripped_file(hash, stage, strips).is_some()
+}
+
+/// The folder name of the screen effects `strips` leaves out of a program
+/// (`shader_cache::postfx_strips`): their names joined by `+`, in this order.
+pub fn strips_name(strips: larp_shader::emit::Strips) -> String {
+    [("vignette", strips.vignette), ("gradient", strips.gradient), ("dof", strips.dof), ("heat_haze", strips.heat_haze)]
+        .into_iter()
+        .filter_map(|(name, left_out)| left_out.then_some(name))
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// Forms of replacements that leave screen effects out themselves:
+/// `stripped\<effects>\<hash>.<stage>.dxil` in the replacements' folder, `<effects>` as
+/// [`strips_name`] gives it. A translation that leaves an effect out is used in place of the
+/// program's replacement, which has the effect (`pipeline::replace`), so whatever else the
+/// replacement changes is lost with the effect. A form with the effect taken out of the
+/// replacement's own code stands in for that translation. Only for a replacement the folder
+/// has and that declares nothing beside its container (no views, promoted bindings or
+/// interface), so the form binds what the replacement binds.
+static STRIPPED: OnceLock<HashMap<(ReplacementKey, String), File>> = OnceLock::new();
+
+/// The forms, read at the first lookup after the folder ([`open`]); none before it is read.
+fn stripped_forms() -> Option<&'static HashMap<(ReplacementKey, String), File>> {
+    let folder = FOLDER.get()?.as_ref().ok()?;
+    Some(STRIPPED.get_or_init(|| {
+        let mut forms = HashMap::new();
+        let Ok(dir) = self::folder() else { return forms };
+        let Ok(sets) = std::fs::read_dir(dir.join("stripped")) else { return forms };
+        for set in sets.flatten() {
+            let Some(effects) = set.file_name().to_str().map(str::to_owned) else { continue };
+            let Ok(entries) = std::fs::read_dir(set.path()) else { continue };
+            let mut paths: Vec<PathBuf> =
+                entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "dxil")).collect();
+            paths.sort();
+            for path in paths {
+                let form = load_file(&path, false).and_then(|(key, form)| {
+                    let base = folder.files.get(&key).ok_or("the folder has no usable replacement of that name")?;
+                    let plain = base.views.is_empty()
+                        && !base.heap
+                        && base.cbvs.is_empty()
+                        && base.srvs.is_empty()
+                        && base.tsrvs.is_empty()
+                        && base.tuavs.is_empty()
+                        && base.interface.is_none();
+                    if !plain {
+                        return Err("its replacement declares views, promoted bindings or an interface".to_owned());
+                    }
+                    Ok((key, form))
+                });
+                match form {
+                    Ok((key, form)) => {
+                        tracing::info!(file = %path.display(), effects, "shader replacements: a form without screen effects");
+                        forms.insert((key, effects.clone()), form);
+                    }
+                    Err(why) => {
+                        REFUSED.fetch_add(1, Relaxed);
+                        tracing::warn!(file = %path.display(), "shader replacement form refused: {why}");
+                    }
+                }
+            }
+        }
+        forms
+    }))
+}
+
+/// The form of the usable replacement for program `hash` of `stage` without the effects `strips`.
+fn stripped_file(hash: &str, stage: &str, strips: larp_shader::emit::Strips) -> Option<&'static File> {
+    file(hash, stage)?;
+    let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
+    stripped_forms()?.get(&((ReplacementHash::parse(hash)?, stage), strips_name(strips)))
 }
 
 /// Program `hash` of `stage` does not translate: said if the folder has a
