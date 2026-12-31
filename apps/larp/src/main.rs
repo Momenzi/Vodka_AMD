@@ -525,6 +525,8 @@ fn main() -> Result<()> {
             if execute {
                 run::remember_window(&exe);
                 mods::start_ultrawide(exe.parent());
+                // A mod may not undo what the launch said about DRED.
+                larp_gpu::keep_launch_dred();
                 mods::load_mods();
                 larp_hle::modules::gameinput::ask_devices_early();
             }

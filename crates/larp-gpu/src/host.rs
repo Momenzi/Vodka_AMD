@@ -6823,10 +6823,41 @@ fn dred_mode_of(value: Option<&str>) -> DredMode {
     }
 }
 
+/// What `LARP_D3D12_DRED` said when the program started, if it said
+/// anything ([`keep_launch_dred`]).
+static LAUNCH_DRED: OnceLock<Option<String>> = OnceLock::new();
+
+/// Takes `LARP_D3D12_DRED` as the launch gave it, before mods are loaded.
+/// A mod's start-up runs in this process and can set the variable: one car
+/// mod sets it to `1`, which put per-draw markers back on, and took barrier
+/// folding and shared host lists away, in every session whose launch had
+/// turned DRED off. A value the launch gave is the one used. With none given
+/// a mod may still choose.
+pub fn keep_launch_dred() {
+    LAUNCH_DRED.get_or_init(|| std::env::var("LARP_D3D12_DRED").ok().filter(|v| !v.trim().is_empty()));
+}
+
+/// The value [`dred_flags`] reads: the launch's when it gave one, else the
+/// variable as it is now.
+fn dred_raw(launch: Option<&Option<String>>, now: Option<String>) -> Option<String> {
+    match launch {
+        Some(Some(kept)) => Some(kept.clone()),
+        _ => now,
+    }
+}
+
 fn dred_flags() -> (bool, bool) {
     static FLAGS: OnceLock<(bool, bool)> = OnceLock::new();
     *FLAGS.get_or_init(|| {
-        let raw = std::env::var("LARP_D3D12_DRED").ok();
+        let now = std::env::var("LARP_D3D12_DRED").ok();
+        let raw = dred_raw(LAUNCH_DRED.get(), now.clone());
+        if raw != now {
+            tracing::info!(
+                kept = raw.as_deref(),
+                now = now.as_deref(),
+                "LARP_D3D12_DRED was changed after the launch (a mod's start-up can); the launch's value is kept"
+            );
+        }
         let amd_native =
             raw.as_deref().is_none_or(|s| s.trim().is_empty()) && crate::vendor::default_adapter_is_amd();
         dred_setting(raw.as_deref(), amd_native)
@@ -29386,6 +29417,19 @@ mod fault_address_tests {
         assert!(crate::vendor::fold_barriers_setting(Some("on"), true));
         assert!(!crate::vendor::fold_barriers_setting(Some("0"), false));
         assert!(!crate::vendor::fold_barriers_setting(Some("off"), false));
+    }
+
+    #[test]
+    fn a_launch_value_of_dred_outlasts_a_later_change() {
+        let off = Some("0".to_owned());
+        // The launch said off, a mod set 1 afterwards: off.
+        assert_eq!(super::dred_raw(Some(&off), Some("1".to_owned())), off);
+        assert_eq!(super::dred_setting(super::dred_raw(Some(&off), Some("1".to_owned())).as_deref(), true), (false, false));
+        // The launch said nothing: what is there now counts, a mod's value too.
+        assert_eq!(super::dred_raw(Some(&None), Some("1".to_owned())).as_deref(), Some("1"));
+        assert_eq!(super::dred_raw(Some(&None), None), None);
+        // Never taken (a tool that makes no device through `main`): as before.
+        assert_eq!(super::dred_raw(None, Some("hw".to_owned())).as_deref(), Some("hw"));
     }
 
     #[test]
