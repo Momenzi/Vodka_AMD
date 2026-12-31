@@ -535,6 +535,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "ANYX_MIP_CAP_8GB",
     // XeSS preset override does not affect title shaders or PSOs.
     "LARP_XESS_PRESET",
+    // The streamed pool budget's trim (`pager`): a memory budget, read once
+    // as the pool opens; it reaches no pipeline's description.
+    "LARP_POOL_FLOOR_TRIM_MB",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -1481,7 +1484,7 @@ mod tests {
             "LARP_LOADED_DETILE", "LARP_SDL", "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS",
             "LARP_UPLOAD_ARENA_SHARED", "LARP_UPLOAD_ARENA_AHEAD", "LARP_HEAP_GROW_ONE", "LARP_UPLOAD_HEAP_RETAIN",
             "LARP_ASYNC_RESIDENT", "LARP_MIPS_READ_POOL", "LARP_TEXTURE_ALLOC_INFO_CACHE", "LARP_TEXHEAP_FAST_SEARCH",
-            "LARP_GEOMETRY_CHUNK_MB", "LARP_GEOMETRY_FULLEST_FIRST",
+            "LARP_GEOMETRY_CHUNK_MB", "LARP_GEOMETRY_FULLEST_FIRST", "LARP_POOL_FLOOR_TRIM_MB",
             "LARP_FED_DIRECT", "LARP_RT_TRANSIENT_POOL",
             "LARP_RT_COMPACT_SEGREGATE", "LARP_RT_SCOPED_BARRIERS", "LARP_GUARD_RT_DISPATCH",
             "LARP_RT_PREBUILD_MEMO", "LARP_RT_SERIAL_BUILDS", "LARP_RT_BUILD_LOG", "LARP_INDIRECT_ADAPTIVE_SPLIT", "LARP_CLAMP_HOIST",

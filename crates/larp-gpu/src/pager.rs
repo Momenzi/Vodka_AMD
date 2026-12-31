@@ -3050,9 +3050,55 @@ fn elastic_arm(arena: u64) {
     // SAFETY: the title's pool budget, eight bytes in its image; read
     // without its lock, for the elastic budget's bounds.
     let own = unsafe { (title().budget as *const u64).read_volatile() };
-    ELASTIC_BASE.store(own, Relaxed);
-    ELASTIC_MOST.store(own.max(arena), Relaxed);
+    let floor = pool_floor(own, floor_trim());
+    if floor < own {
+        // SAFETY: init is paused in the pager's open, before any hand-out
+        // (as `lower_categories`): the pool holds nothing yet, so no budget
+        // is set under its use.
+        unsafe { (title().budget as *mut u64).write_volatile(floor) };
+        tracing::info!(
+            "streamed memory: the pool budget is {} MB, {} MB under the title's own {} MB \
+             (LARP_POOL_FLOOR_TRIM_MB), and does not rise above it",
+            floor >> 20,
+            (own - floor) >> 20,
+            own >> 20
+        );
+    }
+    ELASTIC_BASE.store(floor, Relaxed);
+    // A lowered budget stays where it is: while a save loads the card is
+    // far under its target (ray tracing's structures, the bind heaps and
+    // frame generation come after the pool has filled), so a budget that
+    // rose with that room was back at the title's own before the rest
+    // arrived, and one at the pool's use cannot be lowered again.
+    ELASTIC_MOST.store(if floor < own { floor } else { own.max(arena) }, Relaxed);
     ELASTIC_CALM_FRAMES.store(0, Relaxed);
+}
+
+/// `LARP_POOL_FLOOR_TRIM_MB`: how far under the title's own pool budget the
+/// elastic budget's floor lies, in bytes. Unset, empty, zero or not a
+/// number: nothing, the floor is the title's own budget as before.
+///
+/// The title fills its pool to the budget wherever a scene has more to
+/// stream than fits. On a card whose other memory (targets, ray tracing,
+/// copies, the upscaler's and the driver's own) leaves less than the
+/// console's pool under the card's target, a floor at the title's own
+/// budget holds the card over its target for as long as the scene lasts.
+/// With the trim the budget is the lower one for the whole run: the pool
+/// fills to it and the title's own fit lets go of what does not.
+fn floor_trim_setting(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok()).map_or(0, |mb| mb.saturating_mul(1 << 20))
+}
+
+fn floor_trim() -> u64 {
+    static TRIM: OnceLock<u64> = OnceLock::new();
+    *TRIM.get_or_init(|| floor_trim_setting(std::env::var("LARP_POOL_FLOOR_TRIM_MB").ok().as_deref()))
+}
+
+/// The elastic budget's floor for a title budget of `own` and a trim of
+/// `trim` bytes: at most a quarter under `own` (the loads no fit can let go
+/// need their room), a multiple of 64 KiB as the title's budgets are.
+fn pool_floor(own: u64, trim: u64) -> u64 {
+    own.saturating_sub(trim.min(own / 4)) & !0xFFFF
 }
 
 /// The elastic budget's next value: `budget` now, `base` and `most` its
@@ -3340,6 +3386,36 @@ mod tests {
         assert_eq!(ceiling, raised + step);
         assert_eq!(next(ceiling, used, over, step + 1), ceiling);
         assert_eq!(next(ceiling, used, over, 0), raised);
+    }
+
+    #[test]
+    fn the_pool_floor_trim_is_opt_in_bounded_and_aligned() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(floor_trim_setting(None), 0);
+        assert_eq!(floor_trim_setting(Some("")), 0);
+        assert_eq!(floor_trim_setting(Some("off")), 0);
+        assert_eq!(floor_trim_setting(Some(" 640 ")), 640 * MB);
+        let own = 3977 * MB;
+        // Unset: the title's own budget, as before.
+        assert_eq!(pool_floor(own, 0), own & !0xFFFF);
+        assert_eq!(pool_floor(own, 640 * MB), 3337 * MB);
+        // Never more than a quarter under the title's own.
+        assert_eq!(pool_floor(own, 4000 * MB), (own - own / 4) & !0xFFFF);
+        assert_eq!(pool_floor(own, 640 * MB + 1) & 0xFFFF, 0);
+    }
+
+    #[test]
+    fn a_lowered_pool_budget_does_not_rise_with_room_on_the_card() {
+        const MB: u64 = 1 << 20;
+        let floor = pool_floor(3977 * MB, 640 * MB);
+        let (card_budget, target) = (7378 * MB, 7070 * MB);
+        // As armed with a trim: the floor is the ceiling too.
+        let next = |used, card| elastic_next_for_card(floor, floor, floor, used, 1, 0, card, card_budget, 0, target);
+        // A save loading: refused at the budget, the card far under its target.
+        assert_eq!(next(floor, 4366 * MB), floor);
+        // In play, at and over the target.
+        assert_eq!(next(floor, target), floor);
+        assert_eq!(next(floor, card_budget + 1), floor);
     }
 
     #[test]
