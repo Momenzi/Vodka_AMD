@@ -1256,8 +1256,19 @@ mod tests {
             r#"{"name":"New","launch":{},"settings":{"frame_rate":"60"}}"#,
         )
         .unwrap();
-        let error = edit(&file, config, Action::Import(file.clone())).unwrap_err();
-        assert!(error.to_string().contains("Creating"), "{error:#}");
+        // Reading the config finds nothing there, and writing it fails.
+        #[cfg(windows)]
+        let locked = file.clone();
+        #[cfg(unix)]
+        let locked = {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = base.join("locked");
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+            dir
+        };
+        let error = edit(&locked, config, Action::Import(file.clone())).unwrap_err();
+        assert!(format!("{error:#}").contains(&locked.display().to_string()), "{error:#}");
         assert!(!ini.exists());
     }
 }
