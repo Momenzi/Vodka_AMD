@@ -51,8 +51,10 @@ try {
         'crates/larp-gpu/d3d12ma/LICENSE.txt', 'crates/larp-gpu/d3d12ma/NOTICES.txt')) {
         Set-FixtureFile $file 'fixture'
     }
-    $archivoLicense = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../../crates/larp-overlay/assets/OFL.txt'))
-    Set-FixtureFile 'crates/larp-overlay/assets/OFL.txt' $archivoLicense
+    $archivoLicense = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../../launcher/src/fonts/OFL.txt'))
+    Set-FixtureFile 'launcher/src/fonts/OFL.txt' $archivoLicense
+    $outfitLicense = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../../launcher/src/fonts/Outfit-OFL.txt'))
+    Set-FixtureFile 'launcher/src/fonts/Outfit-OFL.txt' $outfitLicense
     $nisLicense = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../../crates/larp-gpu/src/nis/LICENSE.txt'))
     Set-FixtureFile 'crates/larp-gpu/src/nis/LICENSE.txt' $nisLicense
     $package = 'name = "larp-launcher"' + "`n" + 'version = "1.2.3"'
@@ -279,10 +281,14 @@ public class ManifestFixture {
                         if ($_.Exception.Message -notmatch 'shader-key failed \(exit 23\)') { throw }
                     }
                     $path = (Join-Path $bin $profileName).Replace('\', '/')
-                    $flags = @('-C', 'target-cpu=x86-64-v3', '-C', "profile-use=$path")
-                    $expected = if ($path -match '\s') { '|' + ($flags -join [char]31) } else { ($flags -join ' ') + '|' }
+                    # The builder's folders are mapped away in both programs.
+                    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+                    $private = @("--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$fixture=vodka",
+                        "--remap-path-prefix=$target=target", '-C', 'link-arg=/PDBALTPATH:%_PDB%')
+                    $flags = @('-C', 'target-cpu=x86-64-v3') + $private + @('-C', "profile-use=$path")
+                    $expected = if (($flags -join '') -match '\s') { '|' + ($flags -join [char]31) } else { ($flags -join ' ') + '|' }
                     if ($calls.Count -ne 2 -or $calls[0] -cne "+stable build --release --locked -p larp --target x86_64-pc-windows-msvc|$expected" -or
-                        $calls[1] -cne 'build --release --locked||') { throw "Unexpected Cargo calls: $calls" }
+                        $calls[1] -cne ('build --release --locked||' + ($private -join [char]31))) { throw "Unexpected Cargo calls: $calls" }
                     if ($record.Count -ne 2 -or $record[0] -cne 'Verified PGO profile with stable (123 functions).') {
                         throw "Unexpected PGO verification or runtime input record: $record"
                     }
@@ -367,7 +373,7 @@ public class ManifestFixture {
         $reader = [IO.StreamReader]::new($archive.GetEntry('licenses/D3D12MA-NOTICES.txt').Open())
         try {
             $notices = $reader.ReadToEnd()
-            if (!$notices.StartsWith('fixture') -or !$notices.Contains($archivoLicense) -or
+            if (!$notices.StartsWith('fixture') -or !$notices.Contains($archivoLicense) -or !$notices.Contains($outfitLicense) -or
                 !$notices.Contains('NVIDIA Image Scaling (NIS)') -or
                 !$notices.EndsWith(($nisLicense -replace '(?m)^// ?', ''))) { throw 'Missing legacy updater notices.' }
         } finally { $reader.Dispose() }
@@ -454,6 +460,22 @@ public class ManifestFixture {
     Set-FixtureFile 'launcher/package.json' '{}'
     Assert-PackageFailure 'Versions disagree'
     Set-FixtureFile 'launcher/package.json' '{"version":"1.2.3"}'
+    # This fork's X.Y.Z-amd.N is a version, with the base's section in CHANGELOG.md. Other suffixes are not.
+    foreach ($case in @('1.2.3-amd.4', $true), @('1.2.3-amd', $false), @('1.2.3-amdx.4', $false)) {
+        Set-FixtureFile $lock ("[[package]]`n$package" -replace '1\.2\.3', $case[0])
+        Set-FixtureFile 'launcher/src-tauri/Cargo.toml' ("[package]`n$package" -replace '1\.2\.3', $case[0])
+        Set-FixtureFile 'launcher/package.json' ('{"version":"' + $case[0] + '"}')
+        Set-FixtureFile 'launcher/src-tauri/tauri.conf.json' ('{"version":"' + $case[0] + '"}')
+        if ($case[1]) {
+            & $packager -TargetDir $target -SkipBuild -SkipInstaller -SkipManifestCheck
+        } else {
+            Assert-PackageFailure 'Versions disagree'
+        }
+    }
+    Set-FixtureFile $lock "[[package]]`n$package"
+    Set-FixtureFile 'launcher/src-tauri/Cargo.toml' "[package]`n$package"
+    Set-FixtureFile 'launcher/package.json' '{"version":"1.2.3"}'
+    Set-FixtureFile 'launcher/src-tauri/tauri.conf.json' '{"version":"1.2.3"}'
     foreach ($bad in 'missing', "$list];", ($list + '"aaaaaaaaaaaaaaaa.pixel", UNKNOWN];')) {
         Set-FixtureFile $rust $bad
         Assert-PackageFailure 'RETIRED'

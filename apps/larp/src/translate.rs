@@ -242,7 +242,7 @@ pub fn run(
         );
     }
     let device = open_host(pipelines, larp_gpu::shader_cache::pipeline_host)?.map(|h| (h, host::stub_ps()));
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let logical = larp_core::processors().map_or(4, |n| n.get());
     let threads = worker_threads(
         jobs, logical, pipelines, emit::host_is_amd(), larp_gpu::pipeline::compile_slots,
     );
@@ -522,7 +522,9 @@ fn translate_program(
             if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                 let label = || format!("{} {:?}", example(), p.stage);
                 *counter(t, p.stage, 0) += 1;
-                match emit::emit(container, p, &program, &s, &i, &r) {
+                let result = emit::emit(container, p, &program, &s, &i, &r);
+                digests::report_placement_skip();
+                match result {
                     Ok(mut shader) => {
                         *counter(t, p.stage, 1) += 1;
                         emitted = true;

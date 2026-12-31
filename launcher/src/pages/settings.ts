@@ -380,6 +380,10 @@ function drawSettingsTabContent(): void {
   host.setAttribute('role', filtering ? 'region' : 'tabpanel')
   host.setAttribute('aria-labelledby', filtering ? 'setting-search' : parent ? 'breadcrumb' : 'category-' + state.settingsTab)
   // Reopen disclosures before replaceContent restores the focused select.
+  for (const open of host.querySelectorAll?.<HTMLDetailsElement>('details[open][data-disclosure]') ?? []) {
+    const next = fragment.querySelector<HTMLDetailsElement>(`details[data-disclosure="${open.dataset.disclosure}"]`)
+    if (next) next.open = true
+  }
   if (host.querySelector('.runner-pins[open]')) {
     const pins = fragment.querySelector<HTMLDetailsElement>('.runner-pins')
     if (pins) pins.open = true

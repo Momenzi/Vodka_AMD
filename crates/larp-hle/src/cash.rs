@@ -5,7 +5,7 @@
 //! verified for retail build `1.0.2.1` / `b99f876b`, MIT approach via VISE & ViceHook)
 //! so both the in-game HUD and save file stay completely in sync.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use larp_gpu::seh_cash::{self, CashFns, CashStatus};
@@ -47,8 +47,29 @@ const ALL_TOTAL_PROLOGUE: [u8; 8] = [0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x05, 0
 const HUD_WALLET_UPDATED_RVA: usize = 0x00B7_CA60;
 const HUD_WALLET_UPDATED_PROLOGUE: [u8; 8] = [0x48, 0x83, 0xEC, 0x48, 0x48, 0x8D, 0x44, 0x24];
 
+// Verified 1.0.2.1 slot-query & transaction commit helpers (MIT via VISE / ACDevkit).
+const ITEM_DEFINITION_RVA: usize = 0x0333_8D40;
+const ITEM_DEFINITION_PROLOGUE: [u8; 12] = [0x56, 0x48, 0x8B, 0x05, 0x58, 0xE8, 0x87, 0x07, 0x48, 0x85, 0xC0, 0x74];
+const BANK_NEW_TX_RVA: usize = 0x02EC_2410;
+const BANK_NEW_TX_PROLOGUE: [u8; 12] = [0x48, 0x83, 0xEC, 0x28, 0x89, 0xD0, 0x48, 0x8D, 0x54, 0x24, 0x27, 0x44];
+const BANK_FIND_SLOTS_RVA: usize = 0x008F_8C70;
+const BANK_FIND_SLOTS_PROLOGUE: [u8; 12] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81];
+const BANK_MAKE_CHANGE_RVA: usize = 0x02EB_A520;
+const BANK_MAKE_CHANGE_PROLOGUE: [u8; 12] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x48];
+const BANK_ADD_CHANGE_RVA: usize = 0x015A_4F20;
+const BANK_ADD_CHANGE_PROLOGUE: [u8; 12] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x18, 0x02, 0x00, 0x00];
+const BANK_FREE_CHANGE_RVA: usize = 0x00BF_E920;
+const BANK_FREE_CHANGE_PROLOGUE: [u8; 12] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48];
+const BANK_COMMIT_RVA: usize = 0x00DA_ABA0;
+const BANK_COMMIT_PROLOGUE: [u8; 12] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xD6, 0x49, 0x8B];
+const BANK_FREE_RVA: usize = 0x04D9_C130;
+const BANK_FREE_PROLOGUE: [u8; 12] = [0xE9, 0x1B, 0x00, 0x00, 0x00, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC];
+const BANK_NO_ITEM_ID_RVA: usize = 0x0ABB_6900;
+
 const MAX_DIGITS: usize = 8; // Up to $99,999,999.
 const MAX_AMOUNT: i64 = 99_999_999;
+const MAX_SAFE_WALLET: i64 = 999_999_999;
+const POCKET_CASH_CAP: i64 = 20_000;
 
 pub const VK_F1: u8 = 0x70;
 
@@ -65,6 +86,10 @@ static OPEN: AtomicBool = AtomicBool::new(false);
 static HAS_WORK: AtomicBool = AtomicBool::new(false);
 static REFRESH_WALLET: AtomicBool = AtomicBool::new(false);
 static PENDING_DELTA: AtomicI64 = AtomicI64::new(0);
+static FILL_MAX: AtomicBool = AtomicBool::new(false);
+static AUTO_FILL_MAX: AtomicBool = AtomicBool::new(false);
+static AUTO_READY_TICKS: AtomicU32 = AtomicU32::new(0);
+static POST_COMMIT_TICKS: AtomicU32 = AtomicU32::new(0);
 
 struct MenuState {
     open: bool,
@@ -160,6 +185,15 @@ pub fn install_for(blake3_hex: &str, base: usize) {
         && bytes_match(base, ALL_TOTAL_RVA, &ALL_TOTAL_PROLOGUE)
         && bytes_match(base, HUD_WALLET_UPDATED_RVA, &HUD_WALLET_UPDATED_PROLOGUE);
 
+    let bank_tx_ok = bytes_match(base, ITEM_DEFINITION_RVA, &ITEM_DEFINITION_PROLOGUE)
+        && bytes_match(base, BANK_NEW_TX_RVA, &BANK_NEW_TX_PROLOGUE)
+        && bytes_match(base, BANK_FIND_SLOTS_RVA, &BANK_FIND_SLOTS_PROLOGUE)
+        && bytes_match(base, BANK_MAKE_CHANGE_RVA, &BANK_MAKE_CHANGE_PROLOGUE)
+        && bytes_match(base, BANK_ADD_CHANGE_RVA, &BANK_ADD_CHANGE_PROLOGUE)
+        && bytes_match(base, BANK_FREE_CHANGE_RVA, &BANK_FREE_CHANGE_PROLOGUE)
+        && bytes_match(base, BANK_COMMIT_RVA, &BANK_COMMIT_PROLOGUE)
+        && bytes_match(base, BANK_FREE_RVA, &BANK_FREE_PROLOGUE);
+
     let fns = CashFns {
         local_inventory: base + LOCAL_INVENTORY_RVA,
         inventory_ready: base + INVENTORY_READY_RVA,
@@ -172,12 +206,31 @@ pub fn install_for(blake3_hex: &str, base: usize) {
         stash_total: if hud_ok { base + STASH_TOTAL_RVA } else { 0 },
         all_total: if hud_ok { base + ALL_TOTAL_RVA } else { 0 },
         hud_wallet_updated: if hud_ok { base + HUD_WALLET_UPDATED_RVA } else { 0 },
+        item_definition: if bank_tx_ok { base + ITEM_DEFINITION_RVA } else { 0 },
+        bank_new_transaction: if bank_tx_ok { base + BANK_NEW_TX_RVA } else { 0 },
+        bank_find_slots: if bank_tx_ok { base + BANK_FIND_SLOTS_RVA } else { 0 },
+        bank_make_change: if bank_tx_ok { base + BANK_MAKE_CHANGE_RVA } else { 0 },
+        bank_add_change: if bank_tx_ok { base + BANK_ADD_CHANGE_RVA } else { 0 },
+        bank_free_change: if bank_tx_ok { base + BANK_FREE_CHANGE_RVA } else { 0 },
+        bank_commit: if bank_tx_ok { base + BANK_COMMIT_RVA } else { 0 },
+        bank_free: if bank_tx_ok { base + BANK_FREE_RVA } else { 0 },
+        bank_no_item_id: if bank_tx_ok { base + BANK_NO_ITEM_ID_RVA } else { 0 },
     };
 
     let _ = CASH_FNS.set(fns);
+    if std::env::var("LARP_GRANT_MAX_CASH")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
+    {
+        AUTO_FILL_MAX.store(true, Ordering::Release);
+        AUTO_READY_TICKS.store(0, Ordering::Release);
+        HAS_WORK.store(true, Ordering::Release);
+        tracing::info!("cash mod menu (F1): LARP_GRANT_MAX_CASH=1 armed (will top up wallet + BuckMe bank to chapter max on world load)");
+    }
     tracing::info!(
         hud_notify = hud_ok,
-        "cash mod menu (F1): ready for retail 1.0.2.1 (press F1 in-game to open)"
+        bank_tx = bank_tx_ok,
+        "cash mod menu (F1): ready for retail 1.0.2.1 (press F1 in-game to open, M for chapter max)"
     );
 }
 
@@ -324,9 +377,16 @@ pub fn poll_input(vks: &[u8], pad_bits: u8) -> InputOutcome {
             dirty = true;
         }
 
-        // Delete or C clears the input.
+        // Delete or C clears the input; M fills wallet to the exact chapter maximum.
         if (bit_is_set(&rising_keys, 0x2E) || bit_is_set(&rising_keys, b'C')) && !m.digits.is_empty() {
             m.digits.clear();
+            dirty = true;
+        }
+        if bit_is_set(&rising_keys, b'M') {
+            FILL_MAX.store(true, Ordering::Release);
+            HAS_WORK.store(true, Ordering::Release);
+            m.status = "Filling wallet to maximum possible...".into();
+            m.status_tone = CashTone::Muted;
             dirty = true;
         }
 
@@ -383,21 +443,53 @@ pub fn poll_input(vks: &[u8], pad_bits: u8) -> InputOutcome {
     })
 }
 
+/// Submits official RAGE 9 inventory transactions filling Pocket Wallet (up to $20,000),
+/// BuckMe Checking Account (up to the current chapter's tier cap, e.g. $15,000 in Chapter 1),
+/// and Stash (if unlocked). Transactions book asynchronously within a few frames.
+unsafe fn submit_chapter_max(fns: &CashFns) -> Result<(seh_cash::CashTotals, i64, i64, i64), CashStatus> {
+    let before = unsafe { seh_cash::read_totals(fns) }?;
+    let mut wallet_req = 0i64;
+    match unsafe { seh_cash::fill_bucket(fns, seh_cash::PATHSET_WALLET, MAX_SAFE_WALLET) } {
+        Ok(c) if c > 0 => wallet_req = c,
+        _ => {
+            let room = (POCKET_CASH_CAP - before.wallet).max(0);
+            if room > 0 {
+                if let Ok((tx_id, _)) = unsafe { seh_cash::apply_delta(fns, room) } {
+                    tracing::info!(room, tx_id, "cash mod menu: submitted pocket pay_credit fallback");
+                    wallet_req = room;
+                }
+            }
+        }
+    }
+    let bank_req = unsafe { seh_cash::fill_bucket(fns, seh_cash::PATHSET_BANK, MAX_SAFE_WALLET) }
+        .unwrap_or(0);
+    let stash_req = unsafe { seh_cash::fill_bucket(fns, seh_cash::PATHSET_STASH, MAX_SAFE_WALLET) }
+        .unwrap_or(0);
+    Ok((before, wallet_req, bank_req, stash_req))
+}
+
 /// Runs queued wallet reads and transactions on the title's per-frame update hook.
 /// Fast-path when idle is a single relaxed/acquire atomic load.
-pub fn tick_on_game_thread() {
+pub fn tick_on_game_thread(world_ready: bool) {
     if !HAS_WORK.load(Ordering::Acquire) {
         return;
     }
-    HAS_WORK.store(false, Ordering::Release);
-
+    let auto_max = AUTO_FILL_MAX.load(Ordering::Acquire);
+    let post_wait = POST_COMMIT_TICKS.load(Ordering::Acquire);
+    let fill_max = FILL_MAX.swap(false, Ordering::AcqRel);
     let delta = PENDING_DELTA.swap(0, Ordering::AcqRel);
     let refresh = REFRESH_WALLET.swap(false, Ordering::AcqRel);
-    if delta == 0 && !refresh {
+    if !auto_max && post_wait == 0 {
+        HAS_WORK.store(false, Ordering::Release);
+    }
+    if delta == 0 && !refresh && !fill_max && !auto_max && post_wait == 0 {
         return;
     }
 
     let Some(fns) = CASH_FNS.get() else {
+        AUTO_FILL_MAX.store(false, Ordering::Release);
+        POST_COMMIT_TICKS.store(0, Ordering::Release);
+        HAS_WORK.store(false, Ordering::Release);
         with_menu(|m| {
             m.status = "Cash hook unavailable for this build".into();
             m.status_tone = CashTone::Danger;
@@ -405,6 +497,126 @@ pub fn tick_on_game_thread() {
         });
         return;
     };
+
+    // Phase 2: wait ~2 seconds (60 frames) after committing async transactions, then verify & refresh HUD.
+    if post_wait > 0 {
+        let next = post_wait - 1;
+        POST_COMMIT_TICKS.store(next, Ordering::Release);
+        if next == 0 {
+            if !AUTO_FILL_MAX.load(Ordering::Acquire) {
+                HAS_WORK.store(false, Ordering::Release);
+            }
+            let _ = unsafe { seh_cash::notify_hud(fns) };
+            match unsafe { seh_cash::read_totals(fns) } {
+                Ok(after) => {
+                    tracing::info!(
+                        wallet = after.wallet,
+                        bank = after.bank,
+                        stash = after.stash,
+                        total = after.all,
+                        "cash mod menu: chapter max verified after async commit"
+                    );
+                    with_menu(|m| {
+                        m.wallet = Some(after.wallet);
+                        m.status = format!(
+                            "Maxed! Wallet {} | Bank {}",
+                            format_dollars(after.wallet),
+                            format_dollars(after.bank)
+                        );
+                        m.status_tone = CashTone::Ok;
+                        m.push_overlay();
+                    });
+                }
+                Err(status) => {
+                    tracing::warn!(?status, "cash mod menu: post-commit read_totals failed");
+                }
+            }
+        }
+        if delta == 0 && !fill_max && !refresh {
+            return;
+        }
+    }
+
+    if auto_max && delta == 0 && !fill_max {
+        // Wait until the 3D world is rendered AND inventory stays ready for 60 frames (~2s, before autosave).
+        if !world_ready {
+            AUTO_READY_TICKS.store(0, Ordering::Release);
+            if !refresh {
+                return;
+            }
+        } else {
+            match unsafe { seh_cash::read_totals(fns) } {
+                Ok(_) => {
+                    let ticks = AUTO_READY_TICKS.fetch_add(1, Ordering::AcqRel) + 1;
+                    if ticks >= 60 {
+                        AUTO_FILL_MAX.store(false, Ordering::Release);
+                        match unsafe { submit_chapter_max(fns) } {
+                            Ok((before, wallet_req, bank_req, stash_req)) => {
+                                tracing::info!(
+                                    wallet_before = before.wallet,
+                                    bank_before = before.bank,
+                                    stash_before = before.stash,
+                                    total_before = before.all,
+                                    wallet_req,
+                                    bank_req,
+                                    stash_req,
+                                    "cash mod menu: LARP_GRANT_MAX_CASH submitted chapter max transactions"
+                                );
+                                POST_COMMIT_TICKS.store(60, Ordering::Release);
+                                HAS_WORK.store(true, Ordering::Release);
+                            }
+                            Err(status) => {
+                                HAS_WORK.store(false, Ordering::Release);
+                                tracing::warn!(?status, "cash mod menu: LARP_GRANT_MAX_CASH failed");
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    AUTO_READY_TICKS.store(0, Ordering::Release);
+                }
+            }
+            if !refresh {
+                return;
+            }
+        }
+    }
+
+    if fill_max {
+        match unsafe { submit_chapter_max(fns) } {
+            Ok((before, wallet_req, bank_req, stash_req)) => {
+                tracing::info!(
+                    wallet_before = before.wallet,
+                    bank_before = before.bank,
+                    stash_before = before.stash,
+                    wallet_req,
+                    bank_req,
+                    stash_req,
+                    "cash mod menu: submitted chapter max transactions"
+                );
+                POST_COMMIT_TICKS.store(45, Ordering::Release);
+                HAS_WORK.store(true, Ordering::Release);
+                with_menu(|m| {
+                    m.status = format!(
+                        "Crediting +{} wallet, +{} bank...",
+                        format_dollars(wallet_req),
+                        format_dollars(bank_req)
+                    );
+                    m.status_tone = CashTone::Muted;
+                    m.push_overlay();
+                });
+            }
+            Err(status) => {
+                tracing::warn!(?status, "cash mod menu: submit_chapter_max failed");
+                with_menu(|m| {
+                    m.status = "Load into the 3D world and try again".into();
+                    m.status_tone = CashTone::Warn;
+                    m.push_overlay();
+                });
+            }
+        }
+        return;
+    }
 
     if delta != 0 {
         // SAFETY: `fns` pointers were verified against retail build 1.0.2.1 prologues

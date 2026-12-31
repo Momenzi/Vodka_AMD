@@ -18,6 +18,8 @@ const MIB: usize = 1 << 20;
 
 struct Pool {
     idle: [Vec<u8>; 2],
+    // The next stage's size isn't known yet. Use its last nested request as a hint.
+    nested: [usize; 2],
     live: usize,
     streak: Option<(Slot, usize, u8)>,
 }
@@ -25,6 +27,7 @@ struct Pool {
 thread_local! {
     static POOL: RefCell<Pool> = const { RefCell::new(Pool {
         idle: [Vec::new(), Vec::new()],
+        nested: [0; 2],
         live: 0,
         streak: None,
     }) };
@@ -62,17 +65,30 @@ impl Scratch {
         let mut bytes = POOL.with_borrow_mut(|pool| {
             let previous = pool.streak.take();
             pool.live += 1;
+            let index = slot as usize;
+            if pool.live > 1 {
+                pool.nested[index] = len;
+            }
             if !(1..=RETAIN_CAP).contains(&len) {
                 return Vec::new();
             }
-            let index = slot as usize;
             let other = 1 - index;
-            if len + pool.idle[other].capacity() <= RETAIN_CAP {
+            let fits = len + pool.idle[other].capacity() <= RETAIN_CAP;
+            // When both would fit, trade only if the smaller initialized
+            // prefix covered the other stage's most recent nested request.
+            let small = pool.idle[index].len();
+            if small < len
+                && pool.idle[other].len() >= len
+                && (!fits || (pool.live == 1 && (1..=small).contains(&pool.nested[other])))
+            {
+                // Reused bytes may belong to a previous request. Reads must
+                // fill the slice or fail. Both inflate paths truncate to the
+                // number of bytes written before exposing the output.
+                pool.idle.swap(index, other);
                 return std::mem::take(&mut pool.idle[index]);
             }
-            // A previous two-stage decode may occupy the entire allowance.
-            if slot == Slot::Read && pool.idle[other].len() >= len {
-                return std::mem::take(&mut pool.idle[other]);
+            if fits {
+                return std::mem::take(&mut pool.idle[index]);
             }
             // Nested stages interrupt the streak, even if dropped out of order.
             if pool.live == 1 {
@@ -185,6 +201,54 @@ mod tests {
     }
 
     #[test]
+    fn a_warm_pair_can_trade_stages_without_growing_under_the_limit() {
+        let mut small = Scratch::read(MIB).unwrap();
+        let mut large = Scratch::intermediate(4 * MIB).unwrap();
+        small[MIB - 1] = 17;
+        large[2 * MIB - 1] = 42;
+        let addresses = (large.as_ptr(), small.as_ptr());
+        drop((small, large));
+
+        for (first, second) in [(Slot::Read, Slot::Intermediate), (Slot::Intermediate, Slot::Read)] {
+            let take = |slot, len| Scratch::take_with(slot, len, |_, _| panic!("unexpected growth")).unwrap();
+            drop((take(first, MIB), take(second, MIB)));
+            let outer = take(first, 2 * MIB);
+            let inner = take(second, MIB);
+            assert_eq!((outer.as_ptr(), inner.as_ptr()), addresses);
+            assert_eq!((outer[2 * MIB - 1], inner[MIB - 1]), (42, 17));
+            drop((outer, inner));
+            assert_eq!(capacities().iter().sum::<usize>(), 5 * MIB);
+        }
+    }
+
+    #[test]
+    fn an_initialized_prefix_wins_over_spare_capacity() {
+        let small = Scratch::take_with(Slot::Read, 32, |v, _| v.try_reserve_exact(256)).unwrap();
+        let large = Scratch::intermediate(128).unwrap();
+        let addresses = (large.as_ptr(), small.as_ptr());
+        drop((small, large));
+        drop((Scratch::read(32).unwrap(), Scratch::intermediate(32).unwrap()));
+        let read = Scratch::take_with(Slot::Read, 128, |_, _| panic!("unexpected resize")).unwrap();
+        let packed = Scratch::intermediate(32).unwrap();
+        assert_eq!((read.as_ptr(), packed.as_ptr()), addresses);
+        assert_eq!(read.len(), 128);
+        assert_eq!(packed.len(), 32);
+    }
+
+    #[test]
+    fn keep_the_larger_slot_when_the_nested_stage_needed_it() {
+        let small = Scratch::read(MIB).unwrap();
+        let large = Scratch::intermediate(4 * MIB).unwrap();
+        let at = large.as_ptr();
+        drop((small, large));
+        let read = Scratch::read(2 * MIB).unwrap();
+        let packed = Scratch::take_with(Slot::Intermediate, 4 * MIB, |_, _| panic!("lost warm buffer")).unwrap();
+        assert_eq!(packed.as_ptr(), at);
+        drop((read, packed));
+        assert_eq!(capacities(), [2 * MIB, 4 * MIB]);
+    }
+
+    #[test]
     fn third_conflict_replaces_the_idle_pair_and_reuses_the_initialized_prefix() {
         warm_pair();
         let mut allocations = 0;
@@ -264,6 +328,57 @@ mod tests {
             assert_eq!(source.len(), 1 << 20);
         }
         POOL.with_borrow(|pool| assert_eq!(pool.idle.iter().map(Vec::capacity).sum::<usize>(), RETAIN_CAP));
+    }
+
+    #[test]
+    fn intermediate_can_reuse_a_large_read_buffer_and_keep_both_allocations() {
+        let mut read = Scratch::read(RETAIN_CAP - MIB).unwrap();
+        let mut small = Scratch::intermediate(MIB).unwrap();
+        let addresses = (read.as_ptr(), small.as_ptr());
+        read[0] = 0x2a;
+        small[0] = 0x7a;
+        drop((read, small));
+
+        for _ in 0..3 {
+            let mut packed = Scratch::intermediate(2 * MIB).unwrap();
+            let read = Scratch::read(4).unwrap();
+            assert_eq!((packed.as_ptr(), read.as_ptr()), addresses);
+            assert_eq!(packed.len(), 2 * MIB);
+            assert_eq!((packed[0], read[0]), (0x2a, 0x7a));
+            packed.truncate(12);
+            assert_eq!(packed.len(), 12);
+        }
+    }
+
+    #[test]
+    fn a_larger_read_leaves_the_small_buffer_for_concurrent_output() {
+        let small = Scratch::read(MIB).unwrap();
+        let large = Scratch::intermediate(RETAIN_CAP - MIB).unwrap();
+        let addresses = (large.as_ptr(), small.as_ptr());
+        drop((small, large));
+
+        for _ in 0..3 {
+            let read = Scratch::read(MIB + 512).unwrap();
+            let packed = Scratch::intermediate(MIB).unwrap();
+            assert_eq!((read.as_ptr(), packed.as_ptr()), addresses);
+        }
+    }
+
+    #[test]
+    fn swapping_idle_buffers_breaks_a_conflict_streak() {
+        drop(Scratch::read(7 * MIB).unwrap());
+        drop(Scratch::intermediate(MIB).unwrap());
+        for _ in 0..2 {
+            drop(Scratch::intermediate(RETAIN_CAP).unwrap());
+        }
+        // Both requests can use the larger allocation without growing it.
+        drop(Scratch::intermediate(2 * MIB).unwrap());
+        assert_eq!(capacities(), [MIB, 7 * MIB]);
+        POOL.with_borrow(|pool| assert!(pool.streak.is_none()));
+        drop(Scratch::read(7 * MIB).unwrap());
+        drop(Scratch::intermediate(RETAIN_CAP).unwrap());
+        assert_eq!(capacities(), [7 * MIB, MIB]);
+        POOL.with_borrow(|pool| assert_eq!(pool.live, 0));
     }
 
     #[test]

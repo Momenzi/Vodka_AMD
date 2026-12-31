@@ -11,21 +11,27 @@ use windows::core::Interface;
 
 use super::HostTexture;
 
-const IDLE_MS: u64 = 30_000;
+const IDLE_MS: u64 = 60_000;
+const PRESSURE_IDLE_MS: u64 = 25_000;
 const SWEEP_MS: u64 = 5_000;
 const BATCH: usize = 512;
 
 #[inline]
 pub(crate) fn idle_low() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("LARP_RESIDENCY_IDLE_LOW").ok().as_deref().map(str::trim) {
-        Some("0") | Some("off") | Some("false") => false,
-        Some("1") | Some("on") | Some("true") => true,
-        _ => crate::host::host().is_some_and(|h| {
-            let mem = h.adapter_memory();
-            mem != 0 && mem < (10 << 30)
-        }),
-    })
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_RESIDENCY_IDLE_LOW"))
+}
+
+fn idle_ms_for(tight: bool, figures: impl FnOnce() -> Option<crate::cardmem::Figures>) -> u64 {
+    if tight || figures().is_some_and(|f| f.budget != 0 && f.used >= f.target()) {
+        PRESSURE_IDLE_MS
+    } else {
+        IDLE_MS
+    }
+}
+
+fn active_idle_ms() -> u64 {
+    idle_ms_for(crate::cardmem::tight_budget(), crate::cardmem::figures)
 }
 
 pub(super) fn eligible(committed: bool, flags: u32, rest: Option<u32>) -> bool {
@@ -72,12 +78,12 @@ impl HostTexture {
         }
     }
 
-    fn mark_idle(&self, now: u64) -> bool {
+    fn mark_idle(&self, now: u64, idle_ms: u64) -> bool {
         if !self.idle_ok || !self.noted.load(Acquire) || self.low.load(Relaxed) {
             return false;
         }
         let last = self.drawn.load(SeqCst);
-        if now.saturating_sub(last) < IDLE_MS {
+        if now.saturating_sub(last) < idle_ms {
             return false;
         }
         // Close the race with note_drawn: either its stamp is visible on
@@ -144,6 +150,10 @@ fn raise_pending() {
 }
 
 fn lower_idle(now: u64) {
+    lower_idle_with(now, active_idle_ms());
+}
+
+fn lower_idle_with(now: u64, idle_ms: u64) {
     let batch: Vec<_> = {
         // Every object leaves this table before its host copy is taken.
         // Clone only Arcs under the lock. Even QueryInterface runs outside.
@@ -152,7 +162,7 @@ fn lower_idle(now: u64) {
             .iter()
             .filter_map(|&at| {
                 let (copy, _) = super::resource(at as crate::object::This).host.made.get()?;
-                copy.mark_idle(now).then(|| copy.clone())
+                copy.mark_idle(now, idle_ms).then(|| copy.clone())
             })
             .take(BATCH)
             .collect()
@@ -169,8 +179,9 @@ fn lower_idle(now: u64) {
     }
 }
 
-/// Called only when opted in. Serialize overlapping frame starts without
-/// holding a mutex across a driver call or making a second thread wait.
+/// Called when enabled (`LARP_RESIDENCY_IDLE_LOW`, default on). Serialize
+/// overlapping frame starts without holding a mutex across a driver call or
+/// making a second thread wait.
 pub(crate) fn residency_tick() {
     static ACTIVE: AtomicBool = AtomicBool::new(false);
     static LAST: AtomicU64 = AtomicU64::new(0);
@@ -205,9 +216,18 @@ mod tests {
     }
 
     #[test]
-    fn explicit_off_skips_stamps() {
+    fn default_on_and_off_words_follow_switch_policy() {
+        crate::perf_flags::check_default_on(
+            "resource::idle::tests::default_on_and_off_words_follow_switch_policy",
+            ["LARP_RESIDENCY_IDLE_LOW"],
+            || [idle_low()],
+        );
+    }
+
+    #[test]
+    fn opt_out_skips_stamps() {
         if crate::descriptor::stage::run_isolated_with(
-            "resource::idle::tests::explicit_off_skips_stamps",
+            "resource::idle::tests::opt_out_skips_stamps",
             |cmd| {
                 cmd.env("LARP_RESIDENCY_IDLE_LOW", "0");
             },
@@ -226,15 +246,45 @@ mod tests {
     }
 
     #[test]
-    fn only_noted_idle_copies_lower_and_next_use_raises_once() {
+    fn pressure_window_activates_on_tight_budget_or_target_usage() {
+        use crate::cardmem::Figures;
+
+        const GIB: u64 = 1 << 30;
+        assert_eq!(
+            idle_ms_for(true, || panic!("tight budget already selects pressure window")),
+            PRESSURE_IDLE_MS,
+        );
+        assert_eq!(idle_ms_for(false, || None), IDLE_MS);
+        let zero_budget = Figures { budget: 0, system: 0, used: 16 * GIB };
+        assert_eq!(idle_ms_for(false, || Some(zero_budget)), IDLE_MS);
+
+        let roomy = Figures { budget: 16 * GIB, system: 16 * GIB, used: 0 };
+        let target = roomy.target();
+        assert_eq!(
+            idle_ms_for(false, || Some(Figures { used: target - 1, ..roomy })),
+            IDLE_MS,
+        );
+        assert_eq!(
+            idle_ms_for(false, || Some(Figures { used: target, ..roomy })),
+            PRESSURE_IDLE_MS,
+        );
+        assert_eq!(
+            idle_ms_for(false, || Some(Figures { used: roomy.budget, ..roomy })),
+            PRESSURE_IDLE_MS,
+        );
+    }
+
+    #[test]
+    fn default_on_lowers_across_calm_and_pressure_windows_and_raises_on_next_draw() {
         if crate::descriptor::stage::run_isolated_with(
-            "resource::idle::tests::only_noted_idle_copies_lower_and_next_use_raises_once",
+            "resource::idle::tests::default_on_lowers_across_calm_and_pressure_windows_and_raises_on_next_draw",
             |cmd| {
-                cmd.env("LARP_RESIDENCY_IDLE_LOW", "1");
+                cmd.env_remove("LARP_RESIDENCY_IDLE_LOW");
             },
         ) {
             return;
         }
+        assert!(idle_low());
         let memory = Box::new([0u8; 256]);
         let at = memory.as_ptr() as u64;
         let owner = super::super::placed_unmap_tests::anchor(at);
@@ -246,15 +296,15 @@ mod tests {
         assert!(!synthetic.idle_ok);
         synthetic.note_drawn();
         assert!(!synthetic.noted.load(Relaxed));
-        lower_idle(IDLE_MS);
+        lower_idle_with(IDLE_MS, IDLE_MS);
         assert!(!copy.low.load(Relaxed));
         copy.note_drawn();
         let last = copy.drawn.load(Relaxed);
-        lower_idle(last + IDLE_MS - 1);
+        lower_idle_with(last + IDLE_MS - 1, IDLE_MS);
         assert!(!copy.low.load(Relaxed));
-        lower_idle(last + IDLE_MS);
+        lower_idle_with(last + IDLE_MS, IDLE_MS);
         assert!(copy.low.load(Relaxed));
-        lower_idle(last + IDLE_MS);
+        lower_idle_with(last + IDLE_MS, IDLE_MS);
         assert_eq!(LOWERED.load(Relaxed), 1);
         copy.note_drawn();
         copy.note_drawn();
@@ -263,5 +313,43 @@ mod tests {
         residency_tick();
         assert!(!RAISE_PENDING.load(Acquire));
         assert_eq!(RAISED.load(Relaxed), 1);
+
+        let last = copy.drawn.load(Relaxed);
+        lower_idle_with(last + PRESSURE_IDLE_MS - 1, PRESSURE_IDLE_MS);
+        assert!(!copy.low.load(Relaxed));
+        lower_idle_with(last + PRESSURE_IDLE_MS, PRESSURE_IDLE_MS);
+        assert!(copy.low.load(Relaxed));
+        assert_eq!(LOWERED.load(Relaxed), 2);
+        copy.note_drawn();
+        residency_tick();
+        assert!(!RAISE_PENDING.load(Acquire));
+        assert_eq!(RAISED.load(Relaxed), 2);
+    }
+
+    #[test]
+    fn tight_budget_sweep_uses_pressure_window() {
+        if crate::descriptor::stage::run_isolated_with(
+            "resource::idle::tests::tight_budget_sweep_uses_pressure_window",
+            |cmd| {
+                cmd.env_remove("LARP_RESIDENCY_IDLE_LOW");
+            },
+        ) {
+            return;
+        }
+        crate::cardmem::ask(Some(7 << 30));
+        let memory = Box::new([0u8; 256]);
+        let owner = super::super::placed_unmap_tests::anchor(memory.as_ptr() as u64);
+        let copy = super::super::host_copy(owner.get()).unwrap();
+        if crate::cardmem::figures().is_none_or(|f| f.budget == 0) {
+            return;
+        }
+        assert!(crate::cardmem::tight_budget());
+        assert_eq!(active_idle_ms(), PRESSURE_IDLE_MS);
+        copy.note_drawn();
+        let last = copy.drawn.load(Relaxed);
+        lower_idle(last + PRESSURE_IDLE_MS - 1);
+        assert!(!copy.low.load(Relaxed));
+        lower_idle(last + PRESSURE_IDLE_MS);
+        assert!(copy.low.load(Relaxed));
     }
 }

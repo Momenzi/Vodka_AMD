@@ -27,18 +27,49 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
+#[path = "build_support/exe_icon.rs"]
+mod exe_icon;
 #[path = "build_support/shader_output.rs"]
 mod shader_output;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // Set by hand for a training build (Cargo.toml, `pgo-flush`).
+    println!("cargo:rustc-check-cfg=cfg(pgo_flush)");
+    println!("cargo:rerun-if-changed=build_support/exe_icon.rs");
     println!("cargo:rerun-if-changed=build_support/shader_output.rs");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        icon();
     }
     replacements();
     build_id();
+}
+
+/// Gives `vodka-continued.exe` the launcher's icon, for Explorer and the taskbar,
+/// and says what it is (Explorer's Details).
+fn icon() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+    let from = repo.join("launcher/src-tauri/icons/icon.ico");
+    println!("cargo:rerun-if-changed={}", from.display());
+    let ico = std::fs::read(&from).unwrap_or_else(|e| panic!("{}: {e}", from.display()));
+    let res = exe_icon::resource(&ico).unwrap_or_else(|| panic!("{}: not a whole icon file", from.display()));
+    let version = env!("CARGO_PKG_VERSION");
+    let strings = [
+        ("CompanyName", "Vodka Continued"),
+        ("FileDescription", "Vodka Continued"),
+        ("FileVersion", version),
+        ("InternalName", "vodka-continued"),
+        ("LegalCopyright", "VODKA by skuza and contributors, GPL-3.0-or-later"),
+        ("OriginalFilename", "vodka-continued.exe"),
+        ("ProductName", "Vodka Continued"),
+        ("ProductVersion", version),
+    ];
+    let res = exe_icon::with_version(res, version, &strings).unwrap_or_else(|| panic!("no version in {version}"));
+    let to = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("vodka-icon.res");
+    std::fs::write(&to, res).unwrap_or_else(|e| panic!("{}: {e}", to.display()));
+    println!("cargo:rustc-link-arg-bins={}", to.display());
 }
 
 /// Embeds `VODKA_BUILD_ID` (set by `scripts/build-release.ps1` to the commit
@@ -102,12 +133,26 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
+/// Replacement compute shaders that also build an NVAPI op98 variant. The
+/// program holds these itself (`src/op98.rs`, in this order): launchers up to
+/// 1.1.3 refuse an update whose shader folder has files they do not know.
+const NVAPI_OP98_SHADERS: [&str; 6] = [
+    "08e50a381bf0a55d.compute",
+    "0fa0a1fcb90a8d21.compute",
+    "381ef16494cc782d.compute",
+    "41d9434155880e8a.compute",
+    "6d7fe7745ab9c6d8.compute",
+    "8e5d070d8d4793ea.compute",
+];
+
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, flags: &[&str]) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"])
+        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021"])
+        .args(flags)
+        .arg("-Qstrip_reflect")
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -153,7 +198,7 @@ fn stage_replacements(out: &Path, built: &[PathBuf]) {
 // The output directory is locked across builds. Within a build every job
 // owns a distinct destination (and staging file). Limit parallel DXC memory
 // use even on large machines, and keep cargo -j1 serial.
-fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<String>) {
+fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &[&str])>, failed: &mut Vec<String>) {
     if jobs.is_empty() {
         return;
     }
@@ -167,7 +212,7 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<Str
     let queue = std::sync::Mutex::new(jobs.into_iter());
     let worker = || {
         std::iter::from_fn(|| queue.lock().unwrap().next())
-            .filter_map(|(from, to, profile, opt)| compile(&compiler, from, &to, profile, opt).err())
+            .filter_map(|(from, to, profile, flags)| compile(&compiler, from, &to, profile, flags).err())
             .collect::<Vec<_>>()
     };
     std::thread::scope(|scope| {
@@ -233,7 +278,7 @@ fn replacements() {
         }
         let fresh = |to: &Path| modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
         if !fresh(&to) {
-            jobs.push((path.as_path(), to, profile, "-O3"));
+            jobs.push((path.as_path(), to, profile, &["-O3"][..]));
         }
         if name == "191ecaed66eea3b1.compute" {
             let dir = out.join("nvidia-od");
@@ -241,11 +286,21 @@ fn replacements() {
             println!("cargo:rerun-if-changed={}", dir.display());
             let od = dir.join(format!("{name}.dxil"));
             if !fresh(&od) {
-                jobs.push((path.as_path(), od, profile, "-Od"));
+                jobs.push((path.as_path(), od, profile, &["-Od"][..]));
+            }
+        }
+        if NVAPI_OP98_SHADERS.contains(&name) {
+            let dir = out.with_file_name("nvidia-op98");
+            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            println!("cargo:rerun-if-changed={}", dir.display());
+            let op98 = dir.join(format!("{name}.dxil"));
+            if !fresh(&op98) {
+                jobs.push((path.as_path(), op98, profile, &["-O3", "-D", "LARP_NVAPI_OP98=1"][..]));
             }
         }
     }
     compile_pending(jobs, &mut failed);
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    println!("cargo:rustc-env=VODKA_OP98_DIR={}", out.with_file_name("nvidia-op98").display());
     stage_replacements(&out, &built);
 }

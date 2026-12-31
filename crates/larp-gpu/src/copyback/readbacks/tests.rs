@@ -181,6 +181,83 @@ fn run_writes(
     lists.last().unwrap().land_readbacks_for_test();
 }
 
+#[test]
+fn partial_baseline_keeps_edits_visible_until_upload() {
+    let mut bytes = [0x11u8; 16];
+    let start = bytes.as_mut_ptr() as usize;
+    created(start, bytes.len(), true);
+    let rb = at(start).unwrap();
+    assert!(released(start));
+    sent_up(&rb, &bytes);
+    locked(&rb, true);
+    locked(&rb, false);
+    bytes[8] = 0x7e;
+    {
+        let mut open = rb.open.lock().unwrap();
+        open.end();
+        let expected = open.expected.as_mut().unwrap();
+        expected[..4].copy_from_slice(&HEADWORD);
+        bytes[..4].copy_from_slice(&HEADWORD);
+        assert_eq!(expected[8], 0x11);
+        assert_ne!(expected.as_slice(), bytes);
+    }
+    sent_up(&rb, &bytes);
+    let mut open = rb.open.lock().unwrap();
+    assert_eq!(open.expected.as_deref(), Some(bytes.as_slice()));
+    open.end();
+    assert!(open.expected.is_none());
+}
+
+#[test]
+#[ignore = "requires a hardware D3D12 adapter with enhanced barriers"]
+fn unlock_after_partial_delivery_on_hardware() {
+    let host = crate::host::host().expect("D3D12 host");
+    let queue = adapter_and_queue(host);
+    for edit in [0..0, 0..4, 4..TAIL] {
+        let survives = edit.start == 4;
+        let mut guest = Guest::new();
+        guest.fill(0..SIZE, 0x11);
+        let shadow = guest.create();
+        let rb = shadow.readback().unwrap();
+        let _initial = shadow::owned_sends(1);
+        run_writes(host, &queue, &shadow, &[&[(0, 4), (TAIL, 4)]], 2, || {
+            locked(rb, true);
+            guest.fill(edit.clone(), 0x7e);
+        });
+        closing(rb);
+        let sends = shadow::owned_sends(3);
+        assert_eq!(sends.len(), usize::from(survives), "CPU edit: {edit:?}");
+        if !survives {
+            continue;
+        }
+        let send = &sends[0];
+        assert!(Arc::ptr_eq(&send.copy, &shadow));
+        assert_eq!(send.len, SIZE as u64);
+        let list = host.new_list().unwrap();
+        // SAFETY: the upload owns the whole object and both buffers outlive the fence.
+        unsafe {
+            list.list.CopyBufferRegion(&shadow.buffer, send.dst_at, &send.upload, send.offset, send.len);
+        }
+        list.close();
+        gpu_finished(host, &queue, &[Some(list.list.cast().unwrap())]);
+        let result = host.read_back_buffer(Pool::ReadBack, SIZE as u64).unwrap();
+        let read = host.new_list().unwrap();
+        // SAFETY: both buffers hold SIZE bytes. Read only after the copy completes.
+        unsafe {
+            read.list.CopyBufferRegion(&result, 0, &shadow.buffer, send.dst_at, send.len);
+            read.close();
+            gpu_finished(host, &queue, &[Some(read.list.cast().unwrap())]);
+            let mut data = std::ptr::null_mut();
+            result.Map(0, None, Some(&mut data)).unwrap();
+            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), SIZE);
+            assert_eq!(bytes[..4], HEADWORD);
+            assert!(bytes[4..TAIL].iter().all(|&v| v == 0x7e));
+            assert_eq!(bytes[TAIL..], TAILWORD);
+            result.Unmap(0, Some(&D3D12_RANGE::default()));
+        }
+    }
+}
+
 const COUNTERS: [usize; 6] = [COPY_BYTES, LANDED_BYTES, BUFFERS, COPIES, LANDED, GONE];
 
 fn counts() -> [u64; 6] {
@@ -383,4 +460,71 @@ fn readback_write_ranges_on_hardware() {
         &mut errors,
     );
     assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+/// Stores one word after `rounds` dependent steps, so that a copy recorded
+/// right behind the dispatch would run ahead of a store it does not wait for.
+const SLOW_STORE: &str = r#"
+RWByteAddressBuffer result : register(u0);
+cbuffer Rounds : register(b0) { uint rounds; };
+[RootSignature("UAV(u0), RootConstants(num32BitConstants=1, b0)")]
+[numthreads(1, 1, 1)]
+void main() {
+    uint value = 1;
+    [loop] for (uint i = 0; i < rounds; ++i) value = value * 1664525u + 1013904223u;
+    result.Store(0, value);
+}
+"#;
+
+#[test]
+#[ignore = "requires a hardware D3D12 adapter with enhanced barriers"]
+fn a_shader_write_right_before_the_copy_lands_on_hardware() {
+    const ROUNDS: u32 = 2_000_000;
+    let host = crate::host::host().expect("LARP D3D12 host");
+    let queue = adapter_and_queue(host);
+    let code = crate::host::compile(SLOW_STORE, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+    // SAFETY: the shader's container holds its root signature and outlives both calls.
+    let (root, pipeline): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+        let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).unwrap();
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        let pipeline = host.device.CreateComputePipelineState(&desc).unwrap();
+        drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
+        (root, pipeline)
+    };
+    let guest = Guest::new();
+    let shadow = guest.create();
+    // Each round ends elsewhere: a copy that ran too early finds the last one's word.
+    let mut late = Vec::new();
+    for turn in 0..64u32 {
+        let rounds = ROUNDS + turn;
+        let list = host.new_list().unwrap();
+        // SAFETY: an open list; the pipeline and the buffer outlive the wait below.
+        unsafe {
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pipeline);
+            list.list.SetComputeRootUnorderedAccessView(0, shadow.buffer.GetGPUVirtualAddress());
+            list.list.SetComputeRoot32BitConstant(1, rounds, 0);
+            list.list.Dispatch(1, 1, 1);
+        }
+        shadow.gpu_writes(&list, guest.address() as u64, 4);
+        list.close();
+        let mut tail = None;
+        copyback::behind(host, &[&list], u64::from(turn) + 1, &mut Vec::new(), &mut tail);
+        let mut commands = vec![Some(list.list.cast().unwrap())];
+        tail.expect("readback commands").close(u64::from(turn) + 1, &mut commands);
+        gpu_finished(host, &queue, &commands);
+        list.land_readbacks_for_test();
+        let want = (0..rounds).fold(1u32, |v, _| v.wrapping_mul(1_664_525).wrapping_add(1_013_904_223));
+        // SAFETY: delivery has ended on this thread; the guest owns SIZE bytes.
+        let got = unsafe { guest.pointer().cast::<u32>().read_unaligned() };
+        eprintln!("turn {turn}: landed {got:#010x}, the shader stored {want:#010x}");
+        if got != want {
+            late.push(turn);
+        }
+    }
+    assert!(late.is_empty(), "copied ahead of the shader's write in turns {late:?}");
 }

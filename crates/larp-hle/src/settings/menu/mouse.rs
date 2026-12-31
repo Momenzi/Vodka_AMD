@@ -110,6 +110,8 @@ fn handle_at(s: &mut State, p: Pointer, at: Point, now: Instant, transform: Opti
             s.menu.drag = Some(Drag::Scrollbar);
             Action::Scroll(scroll)
         }
+        // The mouse has no Enter: a click beside the arrows confirms the choice shown there.
+        Target::Row(_) if s.menu.unconfirmed().is_some_and(|item| s.menu.selected() == Some(item)) => Action::Press,
         Target::Row(_) => return dirty,
     };
     dirty |= act(s, action, now);

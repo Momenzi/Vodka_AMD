@@ -5,7 +5,7 @@ import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import * as controls from '../src/controls.ts'
-import { launcherScript, statements } from './launcher-source.mjs'
+import { desktopSettings, launcherScript, statements } from './launcher-source.mjs'
 import {
   autoPadLayoutControl, dualsenseFields, friendlyDescriptions, launchFields, pathFields, percentageKeys, percentageSlider, segmentedTitleControls, sprintModeOptions,
 } from '../src/controls.ts'
@@ -25,8 +25,9 @@ const rust = path => readFileSync(new URL(path, import.meta.url), 'utf8')
 const bindings = rust('../src-tauri/src/bindings.rs')
 const title = rust('../../crates/larp-game/src/settings.rs')
 const singles = JSON.parse(bindings.match(/const SINGLE_KEY_ACTIONS:[^=]+= &(\[[^;]+\]);/)[1].replace(/,\s*\]/, ']'))
-const regular = [...title.matchAll(/key: "([^"]+)"[\s\S]*?target: ([^,\n]+)[\s\S]*?when: When::(\w+)/g)]
-const raw = [...title.matchAll(/untested\("([^"]+)".*When::(\w+)/g)]
+const catalog = desktopSettings(title)
+const regular = [...catalog.matchAll(/key: "([^"]+)"[\s\S]*?target: ([^,\n]+)[\s\S]*?when: When::(\w+)/g)]
+const raw = [...catalog.matchAll(/untested\("([^"]+)".*When::(\w+)/g)]
 const definitions = [
   ...regular.map(([, key]) => ({ key, advanced: false })),
   ...raw.map(([, key]) => ({ key, advanced: true })),
@@ -39,8 +40,9 @@ function runHandlers(context, ...names) {
 }
 
 test('Resolution fallback matches the native catalog and prefers the live definitions', () => {
-  const native = title.split('key: "resolution"')[1].split('when: When::')[0]
-  const sizes = [...native.matchAll(/c\("(\d+x\d+)"/g)].map(m => m[1])
+  assert.match(catalog.split('key: "resolution"')[1].split('when: When::')[0], /choices: RESOLUTIONS,/)
+  const presets = title.split('pub const RESOLUTIONS:')[1].split('];')[0]
+  const sizes = [...presets.matchAll(/c\("(\d+x\d+)"/g)].map(m => m[1])
   assert.equal(sizes.length, 24)
   assert.deepEqual(controls.resolutionChoices(new Map()), sizes)
   const definitions = new Map([['resolution', { choices: ['1920x1080'] }]])
@@ -169,8 +171,8 @@ test('Display shows the live frame pacing switch directly below the frame rate l
   assert.equal(keys[keys.indexOf('frame_rate') + 1], 'frame_pacing')
   assert.equal(regular.find(m => m[1] === 'frame_pacing')[3], 'Now')
   assert.ok(!startOnly.has('frame_pacing'))
-  // The shared picker turns this off/on pair into a switch that reads Off by default on Vodka_AMD.
-  assert.match(title, /Target::FramePacing => Some\("off"\)/)
+  // The shared picker reads this off/on pair's default from the runtime, which is On.
+  assert.match(title, /Target::FramePacing => Some\("on"\)/)
   assert.equal(segmentedTitleControls.frame_pacing, undefined)
 })
 

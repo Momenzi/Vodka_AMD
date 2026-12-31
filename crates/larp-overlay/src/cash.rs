@@ -90,9 +90,9 @@ impl CashView {
 
         // Header: Red V logo + VODKA - AMD / by Momenzi + Cash Mod Menu badge.
         let logo_size = 28.0;
-        widgets::logo(&mut canvas, t, Point::new(pad, 16.0), logo_size);
+        widgets::logo(&mut canvas, Point::new(pad, 16.0), logo_size);
         let text_x = pad + logo_size + 10.0;
-        let brand = TextStyle::new(Face::ItalicBlack, 16.0);
+        let brand = TextStyle::new(Face::Bold, 16.0);
         let sub = TextStyle::new(Face::SemiBold, 11.5);
         let badge = TextStyle::new(Face::SemiBold, 13.0);
         let mid = left(&mut canvas, text_x, 23.5, "VODKA ", brand, t.fg);
@@ -183,7 +183,7 @@ impl CashView {
         let hints = [
             KeyHint { keys: vec!["0-9".into()], action: "Amount".into() },
             KeyHint { keys: vec!["Enter".into()], action: "Apply".into() },
-            KeyHint { keys: vec!["-".into()], action: "+/-".into() },
+            KeyHint { keys: vec!["M".into()], action: "Max".into() },
             KeyHint { keys: vec!["Esc".into()], action: "Close".into() },
         ];
         let mut hx = pad;

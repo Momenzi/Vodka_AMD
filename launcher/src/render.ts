@@ -46,6 +46,7 @@ const TITLE_CASE: Values = {
   rcas: 'RCAS',
   cas: 'CAS',
   nis: 'NIS',
+  usb: 'USB',
   off: 'Off',
   on: 'On',
   boost: 'Boost',
@@ -71,6 +72,12 @@ const TITLE_CASE: Values = {
   standard: 'Standard',
   cinematic: 'Cinematic',
   auto: 'Auto',
+  'top-left': 'Top left',
+  'top-right': 'Top right',
+  'bottom-left': 'Bottom left',
+  'bottom-right': 'Bottom right',
+  'top-center': 'Top center',
+  'bottom-center': 'Bottom center',
 }
 
 function el<T extends HTMLElement = HTMLElement>(id: string): T | null {
@@ -303,7 +310,11 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (state.config.launch.dsInput === 'sdl' && ['dsTriggers', 'dsTriggerStrength', 'dsLightbar'].includes(key)) {
     return { disabled: true, offHint: t('SDL mode disables adaptive triggers and light bar. USB haptics still work.') }
   }
-  if (key === 'first_person_fov' && settingValue('first_person') !== 'on') {
+  // The runtime filters only the shadows that are traced, from Medium up.
+  if (key === 'shadow_smoothing' && ['default', 'low'].includes(settingValue('rt_local_shadows'))) {
+    return { disabled: true, offHint: t('Needs {0} on {1} or higher.', t('Ray-traced local shadows'), t('Medium')) }
+  }
+  if (key === 'first_person_fov' && ['default', 'off'].includes(settingValue('first_person'))) {
     return { disabled: true, offHint: t('Turn on {0} first.', t('First-person view')) }
   }
   const up = settingValue('upscaler')
@@ -311,6 +322,18 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   const fgOff = fg === 'default' || fg === 'off'
   const gen = settingValue('frame_generator')
 
+  if (key === 'anti_lag') {
+    // A saved preference must always be switchable off.
+    if (settingValue('anti_lag') === 'on') return { disabled: false }
+    if (vendor(state.hardware) !== 'amd') return { disabled: true, offHint: t('AMD Anti-Lag 2 requires an AMD graphics card.') }
+  }
+  if (key === 'raw_reflections') {
+    if (settingValue('raw_reflections') === 'on') return { disabled: false }
+    if (!isNvidiaGpu()) return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
+    if (settingValue('ray_reconstruction') !== 'on') {
+      return { disabled: true, offHint: t('Turn on {0} first.', t('Ray Reconstruction')) }
+    }
+  }
   if (key === 'frame_warp' || key === 'frame_warp_reach') {
     // A saved conflict can be switched off, but its reach cannot be adjusted.
     const enabled = settingValue('frame_warp') === 'on'
@@ -572,7 +595,10 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
 }
 
 function renderTitleSettingRow(def: Definition): string {
-  const decoration = def.key === 'decoration_resolution_shift' ? decorationResolution : undefined
+  const decoration = def.key === 'decoration_resolution_shift' ? decorationResolution
+    // As F10 names them.
+    : def.key === 'controller_speaker' ? { label: def.label, choices: { on: 'Controller only', both: 'Controller and main output' } as Values }
+    : undefined
   const label = decoration?.label ?? def.label
   const isRes = def.launchOnly && def.key === 'resolution'
   const current = isRes ? state.config.launch.resolution : displayChoice(def.key)
@@ -611,7 +637,15 @@ function renderTitleSettingRow(def: Definition): string {
     controlHtml = renderSegmentedHtml('setting', def.key, current, automaticSwitchOptions, dim.disabled)
   } else {
     cellClass += ' wide'
-    const defaultLabel = def.defaultDetail ? t('Auto ({0})', formatChoiceLabel(def.defaultDetail)) : t('Auto')
+    // The controller's options name their default as F10 does. For some it is
+    // itself one of the choices (Auto).
+    const own = def.key.startsWith('controller_')
+    const detail = def.defaultDetail
+    const defaultLabel = !detail || (own && detail === 'auto') ? t('Auto')
+      : detail === 'match trigger strength' ? t('Match trigger strength')
+      : def.key === 'controller_speaker' ? t('Default ({0})', t('Controller only'))
+      : own ? t('Default ({0})', formatChoiceLabel(detail))
+      : t('Auto ({0})', formatChoiceLabel(detail))
     const opts: [string, string][] = [
       ['default', defaultLabel],
       ...def.choices.map(choice => [choice, decoration?.choices[choice] ?? formatChoiceLabel(choice)] as [string, string]),

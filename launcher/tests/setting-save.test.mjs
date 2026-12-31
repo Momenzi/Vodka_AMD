@@ -446,7 +446,7 @@ test('the FPS cap control offers exactly the runtime frame_rate choices, 120 inc
   const rust = readFileSync(new URL('../../crates/larp-game/src/settings.rs', import.meta.url), 'utf8')
   const block = rust.slice(rust.indexOf('key: "frame_rate"'))
   const choices = [...block.slice(0, block.indexOf('when:')).matchAll(/c\("(\d+)", \d+\.0\)/g)].map(match => match[1])
-  assert.deepEqual(choices, ['20', '30', '40', '60', '120'])
+  assert.deepEqual(choices, ['20', '25', '30', '40', '60', '120'])
   assert.deepEqual(segmentedTitleControls.frame_rate.map(option => option.value), ['default', ...choices])
   assert.deepEqual(segmentedTitleControls.frame_rate.slice(1).map(option => option.label), choices)
 })

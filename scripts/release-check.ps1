@@ -34,7 +34,7 @@ def hygiene(text, name):
     require(not BAD.search(text), "public copy: " + name)
 
 def versions(repo, version):
-    require(re.fullmatch(r"\d+\.\d+\.\d+(?:-(?:beta|rc)\.\d+)?", version), "bad version")
+    require(re.fullmatch(r"\d+\.\d+\.\d+(?:-(?:beta|rc|amd)\.\d+)?", version), "bad version")
     for file, name in MANIFESTS.items():
         path = repo / file
         if name:

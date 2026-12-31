@@ -1,5 +1,6 @@
+// VODKA Continued, 2026-12-29. Let Native account for its own cache default in the shared model.
 //! Shared by the runtime advisor and launcher diagnostics. All costs are MiB.
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -58,88 +59,13 @@ pub(crate) fn model() -> &'static Model {
     MODEL.get_or_init(|| serde_json::from_str(super::VRAM_MODEL).expect("embedded VRAM model"))
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Settings {
-    pub console: String,
-    pub resolution: String,
-    pub dlss_preset: String,
-    pub dlss_int8: String,
-    pub stream_budget: u64,
-    pub card_budget: u64,
-    pub kept_mips_mb: u64,
-    pub upscaler: String,
-    pub upscaler_mode: String,
-    pub scaling_mode: String,
-    pub ray_reconstruction: String,
-    pub frame_generation: String,
-    pub frame_generator: String,
-    pub texture_detail: String,
-    pub frame_warp: String,
-    pub neural_rendering: String,
-    pub neural_rendering_scale: String,
-    // Schema 1 observations written before pass stacking always used one pass.
-    #[serde(default = "single_pass")]
-    pub neural_rendering_passes: String,
-    pub bvh_quality: String,
-    pub vehicle_max_texture_quality: String,
-    pub pro_detail: bool,
-}
-
-fn single_pass() -> String {
-    "1x".into()
-}
+#[path = "vram/record.rs"]
+mod record;
+pub(crate) use record::{Settings, VramObserved};
 
 /// An unknown adapter gets the same conservative limit as the 8 GiB tier.
 pub(crate) fn allows_neural_stacking(dedicated_bytes: u64) -> bool {
     dedicated_bytes > 8 << 30
-}
-
-impl Settings {
-    pub fn from_choices(console: &str, output: &str, mut get: impl FnMut(&str) -> String) -> Self {
-        let bvh = get("bvh_quality");
-        let vehicles = get("vehicle_max_texture_quality");
-        Self {
-            console: console.into(),
-            resolution: output.into(),
-            upscaler: get("upscaler"),
-            upscaler_mode: get("upscaler_mode"),
-            scaling_mode: get("scaling_mode"),
-            ray_reconstruction: get("ray_reconstruction"),
-            frame_generation: get("frame_generation"),
-            frame_generator: get("frame_generator"),
-            texture_detail: get("texture_detail"),
-            frame_warp: get("frame_warp"),
-            neural_rendering: get("neural_rendering"),
-            neural_rendering_scale: get("neural_rendering_scale"),
-            neural_rendering_passes: match get("neural_rendering_passes").as_str() {
-                "2x" => "2x".into(),
-                "3x" => "3x".into(),
-                _ => single_pass(),
-            },
-            pro_detail: console == "series-x" && bvh == "ultra" && vehicles == "ultra",
-            bvh_quality: bvh,
-            vehicle_max_texture_quality: vehicles,
-            ..Self::default()
-        }
-    }
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct VramObserved {
-    pub schema: u32,
-    pub gpu: String,
-    pub driver_version: String,
-    #[serde(flatten)]
-    pub settings: Settings,
-    pub windows: u64,
-    pub peak_used_mb: u32,
-    pub median_used_mb: u32,
-    pub median_budget_mb: u32,
-    pub max_pressure_level: u32,
-    pub over_target_samples: u64,
-    pub total_samples: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -231,6 +157,12 @@ impl Model {
     }
 
     pub fn costs(&self, s: &Settings, budget: i64, adapter: Adapter) -> Costs {
+        let auto = (budget / self.kept_divisor).clamp(self.kept_min, self.kept_max);
+        let requested = (s.kept_mips_mb > 0).then_some(s.kept_mips_mb);
+        self.costs_with_kept(s, budget, adapter, requested, auto)
+    }
+
+    pub fn costs_with_kept(&self, s: &Settings, budget: i64, adapter: Adapter, requested: Option<u64>, kept_auto: i64) -> Costs {
         let Adapter { nvidia, amd, .. } = adapter;
         let tier = usize::from(budget >= self.split);
         let x = s.console == "series-x";
@@ -301,10 +233,8 @@ impl Model {
                 as i64)
                 .clamp(self.stream_min, self.stream_max);
         }
-        if s.kept_mips_mb > 0 {
-            let auto = (budget / self.kept_divisor).clamp(self.kept_min, self.kept_max);
-            base +=
-                ((s.kept_mips_mb as f64 - auto as f64) * self.kept_percent / 100.0).round() as i64;
+        if let Some(mb) = requested {
+            base += ((mb as f64 - kept_auto as f64) * self.kept_percent / 100.0).round() as i64;
         }
         let mut c = Costs {
             base,
@@ -386,6 +316,7 @@ mod tests {
     fn legacy_observations_match_only_single_pass_settings() {
         let settings = Settings::from_choices("series-s", "1920x1080", |_| "default".into());
         let mut old = serde_json::to_value(&settings).unwrap();
+        assert_eq!(old.as_object_mut().unwrap().remove("rrPreset").unwrap(), "auto");
         old.as_object_mut().unwrap().remove("neuralRenderingPasses");
         assert_eq!(serde_json::from_value::<Settings>(old).unwrap(), settings);
         assert_eq!(settings.neural_rendering_passes, "1x");

@@ -26,6 +26,7 @@ pub const PARAMETER: u32 = 6;
 /// Description types (`ffx_api.h`, `ffx_api_dx12.h`, `ffx_upscale.h`,
 /// `ffx_framegeneration.h`).
 pub const QUERY_GET_VERSIONS: u64 = 4;
+pub const OVERRIDE_VERSION: u64 = 5;
 pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
 pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
 pub const CREATE_UPSCALE: u64 = 0x0001_0000;
@@ -246,6 +247,15 @@ pub struct ProviderVersion {
     pub name: *const u8,
 }
 
+/// `ffxOverrideVersion`: pins an effect context to a specific provider version
+/// returned by [`versions`] (`FFX_API_DESC_TYPE_OVERRIDE_VERSION = 5`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OverrideVersion {
+    pub header: Header,
+    pub version_id: u64,
+}
+
 pub type Context = *mut c_void;
 type Create = unsafe extern "C" fn(*mut Context, *mut Header, *const c_void) -> u32;
 type Destroy = unsafe extern "C" fn(*mut Context, *const c_void) -> u32;
@@ -339,6 +349,20 @@ pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
             (id, text)
         })
         .collect()
+}
+
+/// Returns the first `(version_id, version_name)` offered for `create_desc_type`
+/// matching `wanted` (exact or dot-prefix, e.g. `"3.1"` matches `"3.1.6"`).
+pub fn version_id_matching(create_desc_type: u64, wanted: &str) -> Option<(u64, String)> {
+    let needle = wanted.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    let dot_prefix = format!("{needle}.");
+    versions(create_desc_type).into_iter().find(|(_, name)| {
+        let low = name.trim().to_ascii_lowercase();
+        low == needle || low.starts_with(&dot_prefix)
+    })
 }
 
 /// The version a made context runs, as the runtime names it.

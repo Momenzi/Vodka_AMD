@@ -1,4 +1,6 @@
-//! The GTA VI v1.0.2.1 patches. Each group is one function returning (rva, expected bytes, new bytes) edits;
+// VODKA Continued, 2026-12-28. Adapt Sinkleberg's Native resolution support from #446.
+// https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/2b9d225b324ad83f509d78e513712018cde08bbd
+//! The game build 1.0.2.1 patches. Each group is one function returning (rva, expected bytes, new bytes) edits;
 //! `patch_list` collects the groups the options ask for and checks every expected byte first (a different
 //! game build, or an exe that is already patched, changes nothing). To add a fix: write a group function,
 //! call it from `patch_list` under its option, add the key to options.rs.
@@ -8,7 +10,6 @@ use std::path::PathBuf;
 
 use crate::options::{DisableUpscaling, Options};
 use crate::sys::*;
-use crate::tiles;
 
 pub type Patch = (usize, Vec<u8>, Vec<u8>);
 type Read<'a> = &'a dyn Fn(usize, usize) -> Option<Vec<u8>>;
@@ -99,6 +100,7 @@ fn fov_cave(scale: f64, orig: &[u8]) -> Vec<u8> {
 const SETVP: usize = 0x13CBCA0;
 const SETVP_CALLER: usize = 0x13CBB37;
 const GENERIC_INIT_RET: usize = 0x40421B0; // at [rsp+0xb0] on SetViewport entry
+const CAVE_END: usize = 0x5F40FF0; // end of the zero-filled .text tail
 const MENU_CAVE: usize = 0x5F40B00;
 // shortcut: the sidebar is recognised by wrapper fields +0x70/+0x74 (stable over three runs); if an update changes
 // them the submenus simply stay unscaled. A dead root is read from freed heap, which the game's pools keep mapped.
@@ -142,7 +144,7 @@ fn menu_cave(w: u32, h: u32, s: f64, state: usize) -> Vec<u8> {
     }
     c.extend(hex("56574883ec68e9")); // the replaced entry: push rsi; push rdi; sub rsp, 0x68
     c.extend(rel(SETVP + 6, MENU_CAVE + c.len() + 4));
-    assert!(c.len() <= DEVICE_SLOT - MENU_CAVE, "past the end of the .text page tail");
+    assert!(c.len() <= CAVE_END - MENU_CAVE, "past the end of the .text page tail");
     c
 }
 
@@ -423,18 +425,6 @@ fn loading_art() -> Vec<Patch> {
     ]
 }
 
-/// Lighting past 4096 render px (tiles.rs), only for a render that wide: the game's D3D12XboxCreateDevice thunk jumps
-/// through a slot holding the mod's function instead of its import.
-const DEVICE_THUNK: usize = 0x5F3FD80;
-const DEVICE_SLOT: usize = 0x5F40FF0; // zero-filled .text tail, after MENU_CAVE
-
-fn lighting(o: &Options, native: bool, hook: u64) -> Vec<Patch> {
-    let Some((rx, _)) = o.res else { return vec![] };
-    if (if native { rx } else { rx * 2 / 3 }) <= 4096 { return vec![] }
-    let jmp = |to: usize| [hex("ff25"), rel(to, DEVICE_THUNK + 6).to_vec()].concat();
-    vec![(DEVICE_SLOT, vec![0; 8], hook.to_le_bytes().to_vec()), (DEVICE_THUNK, jmp(tiles::CREATE_DEVICE_IAT), jmp(DEVICE_SLOT))]
-}
-
 /// Patches that only exist in memory: the menu cave lives in the zero-filled tail of the last .text page,
 /// which is not in the exe file, and points at a static of this dll. `hud_at`: RVA of HUD_MEM fresh bytes for
 /// the HUD stubs (None = no HUD scaling).
@@ -479,7 +469,7 @@ fn memory_only(o: &Options, hud_at: Option<usize>, pages_at: Option<usize>) -> V
         entry = Some(MENU_CAVE);
     }
     if let (Some(k), Some(at)) = (hud_k(o), hud_at) {
-        let (code, mut sites) = hud_stubs(rx, ry, k, at);
+        let (code, mut sites) = hud_stubs(rx, ry, k, at, plane_requested(o));
         p.push((at, vec![0; code.len()], code));
         p.append(&mut sites);
     }
@@ -561,12 +551,49 @@ impl Asm {
     }
 }
 
+// The UI plane and the map must change coordinate systems together. The
+// actual budget is only known after the patcher has installed the stubs.
+// Reserve one byte beside the existing HUD switch, initially zero.
+const PLANE_FLAG: usize = 0x29;
+static PLANE: std::sync::OnceLock<&'static std::sync::atomic::AtomicU8> = std::sync::OnceLock::new();
+
+fn plane_supported(o: &Options) -> bool {
+    o.hosted && o.hud_scale.is_none()
+        && matches!((o.res, ui_size(o)),
+            (Some((2560, 1080)), Some((5120, 2160))) | (Some((3440, 1440)), Some((5160, 2160))))
+}
+
+fn plane_requested(o: &Options) -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    plane_supported(o) && *ASKED.get_or_init(|| {
+        std::env::var("LARP_UW_MAP").is_ok_and(|v| v.trim().eq_ignore_ascii_case("plane"))
+    })
+}
+
+/// Called once after the host has budgeted both back-buffer sets.
+/// No flag means the opt-in, scale or installed HUD hooks did not match.
+pub fn enable_ui_plane() -> bool {
+    let Some(flag) = PLANE.get() else { return false };
+    flag.store(1, std::sync::atomic::Ordering::Release);
+    true
+}
+
+impl Asm {
+    fn keep_ui_size(&mut self, plane: bool, target: &'static str) -> &mut Self {
+        if plane {
+            let flag = self.at + PLANE_FLAG;
+            self.cmp_b(flag, 1).j("0f84", target);
+        }
+        self.cmp_b(SETTINGS_APPLY, 0x41).j("0f84", target)
+    }
+}
+
 /// The HUD stub page at RVA `at`: (its bytes, the jumps into it). Page layout: 8 thread ids (threads inside a
 /// hud/minimap update), the scaled UI size (+0x20), the switch byte (+0x28, 0 unless changed live with
 /// notes/tools/vp.py), then code. Switch 0: every read of the UI size returns the scaled size; the game then sizes
 /// every movie's render target and viewport for it and draws it back over the screen. 1: everything native.
 /// 2: like 0, but only threads inside a hud/minimap update.
-fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
+fn hud_stubs(w: u32, h: u32, k: f64, at: usize, plane: bool) -> (Vec<u8>, Vec<Patch>) {
     let (tids, gs, off) = (at, at + 0x20, at + 0x28);
     let r = |v: f64| v.round() as u32;
     let mut a = Asm { at, c: vec![0; 0x20], labels: vec![], fix: vec![] };
@@ -584,7 +611,7 @@ fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
     let pair = |x: u32, y: u32| (x as f32).to_bits() as u64 | ((y as f32).to_bits() as u64) << 32;
     a.l("upd").b("4c8b91a0000000").b("49bb").c.extend(pair(w, h).to_le_bytes());
     a.cmp0(SERIES_S_UI).j("0f84", "upd_chk")
-        .cmp_b(SETTINGS_APPLY, 0x41).j("0f84", "upd_hash")
+        .keep_ui_size(plane, "upd_hash")
         .b("49bb").c.extend(pair(3840, 2160).to_le_bytes());
     a.l("upd_chk").b("4d39da").j("0f85", "upd_hash") // mov r10, [rcx+0xa0]; cmp r10, r11; jne
         .b("4c8b91c0000000").b("4d85d2").j("0f84", "upd_hash").b("49bb").c.extend((sw as u64 | (sh as u64) << 32).to_le_bytes());
@@ -634,7 +661,7 @@ fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
         j.resize(n, 0x90);
         p.push((site, ins, j));
     }
-    pause_map(&mut a, &mut p, (w, h), (r(w as f64 * k), r(h as f64 * k)));
+    pause_map(&mut a, &mut p, (w, h), (r(w as f64 * k), r(h as f64 * k)), plane);
     p.extend(HUD_DEPTH.map(|(at, old)| (at, hex(old), vec![0x90; 6])));
     a.resolve();
     assert!(a.c.len() <= HUD_MEM);
@@ -690,7 +717,7 @@ const MAP_CAM_SIZE: [(usize, &str, &str); 5] = [
     (0x22C76D2, "488b80449a0100", "488b8000ac0100"),     // visible area 0x22c76a0: unprojects (0, 0) and (w, h)
 ];
 
-fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32, u32)) {
+fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32, u32), plane: bool) {
     let pair = |x: u32, y: u32| (x as f32).to_bits() as u64 | ((y as f32).to_bits() as u64) << 32;
     let mut hook = |a: &mut Asm, (site, bytes): (usize, &str)| {
         let mut j = vec![0xe9];
@@ -710,7 +737,7 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
         a.b("4839c8").j("0f85", done) // cmp rax, rcx; jne done
             .cmp0(SERIES_S_UI).j("0f85", sx)
             .b("48b8").c.extend(pair(w, h).to_le_bytes());
-        a.j("e9", set).l(sx).cmp_b(SETTINGS_APPLY, 0x41).j("0f84", done)
+        a.j("e9", set).l(sx).keep_ui_size(plane, done)
             .b("48b8").c.extend(pair(3840, 2160).to_le_bytes());
         a.l(set).b(if x == 0 { "c4e3f922c000" } else { "c4e3c922f000" }).l(done).b("59589d").b("e9").to(site.0 + site.1.len() / 2);
     }
@@ -723,7 +750,7 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
     // Camera px = stage px + offset, times (w/sw, h/sh) on Series X; on Series S keep UI px unless CNF forced 3840x2160.
     a.b("c5fb1006").j("c5f85905", "map_s").j("c5f85805", "map_o").b("9c").cmp0(SERIES_S_UI).j("0f85", "draw_s")
         .j("c5f85905", "map_f").j("e9", "draw_done")
-        .l("draw_s").cmp_b(SETTINGS_APPLY, 0x41).j("0f84", "draw_done").j("c5f85905", "map_fs")
+        .l("draw_s").keep_ui_size(plane, "draw_done").j("c5f85905", "map_fs")
         .l("draw_done").b("9d").b("488d542440c5f82902").b("e9").to(CURSOR_DRAW.0 + 13);
     const READ_S: [(&str, &str); 5] = [
         ("rd_s0", "rd_d0"), ("rd_s1", "rd_d1"), ("rd_s2", "rd_d2"), ("rd_s3", "rd_d3"), ("rd_s4", "rd_d4"),
@@ -735,7 +762,7 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
             let mul = if x == 0 { "c5f85905" } else { "c5c85935" };
             a.b("9c").cmp0(SERIES_S_UI).j("0f85", READ_S[i].0)
                 .j(mul, "map_f").j("e9", READ_S[i].1)
-                .l(READ_S[i].0).cmp_b(SETTINGS_APPLY, 0x41).j("0f84", READ_S[i].1).j(mul, "map_fs")
+                .l(READ_S[i].0).keep_ui_size(plane, READ_S[i].1).j(mul, "map_fs")
                 .l(READ_S[i].1).b("9d");
         }
         a.b("e9").to(site + 8);
@@ -749,7 +776,7 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
     a.b("4d39da").j("0f85", "mw_done") // cmp r10, r11; jne done
         .b("48ba").c.extend(pair(w, h).to_le_bytes());
     a.cmp0(SERIES_S_UI).j("0f84", "mw_set")
-        .cmp_b(SETTINGS_APPLY, 0x41).j("0f84", "mw_done")
+        .keep_ui_size(plane, "mw_done")
         .b("48ba").c.extend(pair(3840, 2160).to_le_bytes());
     a.l("mw_set");
     for (off, next) in [("28990100", "mw_n1"), ("80990100", "mw_done")] {
@@ -1052,6 +1079,7 @@ pub fn restore_exe() {
 unsafe extern "system" {
     fn VirtualQuery(a: *const c_void, i: *mut Mbi, n: usize) -> usize;
     fn ReadProcessMemory(p: *mut c_void, a: *const c_void, b: *mut c_void, n: usize, read: *mut usize) -> i32;
+    fn WriteProcessMemory(p: *mut c_void, a: *mut c_void, b: *const c_void, n: usize, written: *mut usize) -> i32;
 }
 /// Copies n bytes, or None if any page is unreadable. Unlike a plain read it cannot fault: the host
 /// (Dar***) maps and reprotects memory on other threads, so a page checked readable can be gone a moment later.
@@ -1060,6 +1088,63 @@ fn peek(addr: usize, n: usize) -> Option<Vec<u8>> {
     let mut got = 0usize;
     let ok = unsafe { ReadProcessMemory(-1isize as *mut c_void, addr as *const c_void, v.as_mut_ptr().cast(), n, &mut got) };
     (ok != 0 && got == n).then_some(v)
+}
+
+/// MEMORY_BASIC_INFORMATION.Type of a module the Windows loader mapped.
+const MEM_IMAGE: u32 = 0x100_0000;
+/// For this long after its start the patcher takes only a module the Windows loader mapped for the game.
+/// VODKA loads the prepared image that way, and meanwhile holds copies of the image file in plain memory
+/// (read to prepare it, and to compare with the file on disk), which carry the same header and the same
+/// code. A copy is freed while its bytes are still being written (the crash [`poke`] names), and patching
+/// one leaves the game itself as it was. Later any committed memory counts again, as before.
+const IMAGE_ONLY_SECS: u64 = 30;
+
+/// Whether `base` is where a module of the Windows loader's list begins. A mapping of the image that is
+/// not in the list is not the game: one was seen for a few milliseconds at another address while the
+/// image was being loaded (1 start in 10), gone before the first patch was written.
+fn listed_module(base: usize) -> bool {
+    let mut module = std::ptr::null_mut();
+    // FROM_ADDRESS | UNCHANGED_REFCOUNT
+    unsafe { GetModuleHandleExW(0x4 | 0x2, base as *const c_void, &mut module) != 0 && module as usize == base }
+}
+
+/// Whether the page at `addr` is committed memory.
+fn committed(addr: usize) -> bool {
+    let mut m = Mbi { base: 0, alloc: 0, ap: 0, _p1: 0, size: 0, state: 0, protect: 0, ty: 0, _p2: 0 };
+    let got = unsafe { VirtualQuery(addr as *const c_void, &mut m, size_of::<Mbi>()) };
+    got != 0 && m.state == 0x1000
+}
+
+/// How often [`poke`] tries one patch, a millisecond apart.
+const POKE_TRIES: u32 = 2000;
+
+/// Writes a patch into the mapped image and reads it back; false if its bytes are not there after
+/// [`POKE_TRIES`] tries. Like [`peek`] it cannot fault. The host's loader patches the same code on its own
+/// thread at the same time: it makes a whole code section writable, patches it and puts the old protection
+/// back, so a page made writable here can be read-only again before the bytes are copied. A plain copy
+/// crashed there (0xc0000005 writing, a second after the start), as it did when the memory was a copy of
+/// the image that had been freed meanwhile ([`IMAGE_ONLY_SECS`]).
+fn poke(to: usize, new: &[u8]) -> bool {
+    poke_tries(to, new, POKE_TRIES)
+}
+
+fn poke_tries(to: usize, new: &[u8], tries: u32) -> bool {
+    for _ in 0..tries {
+        let (mut old, mut put) = (0u32, 0usize);
+        // The page is left writable: to put its old protection back here is the same race the other way
+        // round. It takes the page from under the loader between its own change of protection and its
+        // write (0xc0000005 on the main thread writing the image, two seconds after the start).
+        let wrote = unsafe {
+            VirtualProtect(to as *mut c_void, new.len(), 0x40, &mut old);
+            WriteProcessMemory(-1isize as *mut c_void, to as *mut c_void, new.as_ptr().cast(), new.len(), &mut put) != 0
+                && put == new.len()
+        };
+        if wrote && peek(to, new.len()).as_deref() == Some(new) { return true }
+        // Freed or unmapped: no later try can find it.
+        if !committed(to) { return false }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    false
 }
 
 /// VODKA: whether the patcher's writes may still land, for a host that has to size memory from the outcome
@@ -1089,9 +1174,20 @@ impl Gate {
             .is_ok()
     }
 
+    /// The patcher, when what it began to write to was not the game after all (the memory went away or
+    /// stayed protected): open again, so that it can go on looking and a host that settles is not held.
+    pub(crate) fn reopen(&self) {
+        self.0.store(Self::OPEN, std::sync::atomic::Ordering::Release);
+    }
+
     /// The patcher, after its last write.
     pub(crate) fn finish(&self) {
         self.0.store(Self::IN, std::sync::atomic::Ordering::Release);
+    }
+
+    // The writer gave up before changing a byte. Wake any waiting host.
+    fn cancel(&self) {
+        self.0.store(Self::CLOSED, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn closed(&self) -> bool {
@@ -1120,9 +1216,152 @@ impl Gate {
 /// The gate of this process's patcher.
 pub(crate) static GATE: Gate = Gate::new();
 
+// The native host has verified the original file hash and kept its image
+// size. Never scan other modules or let ini overrides relax this check.
+fn native_build(original: (u32, u32), mapped: (u32, u32)) -> bool {
+    mapped.0 == original.0 && mapped.1 > original.1 && BUILDS.iter().any(|b| (b.0, b.1) == original)
+}
+
+pub(super) fn native_image(o: &Options, original: (u32, u32)) -> bool {
+    let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+    patch_native_at(base, o, original)
+}
+
+fn patch_native_at(base: usize, o: &Options, original: (u32, u32)) -> bool {
+    let read = |at: usize, n| peek(base.wrapping_add(at), n);
+    if !image_id(&read).is_some_and(|id| native_build(original, id)) {
+        eprintln!("uw: unexpected native image, leaving the title unchanged");
+        return false;
+    }
+    // Native replaces the page allocator and owns the heap and buffer
+    // sites. A second allocator or pool patch would invalidate those hooks.
+    if !o.hosted || !host_covers(o) {
+        eprintln!("uw: options exceed native render pool support, leaving the title unchanged");
+        return false;
+    }
+    let mut list = match patch_list(o, &read) {
+        Ok(list) => list,
+        Err(bad) => {
+            eprintln!("uw: native code differs at {}, no patches made", offsets(&bad));
+            return false;
+        }
+    };
+    let hud = if hud_k(o).is_some() {
+        let Some(addr) = alloc_near(base, &read, HUD_MEM) else {
+            eprintln!("uw: no space for the native HUD, no patches made");
+            return false;
+        };
+        Some(addr.wrapping_sub(base))
+    } else {
+        None
+    };
+    let extra = memory_only(o, hud, None);
+    let bad = differing(&extra, &read);
+    if !bad.is_empty() {
+        eprintln!("uw: native UI code differs at {}, no patches made", offsets(&bad));
+        return false;
+    }
+    list.extend(extra);
+    write_patches(base, &list, hud.filter(|_| plane_requested(o)))
+}
+
+// Windows x64 uses 4 KiB pages. A single edit can straddle two pages
+// with different permissions, and several edits may share a page.
+const PAGE: usize = 4096;
+
+fn pages(base: usize, list: &[Patch]) -> Vec<usize> {
+    let mut pages = Vec::new();
+    for (at, _, new) in list {
+        if new.is_empty() {
+            continue;
+        }
+        let first = base.wrapping_add(*at);
+        let last = first + (new.len() - 1);
+        pages.extend(((first & !(PAGE - 1))..=last).step_by(PAGE));
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    pages
+}
+
+/// Ok(false) means no bytes changed. A restoration or cache failure
+/// cannot safely fall back to running with the stock settings.
+fn with_write_access(
+    pages: &[usize],
+    mut protect: impl FnMut(usize, u32) -> Option<u32>,
+    write: impl FnOnce() -> bool,
+) -> Result<bool, &'static str> {
+    let mut original = Vec::with_capacity(pages.len());
+    for &page in pages {
+        let Some(old) = protect(page, 0x40) else { break };
+        original.push((page, old));
+    }
+    let ready = original.len() == pages.len();
+    let flushed = !ready || write();
+    let mut restored = true;
+    for (page, old) in original.into_iter().rev() {
+        if protect(page, old).is_none() && protect(page, old).is_none() {
+            restored = false;
+        }
+    }
+    if !restored {
+        return Err("could not restore the original page permissions");
+    }
+    if !flushed {
+        return Err("could not flush the instruction cache");
+    }
+    Ok(ready)
+}
+
+fn write_patches(base: usize, list: &[Patch], plane: Option<usize>) -> bool {
+    let pages = pages(base, list);
+    if !GATE.begin() {
+        eprintln!("uw: the host went on without the patches; none made");
+        return false;
+    }
+    let protect = |page, permissions| {
+        let mut old = 0;
+        // SAFETY: these are whole pages covering only previously validated sites.
+        let ok = unsafe { VirtualProtect(page as *mut c_void, PAGE, permissions, &mut old) };
+        (ok != 0).then_some(old)
+    };
+    let result = with_write_access(&pages, protect, || {
+        for (at, _, new) in list {
+            let to = base.wrapping_add(*at);
+            // SAFETY: every destination page is writable and the input lives in a separate vector.
+            unsafe { std::ptr::copy_nonoverlapping(new.as_ptr(), to as *mut u8, new.len()) };
+        }
+        // SAFETY: the current process and its entire instruction cache.
+        unsafe { FlushInstructionCache(GetCurrentProcess(), std::ptr::null(), 0) != 0 }
+    });
+    match result {
+        Ok(true) => {}
+        Ok(false) => {
+            GATE.cancel();
+            eprintln!("uw: could not make all required pages writable, no patches made");
+            return false;
+        }
+        Err(reason) => {
+            // Returning would allow startup with unsafe permissions or an incoherent image.
+            eprintln!("uw: {reason}, stopping before the game starts");
+            std::process::abort();
+        }
+    }
+    if let Some(at) = plane {
+        // SAFETY: alloc_near owns this writable page for the process
+        // lifetime. The patch list just initialized its header.
+        // Only the generated byte comparisons read this flag.
+        let ptr = (base.wrapping_add(at) + PLANE_FLAG) as *mut u8;
+        let _ = PLANE.set(unsafe { std::sync::atomic::AtomicU8::from_ptr(ptr) });
+    }
+    GATE.finish();
+    eprintln!("uw: patched the game in memory at {base:#x} ({} patches)", list.len());
+    true
+}
+
 pub fn memory_patcher(o: Options) {
     let start = std::time::Instant::now();
-    // VODKA: built into vodka.exe, whose own image is large enough to look like a candidate; skip it.
+    // VODKA: built into vodka-continued.exe, whose own image is large enough to look like a candidate; skip it.
     let own = unsafe { crate::sys::GetModuleHandleW(std::ptr::null()) } as usize;
     let (mut hud_mem, mut hud_tried): (Option<(usize, usize)>, bool) = (None, false); // (image base, stub page)
     let (mut pages_mem, mut pages_tried): (Option<(usize, usize)>, bool) = (None, false); // (image base, page array)
@@ -1138,7 +1377,8 @@ pub fn memory_patcher(o: Options) {
         let mut m = Mbi { base: 0, alloc: 0, ap: 0, _p1: 0, size: 0, state: 0, protect: 0, ty: 0, _p2: 0 };
         while addr < 0x7fff_ffff_0000 && unsafe { VirtualQuery(addr as *const c_void, &mut m, size_of::<Mbi>()) } != 0 {
             // peek(), not a raw read: a plain read here crashed (0xc0000005) on Dar***.
-            if m.state == 0x1000 && m.base == m.alloc && m.base != own && m.size >= 0x1000 && peek(m.base, 2).is_some_and(|b| b == b"MZ") {
+            let kind_ok = m.ty == MEM_IMAGE || start.elapsed() >= std::time::Duration::from_secs(IMAGE_ONLY_SECS);
+            if kind_ok && m.state == 0x1000 && m.base == m.alloc && m.base != own && m.size >= 0x1000 && peek(m.base, 2).is_some_and(|b| b == b"MZ") {
                 let base = m.base;
                 let read = |rva: usize, n: usize| -> Option<Vec<u8>> { peek(base.wrapping_add(rva), n) };
                 let Some(id) = image_id(&read).filter(|id| id.1 >= GAME_MIN_SIZE) else { addr = m.base + m.size.max(0x1000); continue };
@@ -1151,6 +1391,11 @@ pub fn memory_patcher(o: Options) {
                     }
                 };
                 if !ok { addr = m.base + m.size.max(0x1000); continue }
+                // Not kept in `seen`: the game's module is mapped a moment before it is listed.
+                if start.elapsed() < std::time::Duration::from_secs(IMAGE_ONLY_SECS) && !listed_module(base) {
+                    addr = m.base + m.size.max(0x1000);
+                    continue;
+                }
                 if !hud_tried && hud_k(&o).is_some() && read(SETVP, 6) == Some(hex("56574883ec68")) {
                     hud_tried = true;
                     hud_mem = alloc_near(base, &read, HUD_MEM).map(|m| (base, m));
@@ -1165,11 +1410,9 @@ pub fn memory_patcher(o: Options) {
                     if pages_mem.is_none() { eprintln!("uw: no memory near the game for the page pool"); }
                 }
                 let pages_at = pages_mem.filter(|h| h.0 == base).map(|h| h.1.wrapping_sub(base));
-                // native: disable_upscaling, or the game's render scale is 1.0 already (a fork's VICTORY_RENDER_SCALE=1)
-                let native = o.disable_upscaling != DisableUpscaling::Off || full_render_scale(&read).is_some_and(|p| p.is_empty());
-                let mut extra = memory_only(&o, hud_at, pages_at);
-                extra.extend(lighting(&o, native, tiles::create_device as *const () as u64));
+                let extra = memory_only(&o, hud_at, pages_at);
                 let extra_bad = differing(&extra, &read);
+                let plane = hud_at.filter(|_| extra_bad.is_empty() && plane_requested(&o));
                 let list = patch_list(&o, &read).map(|mut l| {
                     if extra_bad.is_empty() { l.extend(extra) } else { eprintln!("uw: game code differs at {}; HUD scale, menu and page pool patches left out", offsets(&extra_bad)) }
                     l
@@ -1184,14 +1427,31 @@ pub fn memory_patcher(o: Options) {
                         eprintln!("uw: the host went on without the patches; none made");
                         return;
                     }
-                    tiles::GAME.store(base, std::sync::atomic::Ordering::Relaxed);
-                    for (at, _, new) in &list {
-                        let (to, mut old) = (base.wrapping_add(*at), 0u32);
-                        unsafe {
-                            VirtualProtect(to as *mut c_void, new.len(), 0x40, &mut old);
-                            std::ptr::copy_nonoverlapping(new.as_ptr(), to as *mut u8, new.len());
-                            VirtualProtect(to as *mut c_void, new.len(), old, &mut old);
-                        }
+                    if let Some((at, _, _)) = list.iter().find(|(at, _, new)| !poke(base.wrapping_add(*at), new)) {
+                        // Not the game after all, or not now: nothing is claimed, and the search goes on.
+                        let gone = !committed(base);
+                        GATE.reopen();
+                        eprintln!(
+                            "uw: could not write the patch at {at:#x} of the image at {base:#x} ({}; type {:#x}, {} bytes, listed {}); looking again",
+                            if gone { "its memory went away" } else { "its page stayed protected" },
+                            m.ty,
+                            m.size,
+                            listed_module(base)
+                        );
+                        // What was set up next to that image is not next to the game.
+                        if hud_mem.is_none_or(|h| h.0 == base) { (hud_mem, hud_tried) = (None, false) }
+                        if pages_mem.is_none_or(|h| h.0 == base) { (pages_mem, pages_tried) = (None, false) }
+                        // Memory that is still there and cannot be written is not asked again.
+                        if !gone && let Some(s) = seen.iter_mut().find(|s| s.0 == base && s.1 == id) { s.2 = false }
+                        addr = m.base + m.size.max(0x1000);
+                        continue;
+                    }
+                    if let Some(at) = plane {
+                        // SAFETY: alloc_near owns this writable page for the process
+                        // lifetime. The patch list just initialized its header.
+                        // Only the generated byte comparisons read this flag.
+                        let ptr = (base.wrapping_add(at) + PLANE_FLAG) as *mut u8;
+                        let _ = PLANE.set(unsafe { std::sync::atomic::AtomicU8::from_ptr(ptr) });
                     }
                     GATE.finish();
                     eprintln!("uw: patched the game in memory at {base:#x} ({} patches)", list.len());
@@ -1213,6 +1473,89 @@ pub fn memory_patcher(o: Options) {
 #[cfg(test)]
 mod tests {
     use super::Gate;
+
+    #[test]
+    fn access_failure_restores_pages_without_partial_writes() {
+        let pages = super::pages(0, &[
+            (super::PAGE - 1, vec![], vec![0; 2]),
+            (1, vec![], vec![0]),
+            (2 * super::PAGE, vec![], vec![0]),
+        ]);
+        assert_eq!(pages, [0, super::PAGE, 2 * super::PAGE]);
+        let mut changes = vec![];
+        let result = super::with_write_access(&pages, |at, protection| {
+            changes.push((at, protection));
+            (at < 2 * super::PAGE).then_some(if at == 0 { 2 } else { 32 })
+        }, || panic!("access failed"));
+        assert_eq!(result, Ok(false));
+        assert_eq!(&changes[3..], &[(super::PAGE, 32), (0, 2)]);
+        let gate = super::Gate::new();
+        assert!(gate.begin());
+        gate.cancel();
+        assert!(gate.closed() && !gate.settle() && !gate.begin());
+    }
+
+    #[test]
+    fn restore_and_flush_failures_cannot_claim_a_clean_fallback() {
+        let mut restored = Vec::new();
+        let result = super::with_write_access(&[0, super::PAGE], |at, mode| {
+            if mode == 0x40 {
+                return Some(32);
+            }
+            restored.push(at);
+            (at == 0).then_some(0x40)
+        }, || true);
+        assert!(result.is_err());
+        assert_eq!(restored, [super::PAGE, super::PAGE, 0]);
+        assert!(super::with_write_access(&[0], |_, _| Some(32), || false).is_err());
+    }
+
+    #[test]
+    fn only_the_supported_original_with_the_native_sections_qualifies() {
+        let (stamp, size, _) = super::BUILDS[0];
+        let original = (stamp, size);
+        let mapped = (stamp, size + 0x2000);
+        assert!(super::native_build(original, mapped));
+        assert!(!super::native_build(original, original));
+        assert!(!super::native_build((stamp, size - 1), mapped));
+        assert!(!super::native_build(original, (stamp + 1, mapped.1)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_image_requires_matching_sites_before_publishing_the_output() {
+        use super::*;
+        // A synthetic mapped image with only the header and expected sites.
+        // Nothing in this allocation is executed.
+        let (stamp, size, _) = BUILDS[0];
+        let mapped = size + 0x2000;
+        let mut image = vec![0u8; mapped as usize];
+        image[0x3c] = 0x80;
+        image[0x80..0x84].copy_from_slice(b"PE\0\0");
+        image[0x88..0x8c].copy_from_slice(&stamp.to_le_bytes());
+        image[0xd0..0xd4].copy_from_slice(&mapped.to_le_bytes());
+        let res = (3440, 1440);
+        let o = Options { hosted: true, res: Some(res), ..Default::default() };
+        let ui = ui_size(&o).unwrap();
+        let stock = resolution(res, ui, None, true, &|_, n| Some(vec![0; n])).unwrap();
+        let extras = memory_only(&o, Some(mapped as usize), None);
+        for (at, old, _) in stock.iter().chain(&extras) {
+            if *at < image.len() {
+                image[*at..*at + old.len()].copy_from_slice(old);
+            }
+        }
+        let base = image.as_mut_ptr() as usize;
+        let slot = PRESET_TABLE + 4 * 16;
+        image[HOOK] ^= 1;
+        assert!(!patch_native_at(base, &o, (stamp, size)));
+        assert_eq!(&image[slot..slot + 8], &[0; 8]);
+        image[HOOK] ^= 1;
+        assert!(patch_native_at(base, &o, (stamp, size)));
+        assert!(crate::settle());
+        assert_eq!(&image[slot..slot + 4], &res.0.to_le_bytes());
+        assert_eq!(&image[slot + 4..slot + 8], &res.1.to_le_bytes());
+        assert_eq!(&image[0x247ad45..0x247ad45 + 10], &[0; 10], "native owns the budget");
+    }
 
     #[test]
     fn the_gate_answers_what_went_in_and_stops_late_patches() {
@@ -1302,7 +1645,7 @@ mod tests {
         };
         for block in [base - 0x10000, base - 0x4000 * 0x10000, base + super::BUILDS[0].1 as usize + 0x3000] {
             let at = block.wrapping_sub(base);
-            let (code, sites) = super::hud_stubs(w, h, k, at);
+            let (code, sites) = super::hud_stubs(w, h, k, at, false);
             let mut stubs = 0;
             for (site, old, new) in sites.iter().filter(|s| super::HUD_SITES.iter().any(|h| h.0 == s.0)) {
                 let stub = dest(*site, new, 1);
@@ -1386,14 +1729,6 @@ mod tests {
     }
 
     #[test]
-    fn lighting_is_only_hooked_past_4096_render_px() {
-        let n = |w, native| super::lighting(&crate::options::Options { res: Some((w, 1440)), ..Default::default() }, native, 1).len();
-        assert_eq!((n(4096, true), n(4097, true), n(5120, false), n(6144, false), n(7680, false)), (0, 2, 0, 0, 2));
-        let p = super::lighting(&crate::options::Options { res: Some((5120, 1440)), ..Default::default() }, true, 1);
-        assert_eq!(p[1].1, super::hex("ff25923e8500"), "the thunk as the game has it");
-    }
-
-    #[test]
     fn fit_cave_hooks_the_design_getter() {
         let c = super::fit_cave();
         // ends in jmp to the getter the replaced call went to, and the replaced bytes are the game's
@@ -1416,9 +1751,51 @@ mod tests {
     }
 
     #[test]
+    fn only_hosted_default_scale_outputs_with_verified_ui_budgets_allow_the_plane() {
+        let mut options = super::Options { hosted: true, ..Default::default() };
+        for res in [(2560, 1080), (3440, 1440)] {
+            options.res = Some(res);
+            assert!(super::plane_supported(&options));
+            options.hud_scale = Some(0.8);
+            assert!(!super::plane_supported(&options));
+            options.hud_scale = None;
+            options.hosted = false;
+            assert!(!super::plane_supported(&options));
+            options.hosted = true;
+        }
+        for res in [(1920, 1080), (3840, 2160), (5120, 1440)] {
+            options.res = Some(res);
+            assert!(!super::plane_supported(&options));
+        }
+    }
+
+    #[test]
+    fn map_and_cursor_keep_the_stock_fallback_until_the_budget_is_approved() {
+        let at = 0xB100000usize;
+        let checks = |code: &[u8], addr: usize, value: u8| {
+            code.windows(7).enumerate().filter(|(i, b)| {
+                b.starts_with(&[0x80, 0x3d]) && b[6] == value
+                    && (at + *i + 7).wrapping_add_signed(i32::from_le_bytes(b[2..6].try_into().unwrap()) as isize) == addr
+            }).count()
+        };
+        for (w, h, k) in [(3440, 1440, 1.5), (2560, 1080, 2.0)] {
+            let (stock, old) = super::hud_stubs(w, h, k, at, false);
+            let (plane, sites) = super::hud_stubs(w, h, k, at, true);
+            assert_eq!(plane[super::PLANE_FLAG], 0);
+            assert_eq!(sites.len(), old.len());
+            assert!(sites.iter().zip(&old).all(|(a, b)| a.0 == b.0 && a.1 == b.1 && a.2.len() == b.2.len()));
+            // HUD update, camera, overlays, cursor draw, four reads and map window.
+            assert_eq!(checks(&stock, at + super::PLANE_FLAG, 1), 0);
+            assert_eq!(checks(&plane, at + super::PLANE_FLAG, 1), 9);
+            assert_eq!(checks(&stock, super::SETTINGS_APPLY, 0x41), 9);
+            assert_eq!(checks(&plane, super::SETTINGS_APPLY, 0x41), 9);
+        }
+    }
+
+    #[test]
     fn hud_stubs_dump() {
         let at = 0xB100000;
-        let (c, p) = super::hud_stubs(3440, 1440, 1.5, at);
+        let (c, p) = super::hud_stubs(3440, 1440, 1.5, at, false);
         assert_eq!(p.len(), 78 + super::MAP_CAM_SIZE.len() + super::HUD_DEPTH.len());
         assert_eq!(&c[0x20..0x28], &[0x28, 0x14, 0, 0, 0x70, 0x08, 0, 0]); // 5160 x 2160
         let cam = |a: &usize| super::MAP_CAM_SIZE.iter().any(|m| m.0 == *a) || super::HUD_DEPTH.iter().any(|d| d.0 == *a); // in-place edits, not hooks
@@ -1561,3 +1938,57 @@ mod pool_tests {
     }
 }
 
+#[cfg(all(test, windows))]
+mod poke_tests {
+    use super::*;
+
+    /// The crash this guards: another thread keeps putting the page back to read and execute
+    /// while the patches are written (the host's loader does that to a whole code section).
+    #[test]
+    fn poke_lands_while_another_thread_reprotects_the_page() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let page = unsafe { VirtualAlloc(std::ptr::null_mut(), 4096, 0x3000, 0x20) } as usize;
+        assert_ne!(page, 0);
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let other = std::thread::spawn(move || {
+            let mut old = 0u32;
+            while !STOP.load(Ordering::Relaxed) {
+                unsafe {
+                    VirtualProtect(page as *mut c_void, 4096, 0x40, &mut old);
+                    VirtualProtect(page as *mut c_void, 4096, 0x20, &mut old);
+                }
+            }
+        });
+        for i in 0..2_000usize {
+            let at = page + (i * 7) % 4080;
+            let new = [(i % 251) as u8 + 1; 16];
+            assert!(poke(at, &new), "write {i} did not land");
+            assert_eq!(peek(at, 16).as_deref(), Some(&new[..]));
+        }
+        STOP.store(true, Ordering::Relaxed);
+        other.join().unwrap();
+    }
+
+    #[test]
+    fn poke_reports_a_page_that_is_gone() {
+        // Nothing is mapped in the first 64 KiB.
+        assert!(!poke_tries(0x1000, &[1, 2, 3, 4], 3));
+    }
+}
+
+#[cfg(test)]
+mod gate_reopen_tests {
+    use super::Gate;
+
+    #[test]
+    fn a_reopened_gate_can_be_begun_again_or_settled_without_the_patches() {
+        let gate = Gate::new();
+        assert!(gate.begin());
+        gate.reopen();
+        assert!(gate.begin());
+        gate.reopen();
+        assert!(!gate.settle());
+        assert!(gate.closed());
+        assert!(!gate.begin());
+    }
+}

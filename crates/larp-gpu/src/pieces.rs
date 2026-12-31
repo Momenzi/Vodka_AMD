@@ -71,10 +71,14 @@
 //!   for. A released piece's space, and an own buffer's slots, are free
 //!   again once the host submissions started before the release have
 //!   finished. The title releases memory and waits for no GPU work, and
-//!   nothing of its ties a release to the lists that name the buffer:
-//!   a list it recorded before a release and sends after the rest reads
-//!   what the space holds by then, as the console's card reads memory the
-//!   title has freed.
+//!   nothing of its ties a release to the lists that name the buffer.
+//!   Where freed memory is held (`crate::vendor::hold_freed`, AMD
+//!   cards) the space first waits for every list live at the release to
+//!   end (`crate::descriptor::stage::after_live_lists`), and then for the
+//!   submissions started by that end: a list recorded before the release
+//!   and sent after it still finds the piece's bytes, on mapped memory.
+//!   Elsewhere such a list reads what the space holds by then, as the
+//!   console's card reads memory the title has freed.
 //! - **Several buffer objects over the same bytes.** The title makes more
 //!   than one buffer object over one range, or over a part of another's (a
 //!   geometry's vertex buffer and its meshlet descriptors' buffers; the
@@ -111,9 +115,10 @@
 //! title's premises the design rests on.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
+use smallvec::SmallVec;
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::shadow::Shadow;
@@ -267,6 +272,9 @@ fn kind_of(vtable: usize) -> Kind {
 struct Piece {
     /// Which making this is (an older upload still preparing cannot publish).
     id: u64,
+    /// A compute alias may name this piece only after its first upload
+    /// is queued. The object index is needed earlier for retirement.
+    ready: bool,
     /// The slot of its buffer, its offset there and its bytes (on 256).
     slot: u32,
     offset: u64,
@@ -291,6 +299,13 @@ struct Piece {
 }
 
 impl Piece {
+    fn queued(&mut self, refill: Option<u64>) {
+        // A refill can start at zero while the first upload is still in flight.
+        if refill.is_none() {
+            self.ready = true;
+        }
+    }
+
     fn meets(&self, a: usize, b: usize) -> bool {
         self.system < b && a < self.system + self.used.max(1)
     }
@@ -370,7 +385,14 @@ impl Space {
     }
 }
 
-/// What waits for the submissions started at a release to finish.
+/// The end of the lists live at a release, as the entry that waits for them
+/// sees it: [`LISTS_LIVE`] until they have all ended, then the number of
+/// submissions started at that time.
+type ListsEnd = Arc<AtomicU64>;
+const LISTS_LIVE: u64 = u64::MAX;
+
+/// What waits for the submissions started at a release (or, held for lists,
+/// at their end) to finish.
 enum Rest {
     /// Units of a large buffer, with the chunks the piece held: a list
     /// started before the release may still read them.
@@ -398,7 +420,12 @@ struct State {
     by_system: HashMap<usize, Vec<u64>>,
     /// A buffer object's piece.
     by_object: HashMap<usize, u64>,
+    /// What waits for submissions, each with the number of the last one it
+    /// waits for.
     resting: VecDeque<(u64, Rest)>,
+    /// What waits for lists first, in the order of the releases; it goes on
+    /// to `resting` with the number its lists ended at.
+    held: VecDeque<(ListsEnd, Rest)>,
     upload: Option<Upload>,
     next_id: u64,
     large_made: u64,
@@ -414,6 +441,24 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 static PENDING: Mutex<PendingUploads> = Mutex::new(PendingUploads::new());
 /// Signalled when a submission or cancellation made room in PENDING.
 static DRAINED: Condvar = Condvar::new();
+/// The lists some entry of `State::held` waited for have ended since
+/// [`State::settle`] last looked, so the next settle drains them to `resting`.
+static LISTS_ENDED: AtomicBool = AtomicBool::new(false);
+
+/// The lists live at a release have ended: `end` is told the submissions
+/// started by now. Runs wherever the last of them ends, with any lock held
+/// there, so it takes none.
+///
+/// The order of locks: `STATE`, then those of `crate::descriptor::stage`
+/// (`left`, `changed` and the order of lists, taken by [`State::release`] and
+/// [`State::settle`]). Nothing that runs at a list's end may take `STATE`.
+fn lists_ended(end: &ListsEnd) {
+    // Release: pairs with the Acquire load in `settle`. The number first: a
+    // settle that takes the flag down before this finds the number, or the
+    // flag up again at its next look.
+    end.store(crate::host::submissions().0, Ordering::Release);
+    LISTS_ENDED.store(true, Ordering::Release);
+}
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -431,6 +476,9 @@ fn slot_address(slot: u32) -> u64 {
     RANGE[0].load(Relaxed) + u64::from(slot) * LARGE
 }
 
+// Piece address, generation, source, byte count and destination offset.
+type Refills = SmallVec<[(u64, u64, usize, usize, u64); 2]>;
+
 impl State {
     /// The piece holding `address`.
     fn at(&self, address: u64) -> Option<(&u64, &Piece)> {
@@ -439,6 +487,12 @@ impl State {
 
     fn current(&self, address: u64, id: u64) -> Option<&Piece> {
         self.pieces.get(&address).filter(|p| p.id == id)
+    }
+
+    fn alias(&self, object: usize) -> Option<(u64, &Piece)> {
+        let &address = self.by_object.get(&object)?;
+        let piece = self.pieces.get(&address)?;
+        piece.ready.then_some((address, piece))
     }
 
     /// Live pieces whose system range meets `[a, b)`, by address.
@@ -450,6 +504,38 @@ impl State {
         }
         found.sort_unstable();
         found.dedup();
+        found
+    }
+
+    /// Snapshot the uploads for a nonempty vertex fill before releasing the lock.
+    fn refills(&mut self, a: usize, b: usize) -> Refills {
+        let mut found = Refills::new();
+        if a >= b {
+            return found;
+        }
+        let first = a / REACH;
+        for part in first..=(b - 1) / REACH {
+            let Some(there) = self.by_system.get(&part) else { continue };
+            for &address in there {
+                let Some(p) = self.pieces.get_mut(&address) else { continue };
+                // A piece is indexed on every page it touches. Handle it
+                // only on the first page shared with the fill.
+                if !p.meets(a, b) || (part != first && p.system / REACH < part) {
+                    continue;
+                }
+                #[cfg(feature = "diagnostics")]
+                if p.bound {
+                    add(FILLED_BOUND, 1);
+                    p.bound = false;
+                }
+                let from = a.max(p.system);
+                let to = b.min(p.system + p.used);
+                if to > from {
+                    found.push((address, p.id, from, to - from, (from - p.system) as u64));
+                }
+            }
+        }
+        found.sort_unstable_by_key(|entry| entry.0);
         found
     }
 
@@ -474,6 +560,16 @@ impl State {
 
     /// What waited for submissions that have now finished is free again.
     fn settle(&mut self) {
+        // The flag down before the look: an end told during it raises it again.
+        if LISTS_ENDED.swap(false, Ordering::AcqRel) {
+            // From the front only: the ends come in the order of the
+            // releases, but for two threads that end lists at once, and then
+            // the one behind sets the flag as well.
+            while let Some(end) = self.held.front().map(|h| h.0.load(Ordering::Acquire)).filter(|&e| e != LISTS_LIVE) {
+                let Some((_, rest)) = self.held.pop_front() else { break };
+                self.resting.push_back((end, rest));
+            }
+        }
         let finished = crate::host::submissions().1;
         while self.resting.front().is_some_and(|r| r.0 <= finished) {
             let Some((_, rest)) = self.resting.pop_front() else { break };
@@ -628,8 +724,10 @@ impl State {
     }
 
     /// The piece at `address` is released: its space rests until the
-    /// submissions started now have finished, and the staged views' entries
-    /// of the views the title made of it end
+    /// submissions started now have finished (where freed memory is held,
+    /// `crate::vendor::hold_freed`: until every list live now has ended
+    /// and the submissions started by then have finished), and the staged
+    /// views' entries of the views the title made of it end
     /// (`crate::descriptor::stage::left`).
     fn release(&mut self, address: u64) {
         let Some(p) = self.pieces.remove(&address) else { return };
@@ -645,9 +743,17 @@ impl State {
         if self.by_object.get(&p.object) == Some(&address) {
             self.by_object.remove(&p.object);
         }
-        let started = crate::host::submissions().0;
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.space.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
+        if crate::vendor::hold_freed() {
+            // A list recorded and not submitted yet is in no submission
+            // counted here. (With no list live this is told at once.)
+            let end: ListsEnd = Arc::new(AtomicU64::new(LISTS_LIVE));
+            self.held.push_back((end.clone(), rest));
+            crate::descriptor::stage::after_live_lists(Box::new(move || lists_ended(&end)));
+            return;
+        }
+        let started = crate::host::submissions().0;
         self.resting.push_back((started, rest));
     }
 
@@ -894,8 +1000,8 @@ fn said_once(once: &'static std::sync::Once, text: &'static str) {
 /// replaced by the front end). Memory in the arena gets a piece: its
 /// address, which the object's +0x38 holds from now on, its bytes as they
 /// are now on their way up. None for memory outside the arena, and
-/// (counted) when the card or the range has no room: the buffer is then
-/// served from title memory as any other.
+/// (counted) when the card or the range has no room or the first upload
+/// fails: the buffer is then served from title memory as any other.
 pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) -> Option<u64> {
     if RANGE[1].load(Relaxed) == 0 {
         return None;
@@ -956,6 +1062,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             address,
             Piece {
                 id,
+                ready: len == 0,
                 slot,
                 offset,
                 len: plen,
@@ -976,14 +1083,31 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         s.by_object.insert(object, address);
         (address, id)
     };
+    let uploaded = go_up(address, id, system, len, None);
+    #[cfg(feature = "diagnostics")]
+    add(MADE_US, began.elapsed().as_micros() as u64);
+    let address = initial_address(&STATE, address, id, uploaded)?;
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
-    go_up(address, id, system, len, 0);
     add(MADE_BYTES, len as u64);
-    #[cfg(feature = "diagnostics")]
-    add(MADE_US, began.elapsed().as_micros() as u64);
     Some(address)
+}
+
+/// A failed first upload must not expose old buffer contents. Preparation
+/// ran without the table lock, so the address may already have a new owner.
+fn initial_address(table: &Mutex<Option<State>>, address: u64, id: u64, uploaded: bool) -> Option<u64> {
+    if uploaded {
+        return Some(address);
+    }
+    add(REFUSED, 1);
+    let mut g = table.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = g.as_mut()
+        && s.current(address, id).is_some()
+    {
+        s.release(address);
+    }
+    None
 }
 
 /// The piece made at `address` was not used after all (the title's
@@ -1015,19 +1139,20 @@ pub fn ended(object: usize, system: usize) {
     }
 }
 
-/// `len` bytes of the system copy at `system` go up to `at` bytes into the
-/// piece `id` at `address`. Only publish if the same piece is still live
-/// after preparing the upload.
-fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
+/// Send `len` bytes at `system` to piece `id` at `address`. Only a refill
+/// has an offset (possibly zero). Publish only if the piece is still live
+/// after preparing the upload. Returns false when nothing was queued for
+/// a nonempty range. A refill keeps its existing piece in that case.
+fn go_up(address: u64, id: u64, system: usize, len: usize, refill: Option<u64>) -> bool {
     if len == 0 {
-        return;
+        return true;
     }
     let mut reservation = reserve(&PENDING, &DRAINED, len as u64, || add(WAITS, 1));
     let upload = upload(len as u64);
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        return;
+        return false;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
@@ -1040,21 +1165,22 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     if !read {
         add(UNREADABLE, 1);
     }
-    let g = state();
-    let Some(s) = g.as_ref() else { return };
-    let Some(piece) = s.current(address, id) else { return };
-    let Some(destination) = s.buffers.get(&piece.slot) else { return };
+    let mut g = state();
+    let Some(s) = g.as_mut() else { return false };
+    let Some(piece) = s.pieces.get_mut(&address).filter(|p| p.id == id) else { return false };
+    let Some(destination) = s.buffers.get(&piece.slot) else { return false };
     let copy = crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
         to: destination.resource.clone(),
         from: buffer,
         offset,
-        at: piece.offset + at,
+        at: piece.offset + refill.unwrap_or(0),
         len: len as u64,
     };
     // Do not let release or reuse intervene between validation and publication.
     reservation.publish(copy, piece.span.clone());
-    drop(g);
+    piece.queued(refill);
+    true
 }
 
 /// `LARP_PIECES_READ_IN_PLACE` (on unless `0`, `off` or `false`): a
@@ -1464,31 +1590,16 @@ pub(crate) fn filled(system: usize, len: usize) {
     if RANGE[1].load(Relaxed) == 0 || len == 0 {
         return;
     }
-    let found: Vec<(u64, u64, usize, usize, u64)> = {
+    let found = {
         let mut g = state();
         let Some(s) = g.as_mut() else { return };
-        let (a, b) = (system, system + len);
-        let meeting = s.meeting(a, b);
-        meeting
-            .into_iter()
-            .filter_map(|address| {
-                let p = s.pieces.get_mut(&address)?;
-                #[cfg(feature = "diagnostics")]
-                if p.bound {
-                    add(FILLED_BOUND, 1);
-                    p.bound = false;
-                }
-                let from = a.max(p.system);
-                let to = b.min(p.system + p.used);
-                (to > from).then(|| (address, p.id, from, to - from, (from - p.system) as u64))
-            })
-            .collect()
+        s.refills(system, system + len)
     };
     if found.is_empty() {
         add(FILLS_NO_PIECE, 1);
     }
     for (address, id, from, n, at) in found {
-        go_up(address, id, from, n, at);
+        go_up(address, id, from, n, Some(at));
         add(FILLS, 1);
         add(FILL_BYTES, n as u64);
     }
@@ -1838,6 +1949,7 @@ mod tests {
             address,
             Piece {
                 id: address,
+                ready: true,
                 slot: 0,
                 offset: address,
                 len: (used as u64).max(1).next_multiple_of(UNIT),
@@ -1856,6 +1968,72 @@ mod tests {
         for part in system / REACH..=(system + used.max(1) - 1) / REACH {
             s.by_system.entry(part).or_default().push(address);
         }
+    }
+
+    #[test]
+    fn pending_piece_can_be_retired_but_not_aliased() {
+        let mut s = State::default();
+        insert(&mut s, UNIT, REACH, 32);
+        s.pieces.get_mut(&UNIT).unwrap().ready = false;
+        assert!(s.alias(UNIT as usize).is_none());
+        assert_eq!(s.by_object.get(&(UNIT as usize)), Some(&UNIT));
+        s.pieces.get_mut(&UNIT).unwrap().queued(Some(0));
+        assert!(s.alias(UNIT as usize).is_none());
+        s.pieces.get_mut(&UNIT).unwrap().queued(None);
+        assert_eq!(s.alias(UNIT as usize).unwrap().0, UNIT);
+        s.pieces.get_mut(&UNIT).unwrap().queued(Some(16));
+        assert_eq!(s.alias(UNIT as usize).unwrap().0, UNIT);
+    }
+
+    #[test]
+    fn failed_initial_upload_retires_only_the_piece_that_failed() {
+        let mut s = State::default();
+        insert(&mut s, UNIT, REACH - 1, 2);
+        let p = s.pieces.get_mut(&UNIT).unwrap();
+        p.ready = false;
+        p.queued(Some(0)); // A refill was published before the initial allocation failed.
+        assert!(s.alias(UNIT as usize).is_none());
+        let started = crate::host::submissions().0;
+        let table = Mutex::new(Some(s));
+        assert_eq!(initial_address(&table, UNIT, UNIT, false), None);
+        {
+            let mut g = table.lock().unwrap();
+            let s = g.as_mut().unwrap();
+            assert!(s.pieces.is_empty() && s.by_object.is_empty() && s.by_system.is_empty());
+            assert_eq!(s.resting.len(), 1);
+            let (until, rest) = s.resting.front().unwrap();
+            assert!(*until >= started);
+            assert!(matches!(rest, Rest::Units(0, 1, 1, None)));
+            insert(s, UNIT, REACH, 32);
+            s.pieces.get_mut(&UNIT).unwrap().id = UNIT + 1;
+        }
+        // An older completion must not release a replacement at the same address.
+        assert_eq!(initial_address(&table, UNIT, UNIT, false), None);
+        assert_eq!(initial_address(&table, UNIT, UNIT + 1, true), Some(UNIT));
+        let g = table.lock().unwrap();
+        let s = g.as_ref().unwrap();
+        assert!(s.current(UNIT, UNIT + 1).is_some());
+        assert_eq!(s.by_object.get(&(UNIT as usize)), Some(&UNIT));
+        assert_eq!(s.meeting(REACH, REACH + 32), [UNIT]);
+        assert_eq!(s.resting.len(), 1);
+    }
+
+    #[test]
+    fn refills_clip_crossing_pieces_once_in_address_order() {
+        let mut s = State::default();
+        insert(&mut s, 3 * UNIT, REACH - 4, 3 * REACH);
+        insert(&mut s, 2 * UNIT, 2 * REACH - 1, 5);
+        insert(&mut s, UNIT, 3 * REACH, 8);
+        insert(&mut s, 4 * UNIT, 2 * REACH, 0);
+        insert(&mut s, 5 * UNIT, 3 * REACH + 1, 1);
+        s.pieces.get_mut(&UNIT).unwrap().id = 7;
+        assert!(s.refills(REACH, REACH).is_empty());
+        let found = s.refills(REACH + 1, 3 * REACH + 1);
+        assert_eq!(&found[..], &[
+            (UNIT, 7, 3 * REACH, 1, 0),
+            (2 * UNIT, 2 * UNIT, 2 * REACH - 1, 5, 0),
+            (3 * UNIT, 3 * UNIT, REACH + 1, 2 * REACH, 5),
+        ]);
     }
 
     #[test]
@@ -2114,11 +2292,11 @@ pub fn alias_source(object: usize, size: u64) -> Option<u64> {
     }
     let g = state();
     let s = g.as_ref()?;
-    let Some(&address) = s.by_object.get(&object) else {
+    let Some((address, piece)) = s.alias(object) else {
         add(ALIAS_NO_PIECE, 1);
         return None;
     };
-    if s.at(address).is_some_and(|(a, p)| address - a + size > p.len) {
+    if size > piece.len {
         add(ALIAS_PAST_END, 1);
     }
     Some(address)
@@ -2387,7 +2565,7 @@ pub(crate) fn report(frames: f64) {
             s.pieces.values().map(|p| p.len).sum::<u64>(),
             s.buffers.values().filter(|b| b.space.is_some()).count(),
             s.buffers.values().filter(|b| b.space.is_none()).count(),
-            s.resting.len(),
+            s.resting.len() + s.held.len(),
         )
     });
     let waiting = PENDING.lock().unwrap_or_else(|e| e.into_inner()).outstanding();
@@ -2548,5 +2726,306 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+/// A released piece's space against the lists recorded before the release and
+/// not submitted yet. Each test runs in its own process: the order of lists,
+/// the submissions' counts and the setting are process globals.
+#[cfg(test)]
+mod held_tests {
+    use std::sync::Weak;
+
+    use super::*;
+    use crate::descriptor::stage::Live;
+    use crate::host::{test_finish_submission, test_mark_submission_started};
+
+    const LEN: u64 = 16 * UNIT;
+    const ADDRESS: u64 = 0x10_0000_0000;
+
+    fn mock_resource() -> ID3D12Resource {
+        use std::ffi::c_void;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BOX, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_RANGE, D3D12_RESOURCE_DESC,
+            ID3D12DeviceChild_Vtbl, ID3D12Object_Vtbl, ID3D12Pageable_Vtbl, ID3D12Resource_Vtbl,
+        };
+        use windows::core::{GUID, HRESULT, IUnknown_Vtbl, Interface, PCWSTR};
+
+        type Ptr = *mut c_void;
+        extern "system" fn reference(_: Ptr) -> u32 {
+            1
+        }
+        macro_rules! unused {
+            ($result:ty, $($arg:ty),*) => {{
+                extern "system" fn unused(_: Ptr, $(_: $arg),*) -> $result { std::process::abort() }
+                unused
+            }};
+        }
+        static BUFFER: &ID3D12Resource_Vtbl = &ID3D12Resource_Vtbl {
+            base__: ID3D12Pageable_Vtbl {
+                base__: ID3D12DeviceChild_Vtbl {
+                    base__: ID3D12Object_Vtbl {
+                        base__: IUnknown_Vtbl {
+                            QueryInterface: unused!(HRESULT, *const GUID, *mut Ptr),
+                            AddRef: reference,
+                            Release: reference,
+                        },
+                        GetPrivateData: unused!(HRESULT, *const GUID, *mut u32, Ptr),
+                        SetPrivateData: unused!(HRESULT, *const GUID, u32, *const c_void),
+                        SetPrivateDataInterface: unused!(HRESULT, *const GUID, Ptr),
+                        SetName: unused!(HRESULT, PCWSTR),
+                    },
+                    GetDevice: unused!(HRESULT, *const GUID, *mut Ptr),
+                },
+            },
+            Map: unused!(HRESULT, u32, *const D3D12_RANGE, *mut Ptr),
+            Unmap: unused!((), u32, *const D3D12_RANGE),
+            GetDesc: unused!((), *mut D3D12_RESOURCE_DESC),
+            GetGPUVirtualAddress: unused!(u64,),
+            WriteToSubresource: unused!(HRESULT, u32, *const D3D12_BOX, *const c_void, u32, u32),
+            ReadFromSubresource: unused!(HRESULT, Ptr, u32, u32, u32, *const D3D12_BOX),
+            GetHeapProperties: unused!(HRESULT, *mut D3D12_HEAP_PROPERTIES, *mut D3D12_HEAP_FLAGS),
+        };
+        // SAFETY: static interface pointer with a valid vtable whose AddRef/Release are no-ops.
+        unsafe { ID3D12Resource::from_raw((&raw const BUFFER).cast_mut().cast()) }
+    }
+
+    fn setup_table() {
+        RANGE[0].store(ADDRESS, Relaxed);
+        RANGE[1].store(LARGE * 4, Relaxed);
+        let mut s = State { taken: vec![false; 4], ..State::default() };
+        s.taken[0] = true;
+        s.buffers.insert(0, Buffer { resource: mock_resource(), slots: 1, space: Some(Space::new(chunk_size())), sparse: None });
+        assert!(state().replace(s).is_none());
+    }
+
+    fn place() -> (u64, Weak<crate::sparse::Sparse>) {
+        let (span, held) = crate::sparse::Span::unregistered();
+        let mut g = state();
+        let s = g.as_mut().unwrap();
+        s.settle();
+        let (slot, offset, none) = s.room(LEN).expect("room in the large buffer");
+        assert!(none.is_none());
+        let address = put(s, slot, offset, LEN, Some(Arc::new(span)));
+        drop(g);
+        (address, held)
+    }
+
+    fn put(s: &mut State, slot: u32, offset: u64, len: u64, span: Option<Arc<crate::sparse::Span>>) -> u64 {
+        s.next_id += 1;
+        let address = slot_address(slot) + offset;
+        let piece = Piece {
+            id: s.next_id,
+            ready: true,
+            slot,
+            offset,
+            len,
+            system: 0x1000,
+            used: len as usize,
+            object: 0,
+            bind: 0,
+            kind: Kind::Other,
+            written: false,
+            span,
+            #[cfg(feature = "diagnostics")]
+            bound: false,
+        };
+        assert!(s.pieces.insert(address, piece).is_none());
+        address
+    }
+
+    fn release_piece(address: u64) {
+        state().as_mut().unwrap().release(address);
+    }
+
+    fn drain_settle() {
+        let (mut copies, mut holds) = (Vec::new(), Vec::new());
+        take_into(&mut copies, &mut holds);
+        assert!(copies.is_empty() && holds.is_empty());
+    }
+
+    fn run_with_hold_freed(test: &str, hold: &str) -> bool {
+        crate::descriptor::stage::run_isolated_with(test, |cmd| {
+            cmd.env("LARP_HOLD_FREED", hold);
+            // Disable fullest-first so place() deterministically reuses the
+            // lowest free unit offset as soon as it becomes free again.
+            cmd.env("LARP_GEOMETRY_FULLEST_FIRST", "0");
+        })
+    }
+
+    #[test]
+    fn a_parked_recording_releases_units_after_the_last_running_submission() {
+        if run_with_hold_freed(
+            "pieces::held_tests::a_parked_recording_releases_units_after_the_last_running_submission", "1",
+        ) {
+            return;
+        }
+        setup_table();
+        let (first, span) = place();
+        let parked = crate::list::parked_thin_for_test();
+        release_piece(first);
+        crate::queue::present_for_test(15);
+        drain_settle();
+        assert_eq!(state().as_ref().unwrap().held.len(), 1);
+        assert_ne!(place().0, first);
+        test_mark_submission_started(1);
+        crate::queue::present_for_test(1);
+        drain_settle();
+        assert!(state().as_ref().unwrap().held.is_empty());
+        assert_eq!(state().as_ref().unwrap().resting.front().map(|r| r.0), Some(1));
+        assert!(span.upgrade().is_some());
+        assert_ne!(place().0, first);
+        test_finish_submission(1);
+        assert_eq!(place().0, first);
+        assert!(span.upgrade().is_none());
+        drop(parked);
+    }
+
+    #[test]
+    fn a_pieces_units_stay_until_the_lists_recorded_before_its_release_have_ended() {
+        if run_with_hold_freed(
+            "pieces::held_tests::a_pieces_units_stay_until_the_lists_recorded_before_its_release_have_ended",
+            "1",
+        ) {
+            return;
+        }
+        setup_table();
+        let (first, span) = place();
+        let mut list = Live::default();
+        list.begin();
+        // Nothing is submitted.
+        release_piece(first);
+        let (second, _) = place();
+        assert_ne!(second, first, "units a recorded list may read were given out again");
+        assert!(span.upgrade().is_some(), "their memory may be unmapped under the list");
+        // Submissions of other lists started and finished meanwhile do not free them.
+        test_mark_submission_started(1);
+        test_finish_submission(1);
+        assert!(!LISTS_ENDED.load(Relaxed));
+        drain_settle();
+        assert_eq!(state().as_ref().unwrap().held.len(), 1);
+        assert_ne!(place().0, first);
+        assert!(span.upgrade().is_some());
+
+        // The list ends with a submission running: that one is waited for.
+        test_mark_submission_started(2);
+        list.end();
+        drain_settle();
+        assert_ne!(place().0, first, "the submission started before the list's end still runs");
+        assert!(span.upgrade().is_some());
+        assert!(!LISTS_ENDED.load(Relaxed));
+        assert!(state().as_ref().unwrap().held.is_empty());
+        assert_eq!(state().as_ref().unwrap().resting.front().map(|r| r.0), Some(2));
+        test_finish_submission(2);
+        assert_eq!(place().0, first, "the units come back once the list has ended and the submission has run");
+        assert!(span.upgrade().is_none());
+        assert!(state().as_ref().unwrap().held.is_empty());
+    }
+
+    /// Lists end in another order than they began in, with a release between:
+    /// an entry waits for the lists of its release only, and the one behind a
+    /// waiting entry comes back with no further release.
+    #[test]
+    fn a_release_waits_for_the_lists_of_its_own_time() {
+        if run_with_hold_freed("pieces::held_tests::a_release_waits_for_the_lists_of_its_own_time", "1") {
+            return;
+        }
+        setup_table();
+        let ((first, _), (second, _)) = (place(), place());
+        let (mut early, mut late) = (Live::default(), Live::default());
+        early.begin();
+        release_piece(first);
+        late.begin();
+        release_piece(second);
+        drain_settle();
+        assert_eq!(state().as_ref().unwrap().held.len(), 2);
+        early.end();
+        drain_settle();
+        assert_eq!(state().as_ref().unwrap().held.len(), 1, "a list begun after the release holds nothing of it");
+        assert_eq!(place().0, first);
+        late.end();
+        drain_settle();
+        assert_eq!(place().0, second);
+    }
+
+    #[test]
+    fn a_later_list_ending_first_keeps_both_releases_held() {
+        if run_with_hold_freed("pieces::held_tests::a_later_list_ending_first_keeps_both_releases_held", "1") {
+            return;
+        }
+        setup_table();
+        let ((first, _), (second, _)) = (place(), place());
+        let (mut early, mut late) = (Live::default(), Live::default());
+        early.begin();
+        release_piece(first);
+        late.begin();
+        release_piece(second);
+        drain_settle();
+        assert_eq!(state().as_ref().unwrap().held.len(), 2);
+        late.end();
+        drain_settle();
+        assert_eq!(
+            state().as_ref().unwrap().held.len(),
+            2,
+            "ending the later list must not release either range while the earlier list is live",
+        );
+        let (third, _) = place();
+        assert_ne!(third, first, "the earlier release is still held");
+        assert_ne!(third, second, "the later release is still held");
+        release_piece(third);
+        early.end();
+        drain_settle();
+        assert_eq!(place().0, first);
+        assert_eq!(place().0, second);
+    }
+
+    #[test]
+    fn a_pieces_own_buffer_stays_until_the_lists_recorded_before_its_release_have_ended() {
+        if run_with_hold_freed(
+            "pieces::held_tests::a_pieces_own_buffer_stays_until_the_lists_recorded_before_its_release_have_ended",
+            "1",
+        ) {
+            return;
+        }
+        setup_table();
+        let address = {
+            let mut g = state();
+            let s = g.as_mut().unwrap();
+            s.taken[1] = true;
+            s.buffers.insert(1, Buffer { resource: mock_resource(), slots: 1, space: None, sparse: None });
+            put(s, 1, 0, OWN + UNIT, None)
+        };
+        let mut list = Live::default();
+        list.begin();
+        release_piece(address);
+        drain_settle();
+        assert!(state().as_ref().unwrap().buffers.contains_key(&1));
+        assert_eq!(state().as_ref().unwrap().free_slots(1), Some(2), "its slots are taken");
+        list.end();
+        drain_settle();
+        assert!(!state().as_ref().unwrap().buffers.contains_key(&1));
+        assert_eq!(state().as_ref().unwrap().free_slots(1), Some(1));
+    }
+
+    #[test]
+    fn units_wait_for_submissions_only_where_freed_memory_is_not_held() {
+        if run_with_hold_freed(
+            "pieces::held_tests::units_wait_for_submissions_only_where_freed_memory_is_not_held",
+            "0",
+        ) {
+            return;
+        }
+        setup_table();
+        let (first, _) = place();
+        let mut list = Live::default();
+        list.begin();
+        test_mark_submission_started(1);
+        release_piece(first);
+        let (second, _) = place();
+        assert_ne!(second, first);
+        test_finish_submission(1);
+        assert_eq!(place().0, first);
+        assert!(state().as_ref().unwrap().held.is_empty());
+        list.end();
     }
 }

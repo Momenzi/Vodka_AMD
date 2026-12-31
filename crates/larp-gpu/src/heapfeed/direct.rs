@@ -480,15 +480,23 @@ pub(super) fn post_cut() -> bool {
     CUT.load(Acquire) != EXECUTED.load(Acquire)
 }
 
+/// Share the same cut decision and accounting with the small-write path.
+pub(super) fn defer_post_cut(bytes: usize) -> bool {
+    if !post_cut() {
+        return false;
+    }
+    COUNTS[4].fetch_add(1, Relaxed);
+    COUNTS[5].fetch_add(bytes as u64, Relaxed);
+    true
+}
+
 /// Heap offsets `[from, to)` (`from < to`): whether they may be written in
 /// place now. Under the feed's lock. Counted.
 pub(super) fn may(from: usize, to: usize) -> bool {
     let Some(m) = MARKS.get() else { return false };
     // P0: decided after a cut but before its execute, a write stamped
     // `CUT + 1` would land ahead of that submission's GPU reads.
-    if post_cut() {
-        COUNTS[4].fetch_add(1, Relaxed);
-        COUNTS[5].fetch_add((to - from) as u64, Relaxed);
+    if defer_post_cut(to - from) {
         return false;
     }
     let verdict = m.check(from, to, crate::host::finished(), CUT.load(Relaxed));

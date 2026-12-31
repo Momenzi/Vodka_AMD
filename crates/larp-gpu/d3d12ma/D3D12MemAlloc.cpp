@@ -4847,6 +4847,9 @@ void BlockMetadata_TLSF::GetAllocationInfo(AllocHandle allocHandle, VIRTUAL_ALLO
 // the allocation (`larp_d3d12ma_create`, LARP_TEXHEAP_FAST_SEARCH); false: every list, as released.
 std::atomic<bool> g_LarpTlsfNarrowSearch{true};
 
+// larp: release empty pool blocks under memory pressure instead of retaining one spare per pool.
+std::atomic<bool> g_LarpDropEmptyBlocks{false};
+
 bool BlockMetadata_TLSF::CreateAllocationRequest(
     UINT64 allocSize,
     UINT64 allocAlignment,
@@ -5845,6 +5848,7 @@ public:
         Allocation** pAllocations);
 
     void Free(Allocation* hAllocation);
+    UINT64 TrimEmptyBlocks();
     void TrimEmptyBlocks(UINT64 maxBlocks, UINT64& outBlocks, UINT64& outBytes);
 
     HRESULT CreateResource(
@@ -6226,6 +6230,17 @@ public:
     bool IsTightAlignmentSupported() const { return m_TightAlignmentSupported != FALSE; }
     bool IsTightAlignmentEnabled() const { return IsTightAlignmentSupported() && m_UseTightAlignment; }
     bool UseMutex() const { return m_UseMutex; }
+    bool ShouldDropEmptyBlocks() const
+    {
+        return m_DropEmptyBlocks.load(std::memory_order_relaxed) ||
+            g_LarpDropEmptyBlocks.load(std::memory_order_relaxed);
+    }
+    void SetDropEmptyBlocks(bool drop)
+    {
+        m_DropEmptyBlocks.store(drop, std::memory_order_relaxed);
+    }
+    static void SetPoolDropEmptyBlocks(Pool* pool, bool drop);
+    static UINT64 TrimEmptyPool(Pool* pool);
     AllocationObjectAllocator& GetAllocationObjectAllocator() { return m_AllocationObjectAllocator; }
     UINT GetCurrentFrameIndex() const { return m_CurrentFrameIndex.load(); }
     /*
@@ -6343,6 +6358,7 @@ private:
     UINT64 m_PreferredBlockSize;
     ALLOCATION_CALLBACKS m_AllocationCallbacks;
     D3D12MA_ATOMIC_UINT32 m_CurrentFrameIndex;
+    std::atomic<bool> m_DropEmptyBlocks{false};
     DXGI_ADAPTER_DESC m_AdapterDesc;
     D3D12_FEATURE_DATA_D3D12_OPTIONS m_D3D12Options;
     BOOL m_GPUUploadHeapSupported = FALSE;
@@ -8716,9 +8732,11 @@ HRESULT BlockVector::Allocate(
 void BlockVector::Free(Allocation* hAllocation)
 {
     NormalBlock* pBlockToDelete = NULL;
+    NormalBlock* pExtraEmptyToDelete = NULL;
 
-    bool budgetExceeded = false;
-    if (IsHeapTypeStandard(m_HeapProps.Type))
+    const bool dropEmpty = m_hAllocator->ShouldDropEmptyBlocks();
+    bool budgetExceeded = dropEmpty;
+    if (!budgetExceeded && IsHeapTypeStandard(m_HeapProps.Type))
     {
         Budget budget = {};
         m_hAllocator->GetBudgetForHeapProperties(budget, m_HeapProps);
@@ -8744,6 +8762,19 @@ void BlockVector::Free(Allocation* hAllocation)
             {
                 pBlockToDelete = pBlock;
                 Remove(pBlock);
+                if (m_HasEmptyBlock && budgetExceeded && m_Blocks.size() > m_MinBlockCount)
+                {
+                    for (size_t i = m_Blocks.size(); i--; )
+                    {
+                        if (m_Blocks[i]->m_pMetadata->IsEmpty())
+                        {
+                            pExtraEmptyToDelete = m_Blocks[i];
+                            m_Blocks.remove(i);
+                            m_HasEmptyBlock = false;
+                            break;
+                        }
+                    }
+                }
             }
             // We now have first empty block.
             else
@@ -8762,6 +8793,19 @@ void BlockVector::Free(Allocation* hAllocation)
                 m_Blocks.pop_back();
                 m_HasEmptyBlock = false;
             }
+            else if (budgetExceeded)
+            {
+                for (size_t i = m_Blocks.size(); i--; )
+                {
+                    if (m_Blocks[i]->m_pMetadata->IsEmpty())
+                    {
+                        pBlockToDelete = m_Blocks[i];
+                        m_Blocks.remove(i);
+                        m_HasEmptyBlock = false;
+                        break;
+                    }
+                }
+            }
         }
 
         IncrementallySortBlocks();
@@ -8773,6 +8817,80 @@ void BlockVector::Free(Allocation* hAllocation)
     {
         D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlockToDelete);
     }
+    if (pExtraEmptyToDelete != NULL)
+    {
+        D3D12MA_DELETE(m_hAllocator->GetAllocs(), pExtraEmptyToDelete);
+    }
+}
+
+UINT64 BlockVector::TrimEmptyBlocks()
+{
+    {
+        MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+        if (m_Blocks.size() <= m_MinBlockCount)
+        {
+            return 0;
+        }
+        bool foundEmpty = false;
+        for (size_t i = 0; i < m_Blocks.size(); ++i)
+        {
+            if (m_Blocks[i]->m_pMetadata->IsEmpty())
+            {
+                foundEmpty = true;
+                break;
+            }
+        }
+        if (!foundEmpty)
+        {
+            return 0;
+        }
+    }
+
+    NormalBlock* pFirstToDelete = NULL;
+    Vector<NormalBlock*> extraToDelete(m_hAllocator->GetAllocs());
+    UINT64 trimmedBytes = 0;
+
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+
+        bool anyEmptyRemaining = false;
+        for (size_t i = m_Blocks.size(); i--; )
+        {
+            NormalBlock* const pBlock = m_Blocks[i];
+            if (pBlock->m_pMetadata->IsEmpty())
+            {
+                if (m_Blocks.size() > m_MinBlockCount)
+                {
+                    trimmedBytes += pBlock->m_pMetadata->GetSize();
+                    if (pFirstToDelete == NULL)
+                    {
+                        pFirstToDelete = pBlock;
+                    }
+                    else
+                    {
+                        extraToDelete.push_back(pBlock);
+                    }
+                    m_Blocks.remove(i);
+                }
+                else
+                {
+                    anyEmptyRemaining = true;
+                }
+            }
+        }
+        m_HasEmptyBlock = anyEmptyRemaining;
+    }
+
+    if (pFirstToDelete != NULL)
+    {
+        D3D12MA_DELETE(m_hAllocator->GetAllocs(), pFirstToDelete);
+    }
+    for (size_t i = 0; i < extraToDelete.size(); ++i)
+    {
+        D3D12MA_DELETE(m_hAllocator->GetAllocs(), extraToDelete[i]);
+    }
+
+    return trimmedBytes;
 }
 
 void BlockVector::TrimEmptyBlocks(UINT64 maxBlocks, UINT64& outBlocks, UINT64& outBytes)
@@ -10275,6 +10393,35 @@ Pool::~Pool()
     m_Pimpl->GetAllocator()->UnregisterPool(this, m_Pimpl->GetDesc().HeapProperties.Type);
 
     D3D12MA_DELETE(m_Pimpl->GetAllocator()->GetAllocs(), m_Pimpl);
+}
+
+void AllocatorPimpl::SetPoolDropEmptyBlocks(Pool* pool, bool drop)
+{
+    if (pool != NULL)
+    {
+        pool->m_Pimpl->GetAllocator()->SetDropEmptyBlocks(drop);
+    }
+}
+
+UINT64 AllocatorPimpl::TrimEmptyPool(Pool* pool)
+{
+    if (pool == NULL)
+    {
+        return 0;
+    }
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    BlockVector* const blockVector = pool->m_Pimpl->GetBlockVector();
+    return blockVector != NULL ? blockVector->TrimEmptyBlocks() : 0;
+}
+
+void LarpSetDropEmptyBlocks(Pool* pool, bool drop)
+{
+    AllocatorPimpl::SetPoolDropEmptyBlocks(pool, drop);
+}
+
+UINT64 LarpTrimEmptyPool(Pool* pool)
+{
+    return AllocatorPimpl::TrimEmptyPool(pool);
 }
 #endif // _D3D12MA_POOL_FUNCTIONS
 

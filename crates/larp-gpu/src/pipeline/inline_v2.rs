@@ -190,6 +190,9 @@ impl Choice {
     fn count(self) -> usize {
         self.own + self.bundle + self.writes
     }
+    fn priority(self) -> ((usize, usize), std::cmp::Reverse<u32>) {
+        (self.benefit(), std::cmp::Reverse(self.cost))
+    }
     fn benefit(self) -> (usize, usize) {
         (
             self.bundle + self.writes,
@@ -198,20 +201,18 @@ impl Choice {
     }
 }
 type Binding = (u8, u8, u32, u8);
-fn choices(s: &HostShader, c: &mut Census) -> Vec<Choice> {
+fn visit_choices(s: &HostShader, root: u32, c: &mut Census, mut visit: impl FnMut(Choice)) {
     let (own, bundle) = s.table_srv_split();
     let uavs = &s.promoted_table_uavs;
     let start = s.user_data.iter().map(|u| u.index.saturating_add(1)).max().unwrap_or(0);
-    let mut options = vec![Choice {
-        cost: s.root_dwords(),
-        ..Default::default()
-    }];
     c.check(Reason::NoTarget, own.is_empty() && bundle.is_empty() && uavs.is_empty());
     c.check(Reason::NoUserBuffer, start == 0);
-    if start == 0 || start >= 64 || s.root_dwords() > 64 {
-        c.check(Reason::Root, start >= 64 || s.root_dwords() > 64);
-        return options;
+    if start == 0 || start >= 64 || root > 64 {
+        c.check(Reason::Root, start >= 64 || root > 64);
+        return;
     }
+    let user = s.user_data_dwords();
+    let bundled = bundle.len();
     let valid = |class, b: &Binding| valid_shape(class, b.3);
     let n = own.iter().rev().take_while(|b| valid(SRV, b)).count();
     let b = bundle.iter().all(|v| valid(SRV, v));
@@ -222,7 +223,7 @@ fn choices(s: &HostShader, c: &mut Census) -> Vec<Choice> {
             for writes in 0..=usize::from(u && !uavs.is_empty()) {
                 let mut x = Choice {
                     own,
-                    bundle: bundle * s.table_srv_split().1.len(),
+                    bundle: bundle * bundled,
                     writes: writes * uavs.len(),
                     cost: 0,
                 };
@@ -233,18 +234,36 @@ fn choices(s: &HostShader, c: &mut Census) -> Vec<Choice> {
                     c.mark(Reason::Capacity);
                     continue;
                 }
-                x.cost = s.root_dwords() - (own + bundle + writes) as u32
+                x.cost = root - (own + bundle + writes) as u32
                     + (start + x.count() as u32).next_multiple_of(4)
-                    - s.user_data_dwords();
+                    - user;
                 if x.cost > 64 {
                     c.mark(Reason::Root);
                     continue;
                 }
-                options.push(x);
+                visit(x);
             }
         }
     }
-    options.sort_by_key(|x| std::cmp::Reverse((x.benefit(), std::cmp::Reverse(x.cost))));
+}
+
+// Compute only tries the first choice. Keep the earlier candidate on ties,
+// just as the stable sort does for graphics and its fallback pairs.
+fn best_choice(s: &HostShader, c: &mut Census) -> Choice {
+    let mut best = Choice { cost: s.root_dwords(), ..Default::default() };
+    visit_choices(s, best.cost, c, |x| {
+        if x.priority() > best.priority() {
+            best = x;
+        }
+    });
+    best
+}
+
+fn choices(s: &HostShader, c: &mut Census) -> Vec<Choice> {
+    let root = s.root_dwords();
+    let mut options = vec![Choice { cost: root, ..Default::default() }];
+    visit_choices(s, root, c, |x| options.push(x));
+    options.sort_by_key(|x| std::cmp::Reverse(x.priority()));
     options
 }
 
@@ -307,12 +326,14 @@ pub(super) fn legacy_pass() -> blake3::Hash {
     let crlf = source.contains("\r\n");
     let s = source
         .replace("\r\n", "\n")
+        .replace("pub(crate) mod rr_raw;\n", "")
         .replace(
             "super::inline_v2::legacy_pass()",
             r#"blake3::hash(include_bytes!("pipeline.rs"))"#,
         )
         .replace("pub(crate) mod inline_v2;\n\n", "")
         .replace("pub(crate) mod headroom;\n", "")
+        .replace("pub(crate) mod entry;\n", "")
         .replace(
             "\n/// Whether startup or loading holds the title for pipeline compiles.\npub(crate) fn bulk_building() -> bool {\n    make::bulk_building()\n}\n",
             "",
@@ -325,10 +346,30 @@ pub(super) fn legacy_pass() -> blake3::Hash {
             "budget_for(max, headroom::sample(headroom::MAX_AGE).map(|(commit, ram, _)| (commit, ram)))",
             "budget_for(max, make::avail_memory_headroom())",
         )
+        // The quad mask variant of a replaced pixel program (`Shader::quad_translated`).
+        .replace(
+            "    /// (`larp_shader::emit::translate_quad_masked`). A replacement has none of\n    /// its own: draws of its program with a quad sample mask (one detail level\n    /// fading into the next) run the translation's. None for other stages and\n    /// for a program that does not translate: drawn whole. Each is said once.\n",
+            "    /// (`larp_shader::emit::translate_quad_masked`). None for other stages, for\n    /// a program that does not translate, and for one whose code is a\n    /// replacement's (a replacement has no variant): its draws with a quad\n    /// sample mask are drawn whole. Each is said once.\n",
+        )
+        .replace(
+            "                if self.stage != \"pixel\" || self.translated().is_none() {\n                    return None;\n                }\n",
+            "                if self.stage != \"pixel\" || self.translated()?.replaced {\n                    if self.stage == \"pixel\" {\n                        tracing::warn!(\n                            hash = %self.hash,\n                            \"quad mask variant: none for a replaced pixel program, its draws with a quad sample \\\n                             mask are drawn whole\"\n                        );\n                    }\n                    return None;\n                }\n",
+        )
+        // The view heap's limits before a replacement is looked up (`Shader::translated_slow`).
+        .replace(
+            "                // Its replacement's bindings depend on the view heap's limits: they are settled first, and a\n                // second thread waits here while the first one probes.\n                crate::descriptor::host::probe_view_limit();\n",
+            "",
+        )
         .replace(
             "\n            .or_else(|| inline_v2::specialize(container, hash, host))",
             "",
-        );
+        )
+        // A replacement's form without screen effects (`replace`, `shader_replace::stripped_forms`).
+        .replace(
+            "    let strips = if without { larp_shader::emit::Strips::default() } else { crate::shader_cache::postfx_strips(container) };\n    let stripped = strips.any();\n    // The replacement's own form without those effects stands in for the translation without them.\n    if stripped && crate::shader_replace::has_stripped(hash, stage, strips) {\n        return Ok(crate::shader_replace::apply_stripped(hash, stage, strips, host).is_some());\n    }\n",
+            "    let stripped = !without && crate::shader_cache::postfx_strips(container).any();\n",
+        )
+        .replace("            effects = %crate::shader_replace::strips_name(strips),\n", "");
     blake3::hash(if crlf { s.replace('\n', "\r\n") } else { s }.as_bytes())
 }
 
@@ -492,7 +533,7 @@ pub(super) fn specialize(bytes: &[u8], hash: &str, base: &HostShader) -> Option<
     let mut c = Census::default();
     let result = (|| {
         exclude(bytes, hash, "compute", base, &mut c)?;
-        let x = choices(base, &mut c)[0];
+        let x = best_choice(base, &mut c);
         if x.count() == 0 {
             return Err(c.refusal());
         }
@@ -916,6 +957,25 @@ mod tests {
         s.promoted_bundle = 2;
         s.promoted_table_uavs.push((0, 4, 8, 0x8a));
         s
+    }
+    #[test]
+    fn compute_keeps_first_tie_and_matches_graphics_refusals() {
+        let mut s = mixed();
+        // Either range fits by itself. Together they exceed VIEW_INPUTS.
+        let n = (host::VIEW_INPUTS / 2 + 1) as u8;
+        s.promoted_bundle = n;
+        s.promoted_table_srvs = (0..n).map(|r| (r, 4, r.into(), 7)).collect();
+        s.promoted_table_uavs = (0..n).map(|r| (r, 4, u32::from(n + r), 7)).collect();
+        // Writes are enumerated first for this equal benefit and cost.
+        assert_eq!(best_choice(&s, &mut Census::default()).writes, usize::from(n));
+        for index in [0, 1, 59, 60, 61, 63, 64] {
+            s.user_data[0].index = index;
+            let mut compute = Census::default();
+            let mut graphics = Census::default();
+            let best = best_choice(&s, &mut compute);
+            assert_eq!(best, choices(&s, &mut graphics)[0]);
+            assert_eq!(compute.0, graphics.0);
+        }
     }
     #[test]
     fn mixed_preserves_list_and_raw_ordinal() {

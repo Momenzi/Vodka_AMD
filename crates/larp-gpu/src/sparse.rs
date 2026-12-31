@@ -451,6 +451,60 @@ impl Drop for Sparse {
     }
 }
 
+#[cfg(test)]
+impl Span {
+    /// A span of a buffer no registry has, and what tells that it was dropped.
+    pub(crate) fn unregistered() -> (Span, std::sync::Weak<Sparse>) {
+        use std::ffi::c_void;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BOX, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_RANGE, D3D12_RESOURCE_DESC,
+            ID3D12DeviceChild_Vtbl, ID3D12Object_Vtbl, ID3D12Pageable_Vtbl, ID3D12Resource_Vtbl,
+        };
+        use windows::core::{GUID, HRESULT, IUnknown_Vtbl, Interface, PCWSTR};
+
+        type Ptr = *mut c_void;
+        extern "system" fn reference(_: Ptr) -> u32 {
+            1
+        }
+        macro_rules! unused {
+            ($result:ty, $($arg:ty),*) => {{
+                extern "system" fn unused(_: Ptr, $(_: $arg),*) -> $result { std::process::abort() }
+                unused
+            }};
+        }
+        static BUFFER: &ID3D12Resource_Vtbl = &ID3D12Resource_Vtbl {
+            base__: ID3D12Pageable_Vtbl {
+                base__: ID3D12DeviceChild_Vtbl {
+                    base__: ID3D12Object_Vtbl {
+                        base__: IUnknown_Vtbl {
+                            QueryInterface: unused!(HRESULT, *const GUID, *mut Ptr),
+                            AddRef: reference,
+                            Release: reference,
+                        },
+                        GetPrivateData: unused!(HRESULT, *const GUID, *mut u32, Ptr),
+                        SetPrivateData: unused!(HRESULT, *const GUID, u32, *const c_void),
+                        SetPrivateDataInterface: unused!(HRESULT, *const GUID, Ptr),
+                        SetName: unused!(HRESULT, PCWSTR),
+                    },
+                    GetDevice: unused!(HRESULT, *const GUID, *mut Ptr),
+                },
+            },
+            Map: unused!(HRESULT, u32, *const D3D12_RANGE, *mut Ptr),
+            Unmap: unused!((), u32, *const D3D12_RANGE),
+            GetDesc: unused!((), *mut D3D12_RESOURCE_DESC),
+            GetGPUVirtualAddress: unused!(u64,),
+            WriteToSubresource: unused!(HRESULT, u32, *const D3D12_BOX, *const c_void, u32, u32),
+            ReadFromSubresource: unused!(HRESULT, Ptr, u32, u32, u32, *const D3D12_BOX),
+            GetHeapProperties: unused!(HRESULT, *mut D3D12_HEAP_PROPERTIES, *mut D3D12_HEAP_FLAGS),
+        };
+        // SAFETY: static interface pointer with a valid vtable whose AddRef/Release are no-ops.
+        let resource = unsafe { ID3D12Resource::from_raw((&raw const BUFFER).cast_mut().cast()) };
+        let sparse = Arc::new(Sparse { id: u64::MAX, resource, width: 0, chunk: TILE, class: Class::Geometry });
+        let gone = Arc::downgrade(&sparse);
+        (Span { sparse, first: 0, last: 0 }, gone)
+    }
+}
+
 impl Span {
     /// Its chunks: the buffer's id, the first and the last.
     pub(crate) fn chunks(&self) -> (u64, u32, u32) {

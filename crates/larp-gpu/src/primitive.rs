@@ -112,23 +112,12 @@ impl Kind {
     }
 }
 
-pub(crate) fn half_to_f32(h: u16) -> f32 {
-    let sign = u32::from(h >> 15) << 31;
-    let exp = u32::from((h >> 10) & 0x1f);
-    let man = u32::from(h & 0x3ff);
-    let bits = match (exp, man) {
-        (0, 0) => sign,
-        // Subnormal: scale the mantissa.
-        (0, m) => {
-            let v = m as f32 * 2f32.powi(-24);
-            return if sign != 0 { -v } else { v };
-        }
-        (31, m) => sign | 0x7f80_0000 | m << 13,
-        (e, m) => sign | (e + 112) << 23 | m << 13,
-    };
-    f32::from_bits(bits)
-}
+mod half;
+pub(crate) use half::half_to_f32;
 
+// Half-float conversion fixes and tests come from MrEikka/jaxe 735b23a27d
+// (GPL-3.0-or-later), ported by @notgoodatstocks in #4879 on 2026-12-20
+// with an additional check for the NaN sign.
 fn f32_to_half(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;

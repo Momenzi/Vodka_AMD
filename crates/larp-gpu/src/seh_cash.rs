@@ -15,7 +15,29 @@ pub struct CashFns {
     pub stash_total: usize,
     pub all_total: usize,
     pub hud_wallet_updated: usize,
+    pub item_definition: usize,
+    pub bank_new_transaction: usize,
+    pub bank_find_slots: usize,
+    pub bank_make_change: usize,
+    pub bank_add_change: usize,
+    pub bank_free_change: usize,
+    pub bank_commit: usize,
+    pub bank_free: usize,
+    pub bank_no_item_id: usize,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CashTotals {
+    pub wallet: i64,
+    pub bank: i64,
+    pub stash: i64,
+    pub all: i64,
+}
+
+pub const PATHSET_WALLET: u32 = 0x96F2_DE61;
+pub const PATHSET_BANK: u32 = 0x545A_A73A;
+pub const PATHSET_STASH: u32 = 0xA176_8710;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CashStatus {
@@ -45,6 +67,14 @@ impl CashStatus {
 #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
 unsafe extern "C" {
     fn larp_cash_read_wallet(fns: *const CashFns, out_wallet: *mut i64) -> i32;
+    fn larp_cash_read_totals(fns: *const CashFns, out_totals: *mut CashTotals) -> i32;
+    fn larp_cash_notify_hud(fns: *const CashFns) -> i32;
+    fn larp_cash_fill_bucket(
+        fns: *const CashFns,
+        pathset: u32,
+        max_amount: i64,
+        out_credited: *mut i64,
+    ) -> i32;
     fn larp_cash_apply_delta(
         fns: *const CashFns,
         delta: i64,
@@ -71,6 +101,69 @@ pub unsafe fn read_wallet(fns: &CashFns) -> Result<i64, CashStatus> {
     #[cfg(not(all(windows, target_env = "msvc", target_arch = "x86_64")))]
     {
         let _ = fns;
+        Err(CashStatus::InvalidArg)
+    }
+}
+
+/// Reads wallet, BuckMe bank, stash, and combined totals under a C SEH guard.
+///
+/// # Safety
+/// All non-zero pointers in `fns` must match the verified title image layout.
+pub unsafe fn read_totals(fns: &CashFns) -> Result<CashTotals, CashStatus> {
+    #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+    {
+        let mut totals = CashTotals::default();
+        let rc = unsafe { larp_cash_read_totals(fns, &mut totals) };
+        match CashStatus::from_code(rc) {
+            CashStatus::Ok => Ok(totals),
+            err => Err(err),
+        }
+    }
+    #[cfg(not(all(windows, target_env = "msvc", target_arch = "x86_64")))]
+    {
+        let _ = fns;
+        Err(CashStatus::InvalidArg)
+    }
+}
+
+/// Broadcasts the current totals to the HUD wallet widget under a C SEH guard.
+///
+/// # Safety
+/// All non-zero pointers in `fns` must match the verified title image layout.
+pub unsafe fn notify_hud(fns: &CashFns) -> Result<(), CashStatus> {
+    #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+    {
+        let rc = unsafe { larp_cash_notify_hud(fns) };
+        match CashStatus::from_code(rc) {
+            CashStatus::Ok => Ok(()),
+            err => Err(err),
+        }
+    }
+    #[cfg(not(all(windows, target_env = "msvc", target_arch = "x86_64")))]
+    {
+        let _ = fns;
+        Err(CashStatus::InvalidArg)
+    }
+}
+
+/// Queries the game's slot table for remaining room in `pathset` (wallet, bank, or stash)
+/// and commits one official transaction filling it up to the chapter cap.
+///
+/// # Safety
+/// All non-zero pointers in `fns` must match the verified title image layout.
+pub unsafe fn fill_bucket(fns: &CashFns, pathset: u32, max_amount: i64) -> Result<i64, CashStatus> {
+    #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+    {
+        let mut credited = 0i64;
+        let rc = unsafe { larp_cash_fill_bucket(fns, pathset, max_amount, &mut credited) };
+        match CashStatus::from_code(rc) {
+            CashStatus::Ok => Ok(credited),
+            err => Err(err),
+        }
+    }
+    #[cfg(not(all(windows, target_env = "msvc", target_arch = "x86_64")))]
+    {
+        let _ = (fns, pathset, max_amount);
         Err(CashStatus::InvalidArg)
     }
 }

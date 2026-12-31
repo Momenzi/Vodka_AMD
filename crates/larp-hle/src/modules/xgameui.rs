@@ -39,9 +39,9 @@ extern "system" fn profile_card_async(
     _: This,
     block: *mut AsyncBlock,
     _user: *const c_void,
-    xuid: u64,
+    _xuid: u64,
 ) -> HRESULT {
-    tracing::debug!(xuid, "profile card: nothing to show");
+    tracing::debug!("profile card: nothing to show");
     xasync::finished(block, (&raw const PROFILE).cast(), S_OK)
 }
 extern "system" fn profile_card_result(_: This, block: *mut AsyncBlock) -> HRESULT {
@@ -61,9 +61,17 @@ extern "system" fn text_entry_async(
     max_length: u32,
 ) -> HRESULT {
     let [title, description, default] = [title, description, default].map(|t| text(t).unwrap_or_default());
-    tracing::debug!(title, description, max_length, "text entry: asked");
+    tracing::debug!(max_length, "text entry: asked");
+    start_text(block, max_length, move || dialog::ask(&title, &description, &default, max_length))
+}
+
+pub(super) fn start_text(
+    block: *mut AsyncBlock,
+    max_length: u32,
+    ask: impl FnOnce() -> Option<String> + Send + 'static,
+) -> HRESULT {
     xasync::pending_with(block, (&raw const TEXT).cast(), move || {
-        match dialog::ask(&title, &description, &default, max_length) {
+        match ask() {
             Some(typed) => {
                 tracing::debug!(length = typed.chars().count(), "text entry: done");
                 let mut bytes = limit(&typed, max_length).into_bytes();

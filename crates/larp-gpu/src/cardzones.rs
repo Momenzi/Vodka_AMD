@@ -881,7 +881,7 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// graphics queue the three heaviest kinds of work that the time a list
 /// was the queue's and not begun followed); then the draws
 /// summed over all pipelines by the program of their last stage, the
-/// heaviest thirty.
+/// heaviest thirty. `LARP_CARD_TIMES=all` lists every kind instead.
 pub(crate) fn report() {
     if !times() {
         return;
@@ -962,11 +962,17 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    static ALL: OnceLock<bool> = OnceLock::new();
+    let (kinds, programs) = if *ALL.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|v| v.trim() == "all")) {
+        (usize::MAX, usize::MAX)
+    } else {
+        (40, 30)
+    };
     let heaviest: Vec<String> =
-        all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
+        all.iter().take(kinds).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
+    let draws: Vec<String> = last_stage.iter().take(programs).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
     tracing::info!(
         "the card's time by what ran (LARP_CARD_TIMES), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
          queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); the heaviest as ms a frame (stretches a \
@@ -1014,7 +1020,13 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
             if i != 0 {
                 text.push_str(" + ");
             }
-            append_program(&mut text, names, s.shader.stage, &s.shader.hash, timed);
+            match s.shader.title_name() {
+                Some(name) if timed && !names.contains_key(&s.shader.hash) => {
+                    use std::fmt::Write;
+                    write!(text, "{name} [{} {}]", s.shader.stage, s.shader.hash).unwrap();
+                }
+                _ => append_program(&mut text, names, s.shader.stage, &s.shader.hash, timed),
+            }
         }
         Box::leak(text.into_boxed_str())
     }))

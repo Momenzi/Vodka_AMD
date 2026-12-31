@@ -1659,6 +1659,7 @@ pub(crate) mod inline_cs {
     }
 }
 
+pub(crate) mod rr_raw;
 pub(crate) mod inline_v2;
 
 /// A translated shader and the console resources its code reads.
@@ -1791,6 +1792,9 @@ impl Shader {
             || {
                 let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
+                // Its replacement's bindings depend on the view heap's limits: they are settled first, and a
+                // second thread waits here while the first one probes.
+                crate::descriptor::host::probe_view_limit();
                 let unpromoted = crate::shader_cache::replacement_abi(&self.container, &self.hash, Some(self.stage));
                 let mut done = translate(&self.container, false, unpromoted, spill_cell);
                 drop(zone);
@@ -1998,10 +2002,10 @@ impl Shader {
     /// A pixel program's quad mask variant, made on first use: its translation
     /// that begins by killing the pixels the draw's quad sample mask leaves out
     /// and is depth-tested after it runs
-    /// (`larp_shader::emit::translate_quad_masked`). None for other stages, for
-    /// a program that does not translate, and for one whose code is a
-    /// replacement's (a replacement has no variant): its draws with a quad
-    /// sample mask are drawn whole. Each is said once.
+    /// (`larp_shader::emit::translate_quad_masked`). A replacement has none of
+    /// its own: draws of its program with a quad sample mask (one detail level
+    /// fading into the next) run the translation's. None for other stages and
+    /// for a program that does not translate: drawn whole. Each is said once.
     #[inline(always)]
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
         if let Some(t) = self.quad.get() {
@@ -2016,14 +2020,7 @@ impl Shader {
         timed(
             &self.quad,
             || {
-                if self.stage != "pixel" || self.translated()?.replaced {
-                    if self.stage == "pixel" {
-                        tracing::warn!(
-                            hash = %self.hash,
-                            "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
-                             mask are drawn whole"
-                        );
-                    }
+                if self.stage != "pixel" || self.translated().is_none() {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
@@ -2178,11 +2175,17 @@ fn replace(
     host: &mut larp_shader::emit::HostShader,
     without: bool,
 ) -> Result<bool, String> {
-    let stripped = !without && crate::shader_cache::postfx_strips(container).any();
+    let strips = if without { larp_shader::emit::Strips::default() } else { crate::shader_cache::postfx_strips(container) };
+    let stripped = strips.any();
+    // The replacement's own form without those effects stands in for the translation without them.
+    if stripped && crate::shader_replace::has_stripped(hash, stage, strips) {
+        return Ok(crate::shader_replace::apply_stripped(hash, stage, strips, host).is_some());
+    }
     if stripped && crate::shader_replace::has(hash, stage) {
         tracing::info!(
             stage,
             hash,
+            effects = %crate::shader_replace::strips_name(strips),
             "shader replacement not used: screen effects are left out of this program, \
              its replacement has them; the translation without them is used"
         );
@@ -2835,6 +2838,7 @@ mod blobs;
 pub(crate) mod evidence;
 pub use evidence::{evidence_device, evidence_prepare, install_evidence};
 mod created;
+pub(crate) mod entry;
 pub(crate) mod host;
 pub(crate) mod samplers;
 pub(crate) mod headroom;

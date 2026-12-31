@@ -83,6 +83,13 @@ struct Row {
     present: u32,
 }
 
+impl Row {
+    fn bind_count(&self) -> u64 {
+        // CLAMPED describes a bind already counted under its primary kind.
+        self.binds[..CLAMPED].iter().sum()
+    }
+}
+
 static BOUND: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 static ROWS: Mutex<Option<HashMap<Tex, Row>>> = Mutex::new(None);
 
@@ -253,8 +260,7 @@ pub(crate) fn report(frames: f64) {
     let b = BOUND.each_ref().map(|n| n.swap(0, Relaxed));
     let mut rows: Vec<(Tex, Row)> =
         ROWS.lock().unwrap_or_else(|e| e.into_inner()).take().map(|r| r.into_iter().collect()).unwrap_or_default();
-    let total = |r: &Row| r.binds.iter().sum::<u64>();
-    rows.sort_unstable_by(|a, b| total(&b.1).cmp(&total(&a.1)).then_with(|| a.0.address.cmp(&b.0.address)));
+    rows.sort_unstable_by(|a, b| b.1.bind_count().cmp(&a.1.bind_count()).then_with(|| a.0.address.cmp(&b.0.address)));
     let level = |l: u32| match l {
         NEVER_READ => "(no read copied)".to_owned(),
         NONE_THERE => "none".to_owned(),
@@ -326,4 +332,17 @@ pub(crate) fn report(frames: f64) {
         two(&HELD),
         two(&HELD_SAME_LEVELS),
     );
+}
+
+#[test]
+fn clamping_does_not_count_a_texture_bind_twice() {
+    let mut missing = Row::default();
+    missing.binds[MISSING] = 3;
+    let mut clamped = Row::default();
+    clamped.binds[FULL] = 1;
+    clamped.binds[MISSING] = 1;
+    clamped.binds[CLAMPED] = 2;
+    assert_eq!(missing.bind_count(), 3);
+    assert_eq!(clamped.bind_count(), 2);
+    assert!(missing.bind_count() > clamped.bind_count());
 }

@@ -16,19 +16,43 @@ const CLOSE_WIDTH: f32 = 102.0;
 const TAB_HEIGHT: f32 = 36.0;
 pub(super) const CLOSE: Rect =
     Rect::new(SIZE.width - 16.0 - CLOSE_WIDTH, (LEAD.y - TAB_HEIGHT) / 2.0, CLOSE_WIDTH, TAB_HEIGHT);
-pub(super) const TAB: TextStyle = TextStyle::new(Face::ItalicBold, 18.0);
+pub(super) const TAB: TextStyle = TextStyle::new(Face::SemiBold, 16.5);
 pub(super) const TITLE: TextStyle = TextStyle::new(Face::Heading, 18.0);
 pub(super) const NOTE: TextStyle = TextStyle::new(Face::Regular, 14.0);
 pub(super) const VALUE: TextStyle = TextStyle::new(Face::SemiBold, 15.5);
 pub(super) const BODY: TextStyle = TextStyle::new(Face::Regular, 14.5);
 pub(super) const RESET: &str = "Reset to default";
 
+const TAB_GAP: f32 = 2.0;
+/// The least room beside a tab's name, both sides together.
+const TAB_SIDES: f32 = 20.0;
+const TABS_X: f32 = LOGO.x + LOGO.width + 16.0;
+
+/// The names of the tabs: smaller rather than cut short, when there is one more
+/// than the bar has room for (the path tracing's).
+pub(super) fn tab_style(view: &SettingsView) -> TextStyle {
+    let names: f32 = view.tabs.iter().map(|name| measure(name, TAB)).sum();
+    // (a hair less, as a size is not measured quite in proportion)
+    let room = CLOSE.x - TABS_X - view.tabs.len() as f32 * (TAB_SIDES + TAB_GAP) - 2.0;
+    if names <= room { TAB } else { TextStyle::new(TAB.face, (TAB.size * room / names).max(14.0)) }
+}
+
 pub(super) fn tabs(view: &SettingsView) -> impl Iterator<Item = (usize, Rect)> + '_ {
-    const GAP: f32 = 2.0;
-    let mut x = LOGO.right() + 16.0;
+    const GAP: f32 = TAB_GAP;
+    const SIDES: f32 = 32.0;
+    let style = tab_style(view);
+    let mut x = TABS_X;
+    // Closer together rather than the last one cut off: every tab stays in sight.
+    let names: f32 = view.tabs.iter().map(|name| measure(name, style)).sum();
+    let sides = ((CLOSE.x - x - names) / view.tabs.len().max(1) as f32 - GAP).min(SIDES);
+    let fits = sides >= TAB_SIDES;
     view.tabs.iter().enumerate().map(move |(i, name)| {
-        let available = (CLOSE.x - x) / (view.tabs.len() - i) as f32 - GAP;
-        let width = (measure(name, TAB) + 32.0).min(available.max(0.0));
+        let width = if fits {
+            measure(name, style) + sides
+        } else {
+            let available = (CLOSE.x - x) / (view.tabs.len() - i) as f32 - GAP;
+            (measure(name, style) + SIDES).min(available.max(0.0))
+        };
         let rect = Rect::new(x, CLOSE.y, width, CLOSE.height);
         x = rect.right() + GAP;
         (i, rect)
@@ -149,8 +173,31 @@ pub(super) fn control_rect(control: &Control, middle: f32) -> Rect {
         Control::Key { text, .. } => {
             place(RIGHT, (measure(text, VALUE) + 24.0).clamp(120.0, CONTROL_WIDTH), BUTTON_HEIGHT)
         }
+        Control::Pad { buttons, look, listening } => {
+            let inside = if *listening || buttons.is_empty() {
+                measure(pad_text(buttons, *listening), VALUE)
+            } else {
+                crate::pad::row_width(buttons, *look, PAD_ICON, PAD_GAP)
+            };
+            place(RIGHT, (inside + 24.0).clamp(120.0, CONTROL_WIDTH), BUTTON_HEIGHT)
+        }
         Control::Button(text) => place(RIGHT, button_width(text), BUTTON_HEIGHT),
         _ => place(RIGHT, CONTROL_WIDTH, BUTTON_HEIGHT),
+    }
+}
+
+/// How high a button's picture is in a [`Control::Pad`], and the room between two.
+pub(super) const PAD_ICON: f32 = 26.0;
+pub(super) const PAD_GAP: f32 = 5.0;
+
+/// What a [`Control::Pad`] says instead of pictures.
+pub(super) fn pad_text(buttons: &[u8], listening: bool) -> &'static str {
+    if listening {
+        "Press a button"
+    } else if buttons.is_empty() {
+        "None"
+    } else {
+        ""
     }
 }
 
@@ -188,8 +235,11 @@ pub(super) fn label(setting: &Setting, control: Rect) -> Label {
 
 pub(super) const DOT_RADIUS: f32 = 3.5;
 
-pub(super) fn slab(tab: Rect) -> Rect {
-    Rect { x: tab.x + 3.0, width: (tab.width - 6.0).max(0.0), ..tab }
+/// The dark pill around all tabs.
+pub(super) fn menu(view: &SettingsView) -> Option<Rect> {
+    let first = tabs(view).next()?.1;
+    let last = tabs(view).last()?.1;
+    Some(Rect::new(first.x - 4.0, first.y - 4.0, last.right() - first.x + 8.0, first.height + 8.0))
 }
 
 pub(super) fn rule(x: f32, y: f32, right: f32) -> Rect {
@@ -233,7 +283,7 @@ pub(super) fn target(view: &SettingsView, at: Point) -> Option<Target> {
             }
             Control::Switch(_) => return Some(Target::Switch(i)),
             Control::Slider { .. } => return Some(Target::Slider(i, widgets::slider_fraction(rect, at.x))),
-            Control::Key { .. } | Control::Button(_) => return Some(Target::Press(i)),
+            Control::Key { .. } | Control::Pad { .. } | Control::Button(_) => return Some(Target::Press(i)),
             Control::Fixed(_) => {}
         }
     }

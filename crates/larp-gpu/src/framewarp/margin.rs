@@ -455,15 +455,20 @@ fn free_slot<T>(slots: &[Arc<T>]) -> Option<usize> {
     slots.iter().position(|s| Arc::strong_count(s) == 1)
 }
 
-fn target_slot<T>(slots: &[Option<Arc<T>>], matches: impl Fn(&T) -> bool) -> Option<usize> {
-    slots
-        .iter()
-        .position(|s| s.as_deref().is_some_and(&matches))
-        .or_else(|| {
-            slots
-                .iter()
-                .position(|s| s.as_ref().is_none_or(|t| Arc::strong_count(t) == 1))
-        })
+fn target_slot<T>(slots: &mut [Option<Arc<T>>], matches: impl Fn(&T) -> bool) -> Option<usize> {
+    // A list can outlive before_resize. Revisit the old layout even on a
+    // cache hit, once the final guard has retired on the graphics queue.
+    let mut selected = None;
+    for (index, slot) in slots.iter_mut().enumerate() {
+        if let Some(target) = slot {
+            if matches(target) {
+                selected = Some(index);
+            } else if Arc::strong_count(target) == 1 {
+                *slot = None;
+            }
+        }
+    }
+    selected.or_else(|| slots.iter().position(Option::is_none))
 }
 
 fn trim_idle<T>(targets: &mut [Option<Arc<T>>]) -> bool {
@@ -540,7 +545,7 @@ impl Margin {
         // Both presentation paths submit to the same graphics queue. The
         // barriers order each use of the shared textures. Never reconfigure
         // an NGX handle for a different size while it can still be in use.
-        let index = target_slot(&self.targets, |t| t.layout == layout)?;
+        let index = target_slot(&mut self.targets, |t| t.layout == layout)?;
         let entry = &mut self.targets[index];
         if entry.as_ref().is_none_or(|t| t.layout != layout) {
             *entry = None;
@@ -601,8 +606,8 @@ mod idle_target_tests {
 
         assert!(trim_idle(&mut targets));
         assert!(weak.upgrade().is_none());
-        assert_eq!(target_slot(&targets, |&id| id == 1), Some(0));
-        assert_eq!(target_slot(&targets, |_| false), Some(1));
+        assert_eq!(target_slot(&mut targets, |&id| id == 1), Some(0));
+        assert_eq!(target_slot(&mut targets, |_| false), Some(1));
         drop(first);
         assert!(trim_idle(&mut targets));
         drop(second);
@@ -616,10 +621,10 @@ mod idle_target_tests {
         let second = Arc::new(2);
         let mut targets = [Some(first.clone()), Some(second.clone())];
         assert!(trim_idle(&mut targets));
-        assert_eq!(target_slot(&targets, |_| false), None);
+        assert_eq!(target_slot(&mut targets, |_| false), None);
         drop(second);
         assert!(trim_idle(&mut targets));
-        assert_eq!(target_slot(&targets, |_| false), Some(1));
+        assert_eq!(target_slot(&mut targets, |_| false), Some(1));
         drop(first);
         assert!(!trim_idle(&mut targets));
     }

@@ -575,8 +575,9 @@ impl Pair {
 }
 
 pub(super) fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io::Result<()> {
+    let _noted = larp_gpu::disk_read(out.len());
     while !out.is_empty() {
-        match file.seek_read(out, at)? {
+        match super::shield::file_read(|| file.seek_read(out, at))? {
             0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
             n => {
                 out = &mut out[n..];
@@ -1538,8 +1539,8 @@ pub(crate) struct FileId {
 }
 
 impl FileId {
-    pub(super) fn basename(&self) -> Option<&str> {
-        self.path.rsplit(['/', '\\']).next().filter(|name| !name.is_empty())
+    pub(super) fn archive_name(&self) -> String {
+        super::archive_name(&self.path)
     }
 
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
@@ -1881,7 +1882,7 @@ impl Wanted<'_> {
             let first = decoded.map(|d| d.iter().zip(stored).position(|(a, b)| a != b));
             tracing::warn!(
                 mismatches = n,
-                path = &*self.file.path,
+                path = self.file.archive_name(),
                 offset = request.offset,
                 source_size = request.source_size,
                 destination_size = request.destination_size,

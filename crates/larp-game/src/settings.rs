@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-28. Use Normal's seven F10 tabs, layout and controls in Native.
 //! The title's graphics settings the layer offers the player (the
 //! settings file and the menu over the game, `larp_hle::settings`):
 //! where each lies in the title's settings block, its type, the values
@@ -8,6 +9,9 @@
 //! +0x450, whose graphics part is at +0x460, its advanced graphics part
 //! at +0x4E0 and its video part at +0x628. Offsets here are of the
 //! block, as read in the title's code.
+
+/// The title's own 30 FPS cap stays overridden even without an explicit preference.
+pub const DEFAULT_FRAME_RATE: u32 = 60;
 
 /// The size of a settings block.
 pub const BLOCK_SIZE: usize = 0x6F8;
@@ -33,13 +37,15 @@ pub enum Target {
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// AMD Radeon Anti-Lag 2 (`larp_gpu::antilag`): 0 off, 1 on.
+    AntiLag,
     /// Experimental NVIDIA Reflex 2 Frame Warp: 0 off (default), 1 on.
     FrameWarp,
     /// The most Frame Warp turns a frame, in degrees
     /// (`larp_gpu::framewarp::set_reach`).
     FrameWarpReach,
     /// Adaptive pacing of the title's blocking flips
-    /// (`larp_gpu::frame::set_frame_pacing`): 0 off (default), 1 on.
+    /// (`larp_gpu::frame::set_frame_pacing`): 0 off, 1 on (default).
     FramePacing,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
@@ -96,9 +102,15 @@ pub enum Target {
     /// Whether the title's anisotropic samplers filter at 16x
     /// (`larp_gpu::ask_aniso16`): 0 at its own level, 1 at 16x (default).
     AnisotropicFiltering,
+    /// Whether the ray-traced shadows of lamps get our softer filter
+    /// (`larp_gpu::shader_replace::ask_smooth_shadows`): 0 the console's, 1 ours (default).
+    ShadowSmoothing,
     /// Whether reflections are traced on the full grid at every quality level, as the
     /// title's Ultra does (`apps/larp`, `gi_ultra`): 0 the level's own, 1 the full grid.
     FullReflections,
+    /// Whether the title hands its reflections on unfiltered for Ray Reconstruction to clean
+    /// (`larp_gpu::rrraw`): 0 off, 1 on.
+    RawReflections,
     /// The title's first-person camera: 0 off, 1 on.
     FirstPerson,
     /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
@@ -130,17 +142,22 @@ pub enum Target {
     /// Performance overlay size relative to the monitor's text scale.
     PanelScale,
     /// Host virtual key for cycling the performance overlay. Zero disables it.
-    PanelKey,
+    PanelKey(&'static str),
     /// Live override of the launcher rain fix. Default follows LARP_RAIN_FIX.
     RainFix,
     /// When the performance advisor shows alerts or its limiter bar
     /// (`larp_gpu::overlay::advisor::Mode`): 0 off, 1 auto (problems only,
     /// default), 2 always.
     PerfAlerts,
+    PerfOverlay,
     /// How strong one of the pad's sticks is (`larp_hle` `gameinput::sticks`).
     StickSensitivity(Stick),
     /// How one of the pad's sticks answers small moves: 0 linear, 1 quadratic.
     StickCurve(Stick),
+    /// One of the controller's options ([`ControllerOption`]): 0 off, 1 on
+    /// where it does not say otherwise; a button's remap, or what one of a
+    /// DualSense Edge's back buttons presses.
+    Controller(ControllerOption),
 }
 
 /// One of the pad's sticks ([`Target::StickSensitivity`], [`Target::StickCurve`]).
@@ -173,24 +190,59 @@ impl Target {
             Target::NeuralRenderingPreset => Some("auto"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
+            Target::AntiLag => Some("off"),
             Target::FrameWarp => Some("off"),
             Target::FrameWarpReach => Some("1.9"),
-            Target::FramePacing => Some("off"),
+            Target::FramePacing => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::TextureSharpness => Some("sharp"),
             Target::AnisotropicFiltering => Some("on"),
+            Target::ShadowSmoothing => Some("on"),
             Target::FullReflections => Some("off"),
+            Target::RawReflections => Some("off"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
-            Target::ScreenEffect(_) => Some("on"),
+            Target::Controller(ControllerOption::Connection) => Some("auto"),
+            Target::Controller(ControllerOption::VibrationStrength) => Some("10"),
+            Target::Controller(ControllerOption::HapticsBoost) => Some("off"),
+            Target::Controller(ControllerOption::Touchpad) => Some("map and swipes"),
+            Target::Controller(ControllerOption::TouchInvert | ControllerOption::MuteButton | ControllerOption::WantedStars | ControllerOption::SwipeHoldUp | ControllerOption::SwipeHoldDown | ControllerOption::SwipeHoldLeft | ControllerOption::SwipeHoldRight | ControllerOption::AlwaysOnStiffness) => Some("off"),
+            Target::Controller(ControllerOption::TouchSpeed) => Some("5"),
+            Target::Controller(ControllerOption::SpeakerVolume | ControllerOption::TriggerStrength) => Some("10"),
+            Target::Controller(ControllerOption::LightBarColor) => Some("controller's own"),
+            Target::Controller(ControllerOption::JasonLightBar | ControllerOption::LuciaLightBar) => Some("light bar color"),
+            Target::Controller(ControllerOption::AimTrigger | ControllerOption::ShootTrigger | ControllerOption::BrakeTrigger | ControllerOption::GasTrigger) => Some("match trigger strength"),
+            Target::Controller(ControllerOption::SwipeUp) => Some("d-pad up"),
+            Target::Controller(ControllerOption::SwipeDown) => Some("d-pad down"),
+            Target::Controller(ControllerOption::SwipeLeft) => Some("d-pad left"),
+            Target::Controller(ControllerOption::SwipeRight) => Some("d-pad right"),
+            Target::Controller(ControllerOption::RemapCross | ControllerOption::RemapDriveCross | ControllerOption::RemapBoatCross | ControllerOption::RemapFlyCross | ControllerOption::RemapDroneCross) => Some("cross / A"),
+            Target::Controller(ControllerOption::RemapCircle | ControllerOption::RemapDriveCircle | ControllerOption::RemapBoatCircle | ControllerOption::RemapFlyCircle | ControllerOption::RemapDroneCircle) => Some("circle / B"),
+            Target::Controller(ControllerOption::RemapSquare | ControllerOption::RemapDriveSquare | ControllerOption::RemapBoatSquare | ControllerOption::RemapFlySquare | ControllerOption::RemapDroneSquare) => Some("square / X"),
+            Target::Controller(ControllerOption::RemapTriangle | ControllerOption::RemapDriveTriangle | ControllerOption::RemapBoatTriangle | ControllerOption::RemapFlyTriangle | ControllerOption::RemapDroneTriangle) => Some("triangle / Y"),
+            Target::Controller(ControllerOption::RemapL1 | ControllerOption::RemapDriveL1 | ControllerOption::RemapBoatL1 | ControllerOption::RemapFlyL1 | ControllerOption::RemapDroneL1) => Some("L1 / LB"),
+            Target::Controller(ControllerOption::RemapR1 | ControllerOption::RemapDriveR1 | ControllerOption::RemapBoatR1 | ControllerOption::RemapFlyR1 | ControllerOption::RemapDroneR1) => Some("R1 / RB"),
+            Target::Controller(ControllerOption::RemapL2 | ControllerOption::RemapDriveL2 | ControllerOption::RemapBoatL2 | ControllerOption::RemapFlyL2 | ControllerOption::RemapDroneL2) => Some("L2 / LT"),
+            Target::Controller(ControllerOption::RemapR2 | ControllerOption::RemapDriveR2 | ControllerOption::RemapBoatR2 | ControllerOption::RemapFlyR2 | ControllerOption::RemapDroneR2) => Some("R2 / RT"),
+            Target::Controller(ControllerOption::RemapL3 | ControllerOption::RemapDriveL3 | ControllerOption::RemapBoatL3 | ControllerOption::RemapFlyL3 | ControllerOption::RemapDroneL3) => Some("L3 / LS"),
+            Target::Controller(ControllerOption::RemapR3 | ControllerOption::RemapDriveR3 | ControllerOption::RemapBoatR3 | ControllerOption::RemapFlyR3 | ControllerOption::RemapDroneR3) => Some("R3 / RS"),
+            Target::Controller(ControllerOption::RemapUp | ControllerOption::RemapDriveUp | ControllerOption::RemapBoatUp | ControllerOption::RemapFlyUp | ControllerOption::RemapDroneUp) => Some("d-pad up"),
+            Target::Controller(ControllerOption::RemapDown | ControllerOption::RemapDriveDown | ControllerOption::RemapBoatDown | ControllerOption::RemapFlyDown | ControllerOption::RemapDroneDown) => Some("d-pad down"),
+            Target::Controller(ControllerOption::RemapLeft | ControllerOption::RemapDriveLeft | ControllerOption::RemapBoatLeft | ControllerOption::RemapFlyLeft | ControllerOption::RemapDroneLeft) => Some("d-pad left"),
+            Target::Controller(ControllerOption::RemapRight | ControllerOption::RemapDriveRight | ControllerOption::RemapBoatRight | ControllerOption::RemapFlyRight | ControllerOption::RemapDroneRight) => Some("d-pad right"),
+            Target::Controller(ControllerOption::RemapOptions | ControllerOption::RemapDriveOptions | ControllerOption::RemapBoatOptions | ControllerOption::RemapFlyOptions | ControllerOption::RemapDroneOptions) => Some("options / Menu"),
+            Target::Controller(ControllerOption::RemapTouchpad | ControllerOption::RemapDriveTouchpad | ControllerOption::RemapBoatTouchpad | ControllerOption::RemapFlyTouchpad | ControllerOption::RemapDroneTouchpad) => Some("touchpad click / View"),
+            Target::Controller(ControllerOption::LeftPaddle | ControllerOption::RightPaddle | ControllerOption::LeftFn | ControllerOption::RightFn) => Some("off"),
+            Target::ScreenEffect(_) | Target::Controller(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
-            Target::PanelKey => Some("f9"),
+            Target::PanelKey(default) => Some(default),
             Target::PerfAlerts => Some("auto"),
+            Target::PerfOverlay => Some("off"),
             Target::ColorFilter => Some("0%"),
             Target::StickCurve(_) => Some("linear"),
             Target::DrawScale
@@ -208,6 +260,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::FramePacing
@@ -230,7 +283,9 @@ impl Target {
             | Target::TextureDetail
             | Target::TextureSharpness
             | Target::AnisotropicFiltering
+            | Target::ShadowSmoothing
             | Target::FullReflections
+            | Target::RawReflections
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -242,12 +297,191 @@ impl Target {
             | Target::ColorFilter
             | Target::PanelScale
             | Target::RainFix
-            | Target::PanelKey
+            | Target::PanelKey(_)
             | Target::PerfAlerts
+            | Target::PerfOverlay
             | Target::StickSensitivity(_)
-            | Target::StickCurve(_) => false,
+            | Target::StickCurve(_)
+            | Target::Controller(_) => false,
         }
     }
+}
+
+/// An option of the controller that the title's menus do not have
+/// ([`Target::Controller`]): those of the PS5 build's menus that the Xbox
+/// build has not, what each button presses, and a DualSense Edge's back
+/// buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControllerOption {
+    /// The light bar shows the title's colours (police pursuit).
+    LightBar,
+    /// Phone, calls, GPS and police radio play on the controller's speaker:
+    /// 0 off, 1 there alone, 2 on the normal output too.
+    Speaker,
+    /// The police radio among them.
+    CopScanner,
+    /// How the pad's haptics and speaker reach it: 0 the cable while it is
+    /// in, 1 Bluetooth, 2 the cable alone.
+    Connection,
+    /// How strong a DualSense vibrates (Vibration Strength), the same over USB
+    /// and Bluetooth, as a part of a PS5's at its default: the default 10 is
+    /// 1, 1 to 9 a tenth each, 0 off.
+    VibrationStrength,
+    /// Times how much Vibration Strength goes (Haptics Boost): off 1, as on a
+    /// PS5, up to 10 at max, about an Xbox controller's.
+    HapticsBoost,
+    /// What fingers on the touchpad do: 0 nothing, 1 the map, 2 the map and
+    /// D-pad swipes (the default), 3 the swipes alone.
+    Touchpad,
+    /// Whether the map goes along with a finger on the touchpad, rather than
+    /// the view: off unless chosen.
+    TouchInvert,
+    /// How far the touchpad moves the map and how short a swipe may be: 1 unless
+    /// chosen.
+    TouchSpeed,
+    /// The volume of the controller's speaker, as its report carries it: the
+    /// PS5's own, the loudest there is, unless chosen.
+    SpeakerVolume,
+    /// What a press of the mute button mutes: 0 nothing, 1 the controller's
+    /// speaker. Nothing unless chosen.
+    MuteButton,
+    /// How strong the adaptive triggers are: 10 as the title has them, 0 off.
+    /// The launcher's choice, else 10, unless chosen.
+    TriggerStrength,
+    /// The light bar's colour while the title does not light it: 1 to 7, in the
+    /// menu's order. The controller's own, or the launcher's, unless chosen.
+    LightBarColor,
+    /// The phone's sounds, calls and the GPS among the speaker's.
+    PhoneSpeaker,
+    /// What a swipe on the touchpad presses during gameplay: 0 nothing, 1 to 16
+    /// in the menu's order. Its D-pad direction unless chosen.
+    SwipeUp,
+    SwipeDown,
+    SwipeLeft,
+    SwipeRight,
+    /// What is held down while the finger stays after the swipe: nothing more
+    /// than the swipe unless chosen.
+    SwipeHoldUp,
+    SwipeHoldDown,
+    SwipeHoldLeft,
+    SwipeHoldRight,
+    /// The light bar's colour while the player is Jason, or Lucia: as Light Bar
+    /// Color's, 1 to 7. That one unless chosen.
+    JasonLightBar,
+    LuciaLightBar,
+    /// The wanted stars on a DualSense's player lights: off unless chosen.
+    WantedStars,
+    /// Each trigger's own strength (as [`Self::TriggerStrength`], 0 off): L2
+    /// and R2 on foot and as a passenger, and in the driver's seat. Trigger
+    /// Strength's unless chosen, and wherever the seat is not sure.
+    AimTrigger,
+    ShootTrigger,
+    BrakeTrigger,
+    GasTrigger,
+    /// A light, steady resistance on both triggers while the title sets none
+    /// on them: 1 to 10, off unless chosen.
+    AlwaysOnStiffness,
+    /// What each button presses on foot, and in a seat whose set has nothing chosen:
+    /// 1 to 16, in the order of [`ControllerOption::RemapCross`] and on. Itself unless chosen.
+    RemapCross,
+    RemapCircle,
+    RemapSquare,
+    RemapTriangle,
+    RemapL1,
+    RemapR1,
+    RemapL2,
+    RemapR2,
+    RemapL3,
+    RemapR3,
+    RemapUp,
+    RemapDown,
+    RemapLeft,
+    RemapRight,
+    RemapOptions,
+    RemapTouchpad,
+    /// What each button presses driving a car or a bike:
+    /// 1 to 16, in the order of [`ControllerOption::RemapDriveCross`] and on. Itself unless chosen.
+    RemapDriveCross,
+    RemapDriveCircle,
+    RemapDriveSquare,
+    RemapDriveTriangle,
+    RemapDriveL1,
+    RemapDriveR1,
+    RemapDriveL2,
+    RemapDriveR2,
+    RemapDriveL3,
+    RemapDriveR3,
+    RemapDriveUp,
+    RemapDriveDown,
+    RemapDriveLeft,
+    RemapDriveRight,
+    RemapDriveOptions,
+    RemapDriveTouchpad,
+    /// What each button presses steering a boat:
+    /// 1 to 16, in the order of [`ControllerOption::RemapBoatCross`] and on. Itself unless chosen.
+    RemapBoatCross,
+    RemapBoatCircle,
+    RemapBoatSquare,
+    RemapBoatTriangle,
+    RemapBoatL1,
+    RemapBoatR1,
+    RemapBoatL2,
+    RemapBoatR2,
+    RemapBoatL3,
+    RemapBoatR3,
+    RemapBoatUp,
+    RemapBoatDown,
+    RemapBoatLeft,
+    RemapBoatRight,
+    RemapBoatOptions,
+    RemapBoatTouchpad,
+    /// What each button presses flying a plane, a helicopter or a blimp:
+    /// 1 to 16, in the order of [`ControllerOption::RemapFlyCross`] and on. Itself unless chosen.
+    RemapFlyCross,
+    RemapFlyCircle,
+    RemapFlySquare,
+    RemapFlyTriangle,
+    RemapFlyL1,
+    RemapFlyR1,
+    RemapFlyL2,
+    RemapFlyR2,
+    RemapFlyL3,
+    RemapFlyR3,
+    RemapFlyUp,
+    RemapFlyDown,
+    RemapFlyLeft,
+    RemapFlyRight,
+    RemapFlyOptions,
+    RemapFlyTouchpad,
+    /// What each button presses flying a drone:
+    /// 1 to 16, in the order of [`ControllerOption::RemapDroneCross`] and on. Itself unless chosen.
+    RemapDroneCross,
+    RemapDroneCircle,
+    RemapDroneSquare,
+    RemapDroneTriangle,
+    RemapDroneL1,
+    RemapDroneR1,
+    RemapDroneL2,
+    RemapDroneR2,
+    RemapDroneL3,
+    RemapDroneR3,
+    RemapDroneUp,
+    RemapDroneDown,
+    RemapDroneLeft,
+    RemapDroneRight,
+    RemapDroneOptions,
+    RemapDroneTouchpad,
+    /// The pad button each back button of a DualSense Edge presses beside its
+    /// own: 1 to 16, in the order of the remap options. None unless chosen.
+    LeftPaddle,
+    RightPaddle,
+    LeftFn,
+    RightFn,
+}
+
+impl ControllerOption {
+    /// How many there are: each has its number, from 0.
+    pub const COUNT: usize = ControllerOption::RightFn as usize + 1;
 }
 
 /// One of the title's screen effects the layer can leave out ([`Target::ScreenEffect`]).
@@ -279,6 +513,36 @@ pub fn size_of(v: f64) -> (u32, u32) {
     let n = v as u64;
     ((n >> 16) as u32, (n & 0xFFFF) as u32)
 }
+
+// VODKA Continued, 2026-12-28. Adapt Sinkleberg's Native resolution support from #446.
+// https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/2b9d225b324ad83f509d78e513712018cde08bbd
+/// Output presets understood by both renderers and their launchers.
+pub const RESOLUTIONS: &[Choice] = &[
+    c("5120x2160", size(5120, 2160)),
+    c("5120x1440", size(5120, 1440)),
+    c("3840x2400", size(3840, 2400)),
+    c("3840x2160", size(3840, 2160)),
+    c("3840x1600", size(3840, 1600)),
+    c("3840x1080", size(3840, 1080)),
+    c("3440x1440", size(3440, 1440)),
+    c("2880x1920", size(2880, 1920)),
+    c("2880x1800", size(2880, 1800)),
+    c("2560x1600", size(2560, 1600)),
+    c("2560x1440", size(2560, 1440)),
+    c("2560x1080", size(2560, 1080)),
+    c("2160x1440", size(2160, 1440)),
+    c("1920x1200", size(1920, 1200)),
+    c("1920x1080", size(1920, 1080)),
+    c("1680x1050", size(1680, 1050)),
+    c("1664x936", size(1664, 936)),
+    c("1600x1200", size(1600, 1200)),
+    c("1600x900", size(1600, 900)),
+    c("1440x1080", size(1440, 1080)),
+    c("1440x900", size(1440, 900)),
+    c("1280x960", size(1280, 960)),
+    c("1280x800", size(1280, 800)),
+    c("1280x720", size(1280, 720)),
+];
 
 /// The output sizes in the title's own fixed mode list (all 16:9). Any
 /// other size of the Resolution option needs `larp-ultrawide`'s
@@ -339,6 +603,15 @@ pub fn aspect_group(w: u32, h: u32) -> Option<Aspect> {
         let (a, b) = (u64::from(w) * y, u64::from(h) * x);
         (a.max(b) * 100 <= a.min(b) * 103).then_some(group)
     })
+}
+
+/// Whether a 3840x2160 output gets a separate interface plane too
+/// (`LARP_4K_UI_PLANE=1`), as every other size has. The scene plane then has no
+/// interface in it, which Reflex 2 Frame Warp needs. Off by default: the title
+/// draws its interface into the 4K picture itself and needs 64 MiB less.
+pub fn plane_at_4k() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_4K_UI_PLANE").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The largest the title's UI plane (its second set of back buffers) gets
@@ -409,6 +682,9 @@ pub enum Page {
     Picture,
     /// Fields the title reads whose effect on this host is not known.
     Untested,
+    /// The controller's options: the DualSense's, what each button presses,
+    /// and a DualSense Edge's back buttons.
+    Controller,
 }
 
 /// One value offered: its text in the file and the menu, and the number
@@ -442,7 +718,7 @@ impl Setting {
     /// Shared by settings.ini readers in the launcher and runtime. Aliases
     /// resolve only to declared choices, never an arbitrary virtual key.
     pub fn choice_index(&self, value: &str) -> Option<usize> {
-        let value = if self.target == Target::PanelKey {
+        let value = if matches!(self.target, Target::PanelKey(_)) {
             match value.to_ascii_lowercase().as_str() {
                 "none" | "disabled" => "off",
                 "ins" => "insert",
@@ -473,6 +749,25 @@ impl Setting {
         false
     }
 
+    /// Whether a settings profile carries it. The controller's options are
+    /// this PC's own, and older launchers refuse a profile with a key they do
+    /// not know. Overlay position and opacity are newly exposed to the
+    /// launcher and stay out of shared profiles until a release reads them,
+    /// as does the smoothing of lamp shadows.
+    pub fn in_profiles(&self) -> bool {
+        !matches!(self.page, Page::Controller) && !matches!(self.key, "panel_position" | "overlay_opacity" | "shadow_smoothing")
+    }
+
+    /// The default shown for this option: the overlay options share
+    /// [`Target::PanelScale`] but each has its own default.
+    pub fn layer_default(&self) -> Option<&'static str> {
+        match self.key {
+            "panel_position" => Some("top-left"),
+            "overlay_opacity" => Some("80%"),
+            "frame_rate" => Some("60"),
+            _ => self.target.layer_default(),
+        }
+    }
 
     /// Whether the option is given at the launch alone, by its environment
     /// variable: the output size, which the launcher passes through
@@ -503,6 +798,61 @@ macro_rules! numbers {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+
+/// Haptics Boost's levels, times Vibration Strength: off is as on a PS5, max
+/// ten times that, as far as the controller goes without buzz or engine
+/// sound, and the others evenly between.
+pub const HAPTICS_BOOSTS: &[Choice] =
+    &[c("off", 1.0), c("low", 3.25), c("medium", 5.5), c("high", 7.75), c("max", 10.0)];
+
+/// What a controller button presses ([`ControllerOption::RemapCross`] and on):
+/// any of them, in this order, by its PlayStation and Xbox names.
+const ANY_BUTTON: &[Choice] = &[
+    c("cross / A", 1.0),
+    c("circle / B", 2.0),
+    c("square / X", 3.0),
+    c("triangle / Y", 4.0),
+    c("L1 / LB", 5.0),
+    c("R1 / RB", 6.0),
+    c("L2 / LT", 7.0),
+    c("R2 / RT", 8.0),
+    c("L3 / LS", 9.0),
+    c("R3 / RS", 10.0),
+    c("d-pad up", 11.0),
+    c("d-pad down", 12.0),
+    c("d-pad left", 13.0),
+    c("d-pad right", 14.0),
+    c("options / Menu", 15.0),
+    c("touchpad click / View", 16.0),
+];
+
+/// The light bar colours a player can choose, in the menu's order.
+const LIGHT_BAR_COLORS: &[Choice] = &[
+    c("blue", 1.0), c("red", 2.0), c("amber", 3.0), c("magenta", 4.0), c("green", 5.0), c("purple", 6.0),
+    c("white", 7.0),
+];
+
+/// The pad buttons a back button can press.
+const PAD_BUTTONS: &[Choice] = &[
+    c("off", 0.0), c("cross", 1.0), c("circle", 2.0), c("square", 3.0), c("triangle", 4.0), c("L1", 5.0),
+    c("R1", 6.0), c("L2", 7.0), c("R2", 8.0), c("L3", 9.0), c("R3", 10.0), c("d-pad up", 11.0),
+    c("d-pad down", 12.0), c("d-pad left", 13.0), c("d-pad right", 14.0), c("options", 15.0), c("touchpad click", 16.0),
+];
+
+/// Always On Stiffness: off, then 1 (barely there) to 10 (the full 8 of 8).
+const STIFFNESS_LEVELS: &[Choice] = &[
+    c("off", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("5", 5.0), c("6", 6.0), c("7", 7.0),
+    c("8", 8.0), c("9", 9.0), c("10", 10.0),
+];
+
+/// Trigger Strength's levels, which each trigger's own strength shares: 10
+/// is as on PS5, 11 to 20 stronger, up to the controller's full at 20.
+const TRIGGER_LEVELS: &[Choice] = &[
+    c("off", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("5", 5.0), c("6", 6.0), c("7", 7.0),
+    c("8", 8.0), c("9", 9.0), c("10", 10.0), c("11", 11.0), c("12", 12.0), c("13", 13.0), c("14", 14.0),
+    c("15", 15.0), c("16", 16.0), c("17", 17.0), c("18", 18.0), c("19", 19.0), c("20", 20.0),
+];
+
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -519,7 +869,7 @@ const DRAW_SCALE: &[Choice] = &[
     c("125%", 1.25),
     c("150%", 1.50),
 ];
-// Virtual keys in menu order. F10 belongs to the settings menu.
+// The overlay takes precedence over F5 through F8. Reserve F10 for menu recovery.
 const PANEL_KEYS: &[Choice] = &[
     c("f1", 0x70 as f64),
     c("f2", 0x71 as f64),
@@ -548,6 +898,31 @@ const PANEL_SCALES: &[Choice] = &[
     c("125%", 1.25),
     c("150%", 1.50),
     c("200%", 2.0),
+];
+/// Performance overlay position; values follow `PanelPosition` in `larp-gpu`.
+const PANEL_POSITIONS: &[Choice] = &[
+    c("top-left", 0.0),
+    c("top-right", 1.0),
+    c("bottom-left", 2.0),
+    c("bottom-right", 3.0),
+    c("top-center", 4.0),
+    c("bottom-center", 5.0),
+];
+/// Opacity of the performance overlay, settings and notices.
+const OVERLAY_OPACITIES: &[Choice] = &[
+    c("40%", 0.40),
+    c("45%", 0.45),
+    c("50%", 0.50),
+    c("55%", 0.55),
+    c("60%", 0.60),
+    c("65%", 0.65),
+    c("70%", 0.70),
+    c("75%", 0.75),
+    c("80%", 0.80),
+    c("85%", 0.85),
+    c("90%", 0.90),
+    c("95%", 0.95),
+    c("100%", 1.0),
 ];
 
 /// `perf_alerts`, in the order the launcher and F10 offer them.
@@ -645,32 +1020,7 @@ pub const SETTINGS: &[Setting] = &[
         // patches for them, which put the size in the list and give the
         // camera, the UI and the render pools its aspect.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
-        choices: &[
-            c("5120x2160", size(5120, 2160)),
-            c("5120x1440", size(5120, 1440)),
-            c("3840x2400", size(3840, 2400)),
-            c("3840x2160", size(3840, 2160)),
-            c("3840x1600", size(3840, 1600)),
-            c("3840x1080", size(3840, 1080)),
-            c("3440x1440", size(3440, 1440)),
-            c("2880x1920", size(2880, 1920)),
-            c("2880x1800", size(2880, 1800)),
-            c("2560x1600", size(2560, 1600)),
-            c("2560x1440", size(2560, 1440)),
-            c("2560x1080", size(2560, 1080)),
-            c("2160x1440", size(2160, 1440)),
-            c("1920x1200", size(1920, 1200)),
-            c("1920x1080", size(1920, 1080)),
-            c("1680x1050", size(1680, 1050)),
-            c("1664x936", size(1664, 936)),
-            c("1600x1200", size(1600, 1200)),
-            c("1600x900", size(1600, 900)),
-            c("1440x1080", size(1440, 1080)),
-            c("1440x900", size(1440, 900)),
-            c("1280x960", size(1280, 960)),
-            c("1280x800", size(1280, 800)),
-            c("1280x720", size(1280, 720)),
-        ],
+        choices: RESOLUTIONS,
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
         env: Some("LARP_RESOLUTION"),
     },
@@ -760,7 +1110,7 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("20", 20.0), c("30", 30.0), c("40", 40.0), c("60", 60.0), c("120", 120.0)],
+        choices: &[c("20", 20.0), c("25", 25.0), c("30", 30.0), c("40", 40.0), c("60", 60.0), c("120", 120.0)],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
@@ -842,6 +1192,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_RR"),
+    },
+    Setting {
+        key: "raw_reflections",
+        page: Page::Picture,
+        label: "Raw reflections",
+        about: "Sharper, fuller reflections: the title hands them on unfiltered and Ray Reconstruction cleans them. Costs GPU time. Needs DLSS with ray_reconstruction on at the start; both stay on while they run.",
+        target: Target::RawReflections,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("the title is patched for it at the start"),
+        env: Some("LARP_RR_RAW"),
     },
     Setting {
         key: "neural_rendering",
@@ -957,7 +1317,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50 or MFG-Unlocker), AMD FSR (2x on any card), or Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\ beside vodka.exe; takes effect on restart).",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50 or MFG-Unlocker), AMD FSR (2x on any card), or Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\ beside vodka-continued.exe; takes effect on restart).",
         target: Target::FrameGenerator,
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
         when: When::Now,
@@ -972,6 +1332,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
         env: Some("LARP_REFLEX"),
+    },
+    Setting {
+        key: "anti_lag",
+        page: Page::Picture,
+        label: "AMD Anti-Lag 2",
+        about: "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. AMD cards. Off by itself while frame generation runs.",
+        target: Target::AntiLag,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_ANTI_LAG"),
     },
     Setting {
         key: "frame_warp",
@@ -1024,6 +1394,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_ANISO_16"),
     },
     Setting {
+        key: "shadow_smoothing",
+        page: Page::Picture,
+        label: "Smooth lamp shadows",
+        about: "Softens the grainy edges of ray-traced lamp shadows. Only with Ray-traced local shadows (rt_local_shadows) on Medium or higher. Costs some GPU time.",
+        target: Target::ShadowSmoothing,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("the filter's program is chosen once, at start"),
+        env: Some("LARP_SHADOW_SMOOTHING"),
+    },
+    Setting {
         key: "full_reflections",
         page: Page::Picture,
         label: "Full-detail reflections",
@@ -1047,9 +1427,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "first_person",
         page: Page::Picture,
         label: "First-person view",
-        about: "Switches to the character's view on foot and while driving. F7 also toggles it. Game build 1.0.2.1 only.",
+        about: "Switches to the character's view: everywhere, or only in vehicles. Game build 1.0.2.1 only.",
         target: Target::FirstPerson,
-        choices: SWITCH,
+        choices: &[c("off", 0.0), c("on", 1.0), c("vehicles", 2.0)],
         when: When::Now,
         env: Some("LARP_FIRST_PERSON"),
     },
@@ -1257,6 +1637,36 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "menu_key",
+        page: Page::Picture,
+        label: "Settings menu key",
+        about: "Open or close settings. Reset to restore F10.",
+        target: Target::PanelKey("f10"),
+        choices: &[PANEL_KEYS[0], PANEL_KEYS[1], PANEL_KEYS[2], PANEL_KEYS[3], c("f10", 121.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "first_person_key",
+        page: Page::Picture,
+        label: "First-person key",
+        about: "Choose Off to free F7 for another action.",
+        target: Target::PanelKey("f7"),
+        choices: &[c("f7", 118.0), c("off", 0.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "perf_overlay",
+        page: Page::Picture,
+        label: "Performance overlay",
+        about: "Show a compact frame rate display or detailed performance statistics.",
+        target: Target::PerfOverlay,
+        choices: &[c("off", 0.0), c("simple", 1.0), c("full", 2.0)],
+        when: When::Now,
+        env: Some("LARP_PERF_OVERLAY"),
+    },
+    Setting {
         key: "panel_scale",
         page: Page::Picture,
         label: "Performance overlay size",
@@ -1271,7 +1681,7 @@ pub const SETTINGS: &[Setting] = &[
         page: Page::Picture,
         label: "Performance overlay key",
         about: "Cycle the performance overlay between Off, Simple and Full. Choose Off to disable the shortcut.",
-        target: Target::PanelKey,
+        target: Target::PanelKey("f9"),
         choices: PANEL_KEYS,
         when: When::Now,
         env: Some("LARP_PANEL_KEY"),
@@ -1285,6 +1695,29 @@ pub const SETTINGS: &[Setting] = &[
         choices: PERF_ALERTS,
         when: When::Now,
         env: None,
+    },
+
+
+
+    Setting {
+        key: "panel_position",
+        page: Page::Picture,
+        label: "Performance overlay position",
+        about: "Choose where on the screen to show the performance overlay.",
+        target: Target::PanelScale,
+        choices: PANEL_POSITIONS,
+        when: When::Now,
+        env: Some("LARP_PANEL_POSITION"),
+    },
+    Setting {
+        key: "overlay_opacity",
+        page: Page::Picture,
+        label: "Overlay opacity",
+        about: "Lower values show more of the game behind the performance overlay, settings and notices. Text stays solid.",
+        target: Target::PanelScale,
+        choices: OVERLAY_OPACITIES,
+        when: When::Now,
+        env: Some("LARP_OVERLAY_OPACITY"),
     },
     Setting {
         key: "left_stick_sensitivity",
@@ -1411,7 +1844,1183 @@ pub const SETTINGS: &[Setting] = &[
     untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Now),
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    Setting {
+        key: "controller_light_bar",
+        page: Page::Controller,
+        label: "Light bar effect",
+        about: "Police lights on the light bar. Turn this off to keep your Light bar color on all the time. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::LightBar),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_light_bar_color",
+        page: Page::Controller,
+        label: "Light bar color",
+        about: "Not on PS5. The light bar's color while the police are not chasing you. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::LightBarColor),
+        choices: LIGHT_BAR_COLORS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_light_bar_jason",
+        page: Page::Controller,
+        label: "Jason's light bar color",
+        about: "Not on PS5. Instead of Light bar color while you play Jason. Police lights still win. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::JasonLightBar),
+        choices: LIGHT_BAR_COLORS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_light_bar_lucia",
+        page: Page::Controller,
+        label: "Lucia's light bar color",
+        about: "Not on PS5. Instead of Light bar color while you play Lucia. Police lights still win. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::LuciaLightBar),
+        choices: LIGHT_BAR_COLORS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_wanted_stars",
+        page: Page::Controller,
+        label: "Wanted stars on player lights",
+        about: "DualSense only, not on PS5. Player lights show wanted stars like PS5 player numbers. All off with none, all five blink at six.",
+        target: Target::Controller(ControllerOption::WantedStars),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_speaker",
+        page: Page::Controller,
+        label: "Controller speaker",
+        about: "DualSense: phone, calls, GPS and police radio on its speaker, or on your normal output too. Off with headphones in the controller.",
+        target: Target::Controller(ControllerOption::Speaker),
+        choices: &[c("off", 0.0), c("on", 1.0), c("both", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_speaker_volume",
+        page: Page::Controller,
+        label: "Controller speaker volume",
+        about: "DualSense: how loud its speaker is, 1 to 10. Needs Controller speaker on.",
+        target: Target::Controller(ControllerOption::SpeakerVolume),
+        choices: &[
+            c("1", 64.0), c("2", 68.0), c("3", 72.0), c("4", 76.0), c("5", 80.0), c("6", 84.0), c("7", 88.0),
+            c("8", 92.0), c("9", 96.0), c("10", 100.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_mute_button",
+        page: Page::Controller,
+        label: "Mute button",
+        about: "DualSense: a press moves its speaker's sounds to the normal output, or back. Lit while muted.",
+        target: Target::Controller(ControllerOption::MuteButton),
+        choices: &[c("off", 0.0), c("controller speaker", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_speaker_phone",
+        page: Page::Controller,
+        label: "Controller phone and GPS",
+        about: "DualSense: phone, calls and GPS play on the controller. Needs Controller speaker on.",
+        target: Target::Controller(ControllerOption::PhoneSpeaker),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_cop_scanner",
+        page: Page::Controller,
+        label: "Controller cop scanner",
+        about: "DualSense: the cop scanner plays on the controller. Needs Controller speaker on.",
+        target: Target::Controller(ControllerOption::CopScanner),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_connection",
+        page: Page::Controller,
+        label: "Controller connection",
+        about: "Auto: cable if it's in, else Bluetooth. Bluetooth: always wireless. USB: no haptics or sound without cable. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::Connection),
+        choices: &[c("auto", 0.0), c("bluetooth", 1.0), c("usb", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_vibration_strength",
+        page: Page::Controller,
+        label: "Vibration strength",
+        about: "DualSense, on top of the game's own vibration setting: off there is off here. A low Windows volume for the controller makes it weaker.",
+        target: Target::Controller(ControllerOption::VibrationStrength),
+        choices: &[
+            c("off", 0.0), c("1", 0.1), c("2", 0.2), c("3", 0.3), c("4", 0.4), c("5", 0.5), c("6", 0.6),
+            c("7", 0.7), c("8", 0.8), c("9", 0.9), c("10", 1.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_haptics_boost",
+        page: Page::Controller,
+        label: "Haptics boost",
+        about: "DualSense, USB and Bluetooth. Makes vibration stronger than on PS5, up to about Xbox strength at Max.",
+        target: Target::Controller(ControllerOption::HapticsBoost),
+        choices: HAPTICS_BOOSTS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_trigger_strength",
+        page: Page::Controller,
+        label: "Trigger strength",
+        about: "DualSense: how strong the adaptive triggers are. 10 is as on PS5. Above 10: stronger than PS5, uses more battery.",
+        target: Target::Controller(ControllerOption::TriggerStrength),
+        choices: TRIGGER_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_trigger_aim",
+        page: Page::Controller,
+        label: "Aim trigger",
+        about: "Not on PS5. L2 on foot and as a passenger. Default and when unsure: Trigger strength. Above 10: stronger than PS5, uses more battery.",
+        target: Target::Controller(ControllerOption::AimTrigger),
+        choices: TRIGGER_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_trigger_shoot",
+        page: Page::Controller,
+        label: "Shoot trigger",
+        about: "Not on PS5. R2 on foot and as a passenger. Default and when unsure: Trigger strength. Above 10: stronger than PS5, uses more battery.",
+        target: Target::Controller(ControllerOption::ShootTrigger),
+        choices: TRIGGER_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_trigger_brake",
+        page: Page::Controller,
+        label: "Brake trigger",
+        about: "Not on PS5. L2 in the driver's seat of any vehicle. Default and when unsure: Trigger strength. Above 10: stronger than PS5, uses more battery.",
+        target: Target::Controller(ControllerOption::BrakeTrigger),
+        choices: TRIGGER_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_trigger_gas",
+        page: Page::Controller,
+        label: "Gas trigger",
+        about: "Not on PS5. R2 in the driver's seat of any vehicle. Default and when unsure: Trigger strength. Above 10: stronger than PS5, uses more battery.",
+        target: Target::Controller(ControllerOption::GasTrigger),
+        choices: TRIGGER_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_trigger_stiffness",
+        page: Page::Controller,
+        label: "Always on stiffness",
+        about: "Not on PS5, uses more battery. Steady resistance on both triggers, 10 is full. Adds to light game effects. Off in menus, the map and F10.",
+        target: Target::Controller(ControllerOption::AlwaysOnStiffness),
+        choices: STIFFNESS_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_touchpad",
+        page: Page::Controller,
+        label: "Touchpad",
+        about: "Not on PS5. One finger moves around the map, two zoom it. Swipes are D-pad presses outside the map. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::Touchpad),
+        choices: &[c("off", 0.0), c("map", 1.0), c("swipes", 3.0), c("map and swipes", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_touchpad_sensitivity",
+        page: Page::Controller,
+        label: "Touchpad sensitivity",
+        about: "How fast the touchpad moves and zooms the map, 1 to 10. Higher also takes shorter swipes. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::TouchSpeed),
+        choices: &[
+            c("1", 0.3), c("2", 0.45), c("3", 0.6), c("4", 0.8), c("5", 1.0), c("6", 1.25), c("7", 1.5),
+            c("8", 1.9), c("9", 2.4), c("10", 3.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_touchpad_invert",
+        page: Page::Controller,
+        label: "Invert touchpad map",
+        about: "Off: you move across the map the way your finger goes. On: your finger pulls the map along. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::TouchInvert),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_swipe_up",
+        page: Page::Controller,
+        label: "Swipe up",
+        about: "What this swipe on the touchpad presses while you play. Needs Swipes on under Touchpad. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::SwipeUp),
+        choices: PAD_BUTTONS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_swipe_down",
+        page: Page::Controller,
+        label: "Swipe down",
+        about: "What this swipe on the touchpad presses while you play. Needs Swipes on under Touchpad. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::SwipeDown),
+        choices: PAD_BUTTONS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_swipe_left",
+        page: Page::Controller,
+        label: "Swipe left",
+        about: "What this swipe on the touchpad presses while you play. Needs Swipes on under Touchpad. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::SwipeLeft),
+        choices: PAD_BUTTONS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_swipe_right",
+        page: Page::Controller,
+        label: "Swipe right",
+        about: "What this swipe on the touchpad presses while you play. Needs Swipes on under Touchpad. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::SwipeRight),
+        choices: PAD_BUTTONS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_swipe_up_hold",
+        page: Page::Controller,
+        label: "Swipe up and hold",
+        about: "Held down while the finger stays after the swipe. Off: only the swipe. Needs Swipes on. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::SwipeHoldUp),
+        choices: PAD_BUTTONS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_swipe_down_hold",
+        page: Page::Controller,
+        label: "Swipe down and hold",
+        about: "Held down while the finger stays after the swipe. Off: only the swipe. Needs Swipes on. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::SwipeHoldDown),
+        choices: PAD_BUTTONS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_swipe_left_hold",
+        page: Page::Controller,
+        label: "Swipe left and hold",
+        about: "Held down while the finger stays after the swipe. Off: only the swipe. Needs Swipes on. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::SwipeHoldLeft),
+        choices: PAD_BUTTONS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_swipe_right_hold",
+        page: Page::Controller,
+        label: "Swipe right and hold",
+        about: "Held down while the finger stays after the swipe. Off: only the swipe. Needs Swipes on. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::SwipeHoldRight),
+        choices: PAD_BUTTONS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_cross",
+        page: Page::Controller,
+        label: "Cross / A",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapCross),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_circle",
+        page: Page::Controller,
+        label: "Circle / B",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapCircle),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_square",
+        page: Page::Controller,
+        label: "Square / X",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapSquare),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_triangle",
+        page: Page::Controller,
+        label: "Triangle / Y",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapTriangle),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_l1",
+        page: Page::Controller,
+        label: "L1 / LB",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapL1),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_r1",
+        page: Page::Controller,
+        label: "R1 / RB",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapR1),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_l2",
+        page: Page::Controller,
+        label: "L2 / LT",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapL2),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_r2",
+        page: Page::Controller,
+        label: "R2 / RT",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapR2),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_l3",
+        page: Page::Controller,
+        label: "L3 / LS",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapL3),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_r3",
+        page: Page::Controller,
+        label: "R3 / RS",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapR3),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_up",
+        page: Page::Controller,
+        label: "D-pad up",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapUp),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_down",
+        page: Page::Controller,
+        label: "D-pad down",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDown),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_left",
+        page: Page::Controller,
+        label: "D-pad left",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapLeft),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_right",
+        page: Page::Controller,
+        label: "D-pad right",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapRight),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_options",
+        page: Page::Controller,
+        label: "Options / Menu",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapOptions),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_touchpad_click",
+        page: Page::Controller,
+        label: "Create / Touchpad click / View",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapTouchpad),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drive_cross",
+        page: Page::Controller,
+        label: "Cross / A",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDriveCross),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drive_circle",
+        page: Page::Controller,
+        label: "Circle / B",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDriveCircle),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drive_square",
+        page: Page::Controller,
+        label: "Square / X",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDriveSquare),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drive_triangle",
+        page: Page::Controller,
+        label: "Triangle / Y",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDriveTriangle),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drive_l1",
+        page: Page::Controller,
+        label: "L1 / LB",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDriveL1),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drive_r1",
+        page: Page::Controller,
+        label: "R1 / RB",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDriveR1),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drive_l2",
+        page: Page::Controller,
+        label: "L2 / LT",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDriveL2),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drive_r2",
+        page: Page::Controller,
+        label: "R2 / RT",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDriveR2),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drive_l3",
+        page: Page::Controller,
+        label: "L3 / LS",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDriveL3),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drive_r3",
+        page: Page::Controller,
+        label: "R3 / RS",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDriveR3),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drive_up",
+        page: Page::Controller,
+        label: "D-pad up",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDriveUp),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drive_down",
+        page: Page::Controller,
+        label: "D-pad down",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDriveDown),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drive_left",
+        page: Page::Controller,
+        label: "D-pad left",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDriveLeft),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drive_right",
+        page: Page::Controller,
+        label: "D-pad right",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDriveRight),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drive_options",
+        page: Page::Controller,
+        label: "Options / Menu",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDriveOptions),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drive_touchpad_click",
+        page: Page::Controller,
+        label: "Create / Touchpad click / View",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDriveTouchpad),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_boat_cross",
+        page: Page::Controller,
+        label: "Cross / A",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapBoatCross),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_boat_circle",
+        page: Page::Controller,
+        label: "Circle / B",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapBoatCircle),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_boat_square",
+        page: Page::Controller,
+        label: "Square / X",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapBoatSquare),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_boat_triangle",
+        page: Page::Controller,
+        label: "Triangle / Y",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapBoatTriangle),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_boat_l1",
+        page: Page::Controller,
+        label: "L1 / LB",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapBoatL1),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_boat_r1",
+        page: Page::Controller,
+        label: "R1 / RB",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapBoatR1),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_boat_l2",
+        page: Page::Controller,
+        label: "L2 / LT",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapBoatL2),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_boat_r2",
+        page: Page::Controller,
+        label: "R2 / RT",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapBoatR2),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_boat_l3",
+        page: Page::Controller,
+        label: "L3 / LS",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapBoatL3),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_boat_r3",
+        page: Page::Controller,
+        label: "R3 / RS",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapBoatR3),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_boat_up",
+        page: Page::Controller,
+        label: "D-pad up",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapBoatUp),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_boat_down",
+        page: Page::Controller,
+        label: "D-pad down",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapBoatDown),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_boat_left",
+        page: Page::Controller,
+        label: "D-pad left",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapBoatLeft),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_boat_right",
+        page: Page::Controller,
+        label: "D-pad right",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapBoatRight),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_boat_options",
+        page: Page::Controller,
+        label: "Options / Menu",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapBoatOptions),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_boat_touchpad_click",
+        page: Page::Controller,
+        label: "Create / Touchpad click / View",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapBoatTouchpad),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_fly_cross",
+        page: Page::Controller,
+        label: "Cross / A",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapFlyCross),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_fly_circle",
+        page: Page::Controller,
+        label: "Circle / B",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapFlyCircle),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_fly_square",
+        page: Page::Controller,
+        label: "Square / X",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapFlySquare),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_fly_triangle",
+        page: Page::Controller,
+        label: "Triangle / Y",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapFlyTriangle),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_fly_l1",
+        page: Page::Controller,
+        label: "L1 / LB",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapFlyL1),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_fly_r1",
+        page: Page::Controller,
+        label: "R1 / RB",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapFlyR1),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_fly_l2",
+        page: Page::Controller,
+        label: "L2 / LT",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapFlyL2),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_fly_r2",
+        page: Page::Controller,
+        label: "R2 / RT",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapFlyR2),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_fly_l3",
+        page: Page::Controller,
+        label: "L3 / LS",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapFlyL3),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_fly_r3",
+        page: Page::Controller,
+        label: "R3 / RS",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapFlyR3),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_fly_up",
+        page: Page::Controller,
+        label: "D-pad up",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapFlyUp),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_fly_down",
+        page: Page::Controller,
+        label: "D-pad down",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapFlyDown),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_fly_left",
+        page: Page::Controller,
+        label: "D-pad left",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapFlyLeft),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_fly_right",
+        page: Page::Controller,
+        label: "D-pad right",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapFlyRight),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_fly_options",
+        page: Page::Controller,
+        label: "Options / Menu",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapFlyOptions),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_fly_touchpad_click",
+        page: Page::Controller,
+        label: "Create / Touchpad click / View",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapFlyTouchpad),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drone_cross",
+        page: Page::Controller,
+        label: "Cross / A",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDroneCross),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drone_circle",
+        page: Page::Controller,
+        label: "Circle / B",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDroneCircle),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drone_square",
+        page: Page::Controller,
+        label: "Square / X",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDroneSquare),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drone_triangle",
+        page: Page::Controller,
+        label: "Triangle / Y",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDroneTriangle),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drone_l1",
+        page: Page::Controller,
+        label: "L1 / LB",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDroneL1),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drone_r1",
+        page: Page::Controller,
+        label: "R1 / RB",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDroneR1),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drone_l2",
+        page: Page::Controller,
+        label: "L2 / LT",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDroneL2),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drone_r2",
+        page: Page::Controller,
+        label: "R2 / RT",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDroneR2),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drone_l3",
+        page: Page::Controller,
+        label: "L3 / LS",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDroneL3),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drone_r3",
+        page: Page::Controller,
+        label: "R3 / RS",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDroneR3),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drone_up",
+        page: Page::Controller,
+        label: "D-pad up",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDroneUp),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drone_down",
+        page: Page::Controller,
+        label: "D-pad down",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDroneDown),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drone_left",
+        page: Page::Controller,
+        label: "D-pad left",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDroneLeft),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drone_right",
+        page: Page::Controller,
+        label: "D-pad right",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDroneRight),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drone_options",
+        page: Page::Controller,
+        label: "Options / Menu",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDroneOptions),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_remap_drone_touchpad_click",
+        page: Page::Controller,
+        label: "Create / Touchpad click / View",
+        about: "What this button presses while you play. Menus, the map and F10 stay normal. Prompts on screen still show the original buttons.",
+        target: Target::Controller(ControllerOption::RemapDroneTouchpad),
+        choices: ANY_BUTTON,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_edge_left_paddle",
+        page: Page::Controller,
+        label: "Left paddle",
+        about: "DualSense Edge only, untested: the button its left paddle also presses.",
+        target: Target::Controller(ControllerOption::LeftPaddle),
+        choices: PAD_BUTTONS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_edge_right_paddle",
+        page: Page::Controller,
+        label: "Right paddle",
+        about: "DualSense Edge only, untested: the button its right paddle also presses.",
+        target: Target::Controller(ControllerOption::RightPaddle),
+        choices: PAD_BUTTONS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_edge_left_fn",
+        page: Page::Controller,
+        label: "Left Fn",
+        about: "DualSense Edge only, untested: the button its left Fn button also presses.",
+        target: Target::Controller(ControllerOption::LeftFn),
+        choices: PAD_BUTTONS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_edge_right_fn",
+        page: Page::Controller,
+        label: "Right Fn",
+        about: "DualSense Edge only, untested: the button its right Fn button also presses.",
+        target: Target::Controller(ControllerOption::RightFn),
+        choices: PAD_BUTTONS,
+        when: When::Now,
+        env: None,
+    },
 ];
+
+/// Interpret LARP_RAIN_FIX the same way at hook installation and in F10.
+pub fn rain_fix_default(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| {
+        v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
+    })
+}
+
+macro_rules! percentages {
+    ($($n:literal),+) => {
+        &[$(Choice { text: concat!(stringify!($n), "%"), value: $n as f64 / 100.0 }),+]
+    };
+}
+
+/// Shared in-game definitions outside the desktop launcher's settings list.
+pub const MENU_SCALE: Setting = Setting {
+    key: "menu_scale",
+    page: Page::Picture,
+    label: "Settings menu size",
+    about: "Resize the F10 menu and its text. The menu stays centered.",
+    target: Target::PanelScale,
+    choices: percentages!(75, 80, 85, 90, 95, 100, 105, 110, 115),
+    when: When::Now,
+    env: Some("LARP_MENU_SCALE"),
+};
+
+pub const MENU_SETTINGS: &[Setting] = &[MENU_SCALE];
 
 #[cfg(test)]
 mod tests {
@@ -1440,7 +3049,7 @@ mod tests {
         assert_eq!(def.target, Target::Field { at: 0x660, kind: Kind::U32 });
         assert_eq!(def.env, Some("LARP_FRAME_RATE"));
         let caps: Vec<_> = def.choices.iter().map(|c| (c.text, c.value)).collect();
-        assert_eq!(caps, [("20", 20.0), ("30", 30.0), ("40", 40.0), ("60", 60.0), ("120", 120.0)]);
+        assert_eq!(caps, [("20", 20.0), ("25", 25.0), ("30", 30.0), ("40", 40.0), ("60", 60.0), ("120", 120.0)]);
         for c in def.choices {
             assert_eq!(c.text.parse::<f64>().unwrap(), c.value);
             assert_eq!(c.value.fract(), 0.0);
@@ -1570,12 +3179,12 @@ mod tests {
     }
 
     #[test]
-    fn frame_pacing_is_a_live_switch_that_defaults_to_off() {
+    fn frame_pacing_is_a_live_switch_that_defaults_to_on() {
         let def = SETTINGS.iter().find(|s| s.key == "frame_pacing").unwrap();
         assert_eq!((def.page, def.target, def.when), (Page::Picture, Target::FramePacing, When::Now));
         assert_eq!(def.choices, SWITCH);
         assert_eq!(def.env, Some("LARP_FRAME_PACING"));
-        assert_eq!(def.target.layer_default(), Some("off"));
+        assert_eq!(def.target.layer_default(), Some("on"));
         assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
         assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
     }
@@ -1626,6 +3235,40 @@ mod tests {
             assert_eq!(choice.text, format!("{percent}%"));
             assert_eq!(choice.value, f64::from(percent) / 100.0);
         }
+    }
+
+    #[test]
+    fn panel_position_and_overlay_opacity_are_live_picture_settings() {
+        let position = SETTINGS.iter().find(|s| s.key == "panel_position").unwrap();
+        assert_eq!(position.page, Page::Picture);
+        assert_eq!(position.target, Target::PanelScale);
+        assert_eq!(position.layer_default(), Some("top-left"));
+        assert!(!position.in_profiles());
+        assert_eq!(position.when, When::Now);
+        assert_eq!(position.env, Some("LARP_PANEL_POSITION"));
+        assert!(position.label.len() < 32 && lines(position.about, 74) <= 2);
+        let texts: Vec<&str> = position.choices.iter().map(|c| c.text).collect();
+        assert_eq!(texts, ["top-left", "top-right", "bottom-left", "bottom-right", "top-center", "bottom-center"]);
+        let values: Vec<f64> = position.choices.iter().map(|c| c.value).collect();
+        assert_eq!(values, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
+
+        let opacity = SETTINGS.iter().find(|s| s.key == "overlay_opacity").unwrap();
+        assert_eq!(opacity.page, Page::Picture);
+        assert_eq!(opacity.target, Target::PanelScale);
+        assert_eq!(opacity.layer_default(), Some("80%"));
+        assert!(!opacity.in_profiles());
+        assert_eq!(opacity.when, When::Now);
+        assert_eq!(opacity.env, Some("LARP_OVERLAY_OPACITY"));
+        assert!(opacity.label.len() < 32 && lines(opacity.about, 74) <= 2);
+        assert_eq!(opacity.choices.len(), 13);
+        for (choice, percent) in opacity.choices.iter().zip((40..=100).step_by(5)) {
+            assert_eq!(choice.text, format!("{percent}%"));
+            assert_eq!(choice.value, f64::from(percent) / 100.0);
+        }
+        // The overlay keys follow the existing overlay chain in the table.
+        let at = |key| SETTINGS.iter().position(|s| s.key == key).unwrap();
+        assert_eq!(at("panel_position"), at("perf_alerts") + 1);
+        assert_eq!(at("overlay_opacity"), at("panel_position") + 1);
     }
 
     #[test]
@@ -1734,6 +3377,69 @@ mod tests {
             assert_eq!(s.env, Some(format!("LARP_{}", key.to_ascii_uppercase()).as_str()), "{key}");
             assert!(s.about.starts_with("Experimental"), "{key}");
             assert!(lines(s.about, 74) <= 2, "{key}: {}", s.about);
+        }
+    }
+
+    #[test]
+    fn controller_options_are_live_on_their_own_page() {
+        let defs: Vec<_> = SETTINGS.iter().filter(|s| matches!(s.target, Target::Controller(_))).collect();
+        // One row for each option: the DualSense's, 16 buttons on foot and in
+        // each of four seats, and the four back buttons of a DualSense Edge.
+        assert_eq!(defs.len(), ControllerOption::COUNT);
+        // Each character's colour is chosen from Light Bar Color's.
+        for key in ["controller_light_bar_jason", "controller_light_bar_lucia"] {
+            let def = defs.iter().find(|s| s.key == key).unwrap();
+            assert_eq!(def.choices, LIGHT_BAR_COLORS, "{key}");
+            assert_eq!(def.target.layer_default(), Some("light bar color"), "{key}");
+        }
+        for def in SETTINGS.iter().filter(|s| s.page == Page::Controller) {
+            assert!(matches!(def.target, Target::Controller(_)));
+        }
+        let haptics = defs.iter().find(|s| s.target == Target::Controller(ControllerOption::VibrationStrength)).unwrap();
+        // Off, then 1 to 10, each stronger: 10, the default, the samples as
+        // they are, as on a PS5, and 1 a tenth of that.
+        assert_eq!(haptics.choices.len(), 11);
+        assert_eq!((haptics.choices[0].text, haptics.choices[0].value), ("off", 0.0));
+        assert_eq!((haptics.choices[1].text, haptics.choices[1].value), ("1", 0.1));
+        assert_eq!((haptics.choices[10].text, haptics.choices[10].value), ("10", 1.0));
+        assert_eq!(haptics.target.layer_default(), Some("10"));
+        // The boost times that: off, as on a PS5, by default, and evenly up
+        // to ten times at max.
+        let boost = defs.iter().find(|s| s.target == Target::Controller(ControllerOption::HapticsBoost)).unwrap();
+        let texts: Vec<_> = boost.choices.iter().map(|c| c.text).collect();
+        assert_eq!(texts, ["off", "low", "medium", "high", "max"]);
+        for (i, choice) in boost.choices.iter().enumerate() {
+            assert_eq!(choice.value, 1.0 + 2.25 * i as f64);
+        }
+        assert_eq!(boost.target.layer_default(), Some("off"));
+        for (level, pair) in (1..).zip(haptics.choices.windows(2)) {
+            assert_eq!(pair[1].text, level.to_string());
+            assert!(pair[1].value > pair[0].value);
+        }
+        // Every button is itself unless chosen, and can be every other: on
+        // foot, driving, in a boat, flying and with a drone.
+        let remaps: Vec<_> = defs.iter().filter(|s| s.choices == ANY_BUTTON).collect();
+        assert_eq!(remaps.len(), 16 * 5);
+        for (def, own) in remaps.iter().zip(ANY_BUTTON.iter().cycle()) {
+            assert_eq!(def.target.layer_default(), Some(own.text));
+            // That slot is the Xbox View button's: Create does it as well.
+            let label = def.label.strip_prefix("Create / ").unwrap_or(def.label);
+            assert!(label.eq_ignore_ascii_case(own.text), "{}", def.label);
+            assert!(def.key.starts_with("controller_remap_"), "{}", def.key);
+        }
+        // The Edge's back buttons press nothing more unless chosen.
+        let edge: Vec<_> = defs.iter().filter(|s| s.key.starts_with("controller_edge_")).collect();
+        assert_eq!(edge.len(), 4);
+        for def in edge {
+            assert_eq!(def.choices, PAD_BUTTONS, "{}", def.key);
+            assert_eq!(def.target.layer_default(), Some("off"));
+            assert!(def.about.contains("Edge"), "{}", def.key);
+        }
+        for def in defs {
+            assert!(def.key.starts_with("controller_") && !def.in_profiles(), "{}", def.key);
+            assert_eq!((def.page, def.when, def.env), (Page::Controller, When::Now, None));
+            assert!(def.target.layer_default().is_some() && !def.target.in_block() && !def.at_launch());
+            assert!(def.label.len() < 32 && lines(def.about, 74) <= 2, "{}", def.about);
         }
     }
 }

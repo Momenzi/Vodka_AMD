@@ -52,6 +52,11 @@ struct SectionIndex {
     /// True once any two indexed views in this section overlap in section-block
     /// space; cleared whenever `count <= 1`.
     has_overlap: bool,
+    /// Exclusive upper bound for indexed blocks. Removing a view can
+    /// leave this too high, but never too low.
+    high_end: u64,
+    /// A live view is known to cover the block just below high_end.
+    end_live: bool,
 }
 
 impl SectionIndex {
@@ -79,16 +84,19 @@ impl SectionIndex {
     /// Inserts an aligned view and returns whether it overlapped an existing one.
     fn insert(&mut self, sec_block: u64, view_at: usize, block_count: usize) -> bool {
         debug_assert!(block_count > 0);
+        let end = sec_block.saturating_add(block_count as u64);
+        // A new run starting at the bound is disjoint. A repeated mapping
+        // that covers a known live last block is definitely an alias.
         let mut overlaps = false;
-        if self.count > 0 {
-            self.each_overlapping(
-                sec_block,
-                sec_block.saturating_add(block_count as u64),
-                |_, _, _| {
+        if sec_block < self.high_end {
+            if self.end_live && end >= self.high_end {
+                overlaps = true;
+            } else {
+                self.each_overlapping(sec_block, end, |_, _, _| {
                     overlaps = true;
                     false
-                },
-            );
+                });
+            }
             self.has_overlap |= overlaps;
         }
         let class = block_count.ilog2() as u8;
@@ -106,15 +114,28 @@ impl SectionIndex {
             }
         };
         self.count += usize::from(inserted);
+        if end >= self.high_end {
+            self.high_end = end;
+            self.end_live = true;
+        } else if !inserted {
+            // Replacing a longer entry might have retired the last block.
+            self.end_live = false;
+        }
         overlaps
     }
 
     fn remove(&mut self, sec_block: u64, view_at: usize, block_count: usize) {
         let class = block_count.ilog2() as u8;
         if let Ok(i) = self.classes.binary_search_by_key(&class, |&(c, _)| c)
-            && self.classes[i].1.remove(&(sec_block, view_at)).is_some()
+            && let Some(removed) = self.classes[i].1.remove(&(sec_block, view_at))
         {
             self.count -= 1;
+            if sec_block.saturating_add(removed as u64) == self.high_end {
+                self.end_live = false;
+            }
+            if self.count == 0 {
+                self.high_end = 0;
+            }
             if self.classes[i].1.is_empty() {
                 self.classes.remove(i);
             }
@@ -305,6 +326,20 @@ impl Views {
             return (false, false);
         };
         let view = (len, section, offset);
+        // Above the last covered byte there is no view to replace or
+        // right neighbour to join. The section can still alias another
+        // mapping, so register it and notify the guards as usual.
+        if let Some(mut last) = self.spans.last_entry()
+            && *last.get() <= at
+        {
+            if *last.get() == at {
+                last.insert(end);
+            } else {
+                self.spans.insert(at, end);
+            }
+            self.views.insert(at, view);
+            return (true, self.add_index(at, view));
+        }
         // A same-size replacement changes reverse lookups but not coverage.
         if let Some(old) = self.views.get_mut(&at).filter(|old| old.0 == len) {
             let old = std::mem::replace(old, view);
@@ -322,7 +357,7 @@ impl Views {
     /// Forget every touching view, including one starting before the cut.
     fn remove_views(&mut self, at: usize, len: usize) -> bool {
         let end = at.saturating_add(len);
-        if at >= end || self.views.is_empty() {
+        if at >= end || self.spans.last_key_value().is_none_or(|(_, &stop)| stop <= at) {
             return false;
         }
         let mut changed = false;
@@ -410,14 +445,47 @@ impl Views {
             // Query the section once per source view. The threshold is per
             // block, since each alias can cover a different part of the run.
             let sec = offset / ALIAS_BLOCK as u64 + (from - base / ALIAS_BLOCK) as u64;
+            let limit = sec + (to - from) as u64;
             overlaps.clear();
-            index.each_overlapping(sec, sec + (to - from) as u64, |s, e, addr| {
+            // Enough full-length aliases suppress every block, even if
+            // partial aliases also overlap the range.
+            let mut full = 0;
+            index.each_overlapping(sec, limit, |s, e, addr| {
                 if addr != base {
                     overlaps.push((s, e, addr));
+                    if s <= sec && e >= limit {
+                        full += 1;
+                    }
                 }
-                true
+                full < fewer_than
             });
-            if overlaps.is_empty() {
+            if overlaps.is_empty() || full == fewer_than {
+                continue;
+            }
+            if overlaps.len() < fewer_than {
+                // Virtual views are disjoint. Base order is therefore
+                // address order for every subset of their blocks.
+                overlaps.sort_unstable_by_key(|&(_, _, addr)| addr);
+                if full == overlaps.len() {
+                    // Every block has the same aliases, shifted together.
+                    aliases.clear();
+                    aliases.extend(
+                        overlaps.iter().map(|&(s, _, addr)| addr + (sec - s) as usize * ALIAS_BLOCK),
+                    );
+                    for i in 0..to - from {
+                        for &addr in &aliases {
+                            each(addr + i * ALIAS_BLOCK);
+                        }
+                    }
+                } else {
+                    for cur in sec..limit {
+                        for &(s, e, addr) in &overlaps {
+                            if s <= cur && cur < e {
+                                each(addr + (cur - s) as usize * ALIAS_BLOCK);
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             for i in 0..to - from {
@@ -587,6 +655,33 @@ mod tests {
     }
 
     #[test]
+    fn full_aliases_shift_together_and_partial_ones_only_count_where_present() {
+        let mut v = Views::new();
+        let b = ALIAS_BLOCK;
+        let sec = 12;
+        // The lower address starts later in the section. Neither alias
+        // starts at the first queried block.
+        v.insert_view(40 * b, 8 * b, sec, (2 * b) as u64);
+        v.insert_view(20 * b, 6 * b, sec, (3 * b) as u64);
+        v.insert_view(60 * b, 16 * b, sec, 0);
+        let check = |v: &Views, threshold, expected: &[usize]| {
+            let mut got = Vec::new();
+            v.aliases_of_range(42 * b + 1, 3 * b - 1, threshold, |a| got.push(a / b));
+            assert_eq!(got, expected);
+        };
+        check(&v, 3, &[21, 64, 22, 65, 23, 66]);
+        check(&v, 2, &[]);
+        v.insert_view(80 * b, b, sec, (5 * b) as u64);
+        check(&v, 2, &[]);
+        check(&v, 3, &[21, 64, 23, 66]);
+        check(&v, 4, &[21, 64, 22, 65, 80, 23, 66]);
+        for i in 0..64 {
+            v.insert_view((90 + i) * b, b, sec, (5 * b) as u64);
+        }
+        check(&v, 64, &[21, 64, 23, 66]);
+    }
+
+    #[test]
     fn a_range_no_view_holds_has_no_aliases() {
         assert!(by_range(0x7500_0000_0000, 8 * ALIAS_BLOCK, 64).is_empty());
     }
@@ -722,6 +817,27 @@ mod tests {
     }
 
     #[test]
+    fn appends_keep_alias_notifications_and_follow_the_current_end() {
+        let mut v = Views::new();
+        let b = ALIAS_BLOCK;
+        assert_eq!(v.insert_view(0, b, 1, 0), (true, false));
+        assert!(!v.remove_views(b, b));
+        assert_eq!(v.insert_view(b, b, 1, 0), (true, true));
+        assert_eq!(v.aliases_of_block(0), [b]);
+        assert_eq!(v.spans, BTreeMap::from([(0, 2 * b)]));
+
+        assert_eq!(v.insert_view(3 * b, b, 1, b as u64), (true, false));
+        assert!(!v.contains_span(0, 4 * b));
+        assert_eq!(v.insert_view(2 * b, b, 1, 0), (true, true));
+        assert_eq!(v.spans, BTreeMap::from([(0, 4 * b)]));
+        assert!(v.remove_views(3 * b - 1, usize::MAX));
+        assert_eq!(v.spans, BTreeMap::from([(0, 2 * b)]));
+        assert_eq!(v.insert_view(2 * b, b, 1, b as u64), (true, false));
+        assert_eq!(v.insert_view(2 * b, b, 1, 0), (false, true));
+        assert_eq!(v.aliases_of_block(b), [0, 2 * b]);
+    }
+
+    #[test]
     fn overlapping_size_classes_duplicates_and_retirement() {
         let mut v = Views::new();
         let b = ALIAS_BLOCK;
@@ -757,6 +873,33 @@ mod tests {
         assert_eq!(v.aliases_of_block(63 * b), [92 * b, 110 * b]);
         assert!(v.remove_views(b, 130 * b));
         assert!(v.by_section.is_empty() && v.spans.is_empty());
+    }
+
+    #[test]
+    fn section_end_rechecks_retired_aliases_and_earlier_blocks() {
+        let mut index = SectionIndex::default();
+        let b = ALIAS_BLOCK;
+        assert!(!index.insert(0, b, 7));
+        assert!(!index.insert(7, 8 * b, 3));
+        assert!(index.insert(9, 12 * b, 2));
+        assert!(index.insert(9, 16 * b, 2));
+        index.remove(9, 12 * b, 2);
+        assert!(index.insert(10, 20 * b, 1));
+        index.remove(9, 16 * b, 2);
+        index.remove(10, 20 * b, 1);
+
+        // The old upper bound is now in a hole. A view reaching only
+        // the retired block must not trigger a guard notification.
+        assert!(!index.insert(10, 24 * b, 1));
+        assert!(index.insert(6, 28 * b, 1));
+        assert_eq!(index.aliases_at(6, 28 * b), [7 * b]);
+        assert!(!index.insert(11, 32 * b, 16));
+        assert!(index.insert(26, 52 * b, 1));
+
+        // A shorter replacement in the same size class drops the end.
+        assert!(!index.insert(32, 64 * b, 7));
+        assert!(index.insert(32, 64 * b, 4));
+        assert!(!index.insert(38, 72 * b, 1));
     }
 
     #[test]

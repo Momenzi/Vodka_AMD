@@ -1,7 +1,7 @@
 //! Release guard for v0.7.2 (eeb86ae). Run after building larp with the release DXC.
 //! Set VODKA_SHADER_REPLACE_DIR to check a staged package instead of the build tree.
 //! Before building, use `-- --skip shipped_replacements` to check just the source invariants.
-//! A new executable still changes the manifest identity. These checks guard the
+//! New pipeline code (build.rs) still changes the manifest identity. These checks guard the
 //! formats and key inputs, not actual driver acceptance or a warm launch.
 
 use std::collections::BTreeMap;
@@ -79,6 +79,26 @@ fn pin(label: &str, inputs: impl IntoIterator<Item = impl AsRef<str>>, expected:
     assert_eq!(actual.as_str(), expected, "{label} changed since v0.7.2");
 }
 
+/// `text` without the marked raw reflection blocks, which no stock program's key covers
+/// (`translation_format::stock_source`).
+fn stock(text: &str) -> String {
+    let mut inside = false;
+    text.replace("\r\n", "\n")
+        .split_inclusive('\n')
+        .filter(|line| match line.trim() {
+            "// rr-raw:begin" => {
+                inside = true;
+                false
+            }
+            "// rr-raw:end" => {
+                inside = false;
+                false
+            }
+            _ => !inside,
+        })
+        .collect()
+}
+
 fn files(dir: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
@@ -96,10 +116,13 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 #[test]
 fn translation_inputs() {
     // build() hashes both the translator and shader_cache.rs itself.
+    // The translator is the one this was last pinned for. shader_cache.rs moved the pin: in this
+    // fork `translation` asks the AnyX ahead-of-time pack for a base or quad program before it
+    // translates one, so translated shaders are not shared with a build without that hook.
     pin(
         "translator",
-        larp_shader::sources().iter().copied().chain([SHADER]),
-        "b5f8337f60faefdda3421c0bc099f1961e9cc187b4363f8a5afabcfb2e0f99b9",
+        larp_shader::sources().iter().copied().chain([SHADER]).map(stock),
+        "a56329004d330c913d211af653947cbc69c0d0cf64bd9dbc0820c6ebc9659b49",
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");
@@ -109,9 +132,11 @@ fn translation_inputs() {
             path.extension().is_some_and(|e| e == "rs")
                 && !path.ends_with("reflection_tests.rs")
                 && !path.ends_with("sun_tile_tests.rs")
+                && !path.ends_with("rr_raw.rs")
         })
         .chain([src.join("sites/table.rs")])
         .map(|path| fs::read_to_string(path).unwrap());
+    let rules = rules.map(|text| stock(&text));
     pin(
         "per-program rules",
         rules,
@@ -140,17 +165,22 @@ fn pipeline_keys() {
     // names of the pipelines without one stay (`places_lookup_encodes_title_and_unlisted_with_generation`),
     // and so do all of them with the option off: measured, 6857 of 6857 were
     // read from an earlier build's cache, and 45 of 6859 made again with it on.
+    // Smooth lamp shadows (`LARP_SHADOW_SMOOTHING`) moved the identity: `active` may give its form.
+    // Forms of a replacement without screen effects (`shader_replace::stripped_forms`) moved the
+    // code of `identity`, not its value for a folder that has none: it returns the same digest.
     pin(
         "warm identity",
         [
-            section(MANIFEST, "impl Parts {", "fn exe_hash()"),
-            section(
+            section(MANIFEST, "impl Parts {", "/// The loaded module `name`"),
+            // Off, the marked block leaves nothing out:
+            // `material_masks_are_left_out_only_where_raw_reflections_are_asked_for`.
+            &stock(section(
                 include_str!("../src/shader_replace.rs"),
                 "pub(crate) fn identity()",
                 "fn folder()",
-            ),
+            )),
         ],
-        "55b5d8094b1e19c7d87da746f38b74cc611097513e0951392718cd0262ee1428",
+        "18b5649b17556124dfda5434567d1900a2927a08ab86886aaaefea26a1e20734",
     );
     pin(
         "pipeline keys",
@@ -177,15 +207,20 @@ fn pipeline_keys() {
             section(HOST, "fn build(", "let make = |desc:"),
             section(HOST, "fn code_bytes", "\n#[cfg(test)]"),
         ],
-        "37ea12c865c11c3535d3e68d55b3ded42f715a1019eb735f65eace25d4f304be",
+        // With the path tracing's buffer in host.rs: a root parameter that only its passes get,
+        // and only with VODKA_PT_FULL=1 (`full_pt::takes_world`). Without it the keys are the same.
+        "2c2fdc9a7a9f1cd6df42cc4065c16432a8cab403a9c1bf0740b5b19ae16e1464",
     );
     // Include the conversion both to and from sampler words, as well as
     // the ordered table and the places appended to the serialized root.
     pin(
         "static sampler encoding",
         [section(SAMPLERS, "type Words =", "\n#[cfg(test)]")],
-        // The snapshot includes Wine priming (#3377). Native places and descriptor fields are unchanged.
-        "e627e777d017f6248386f11554199c4af3cb7c988aaa0f969c35b7ed230bae37",
+        // Includes Wine priming (#3377) and lock-free reads of primed places.
+        // The same generation, place order and per-run suffixes are covered by
+        // places_lookup_encodes_title_and_unlisted_with_generation and
+        // refused_priming_keeps_even_title_places_local_to_the_run.
+        "da9dfcbacb39f0bf435f7c9806c693976f1a01f4312c2c52e287da7d18c5d729",
     );
     // Identical keys still miss if the host bucket or payload format moves.
     pin(
@@ -220,6 +255,9 @@ fn replacement_inputs() {
             ]
         });
     let build = include_str!("../../../apps/larp/build.rs");
+    // Moved by three sources: 2dc364df5d3278b8 (bilateral bent-normal filter), 7c649c422f6208e4
+    // (output dither clamp) and the new b30b0ce52e51bc0c (the copy's dither clamp). SHA256SUMS
+    // below has the three as DXC 1.8.2502.11 compiles them.
     pin(
         "replacement sources and compiler options",
         sources.chain([
@@ -227,7 +265,7 @@ fn replacement_inputs() {
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        "d845efa0bcc3dda7fffa712dfd479619adb6a61c035c1a68eac5a4eebe1bb92c",
+        "89c5752cb68e8fca9c2a59e3599588f1746bec2e50be50f17c2efa4aef95fe72",
     );
 }
 
@@ -289,7 +327,7 @@ fn shipped_replacements() {
             (name, digest)
         })
         .collect();
-    assert_eq!(expected.len(), 183);
+    assert_eq!(expected.len(), 185);
     let mut names = Vec::new();
     for path in files(&dir) {
         let name = path
@@ -331,19 +369,39 @@ fn shipped_replacements() {
             "v0.7.2 SHA-256 mismatch: {name}"
         );
     }
+    // The host recognizes the road program it guards by the digest in its
+    // container. With a stale one it would take ours for a player's own file.
+    let road = fs::read(dir.join("d4f7cbbbf181e452.pixel.dxil")).unwrap();
+    let digest: Vec<String> = road[4..20].iter().map(|b| format!("0x{b:02x}")).collect();
+    assert!(
+        include_str!("../src/shader_replace.rs").contains(&digest.join(", ")),
+        "update ROADS in shader_replace.rs: {}",
+        digest.join(", ")
+    );
 }
 
-// Updated 926c46bab3b86bd6.compute.dxil and the 13 guarded ray-query
-// replacement shaders with Windows SDK 10.0.26100.0 DXC. Other files come from
-// the published vodka-win64.zip (SHA-256
+// Updated 926c46bab3b86bd6.compute.dxil, the 13 guarded ray-query
+// replacement shaders, and the 5 PR #2460 (#1601) shadow-tile tracers with
+// Windows SDK 10.0.26100.0 DXC. Added d4f7cbbbf181e452.pixel.dxil
+// (the concrete road, #4431) with the same DXC. Other files come from
+// the published vodka-continued-win64.zip (SHA-256
 // 1409b689d96a380bb0b36298226e581eb538212732ccae8a753325f211e23760).
+//
+// This fork's three (2dc364df5d3278b8.compute, 7c649c422f6208e4.pixel and the
+// added b30b0ce52e51bc0c.pixel) are compiled from its sources with the
+// Windows SDK 10.0.26100.0 DXC 1.8.2502.11, the version whose output equals
+// 88 of the 95 other programs here. The 7 that came with the 1.1.x base
+// (002e93a6cc2aa355, 07c93bfb77fecebb, 0e64f14fae060d04, 96ccb14ef981fd85,
+// b1eb5db361c10621, c07823591d4c66c0, dbdbf36298727135) equal DXC
+// 1.9.2602.17's: a build tree made by either compiler alone fails here, a
+// package that carries the unchanged files over passes.
 const SHA256SUMS: &str = "\
-29a9b3b7e9771f6f13161212b82cc83ec6afad7132f9e17a9f675b0e4d6799e3  002e93a6cc2aa355.compute.dxil
+bb94464ebf8b0ee1825b8d9f45f4a173fc58b3afdb8b494d00fb9d2ca56b6a0f  002e93a6cc2aa355.compute.dxil
 6966a9bf74af8a97bd952c3130005f3454dd7bbd10531dcb146c7825ef1fa9b4  002e93a6cc2aa355.compute.interface
 0694d3cf4d668885086090694e2df4e54acd1b50ec8faba2c91b3738da7bc890  002e93a6cc2aa355.compute.views
 b837a6702c0d52707d77a9a70d89dcdfd0811dd35ed4ecb6b39dd53a16f1faa3  02737aba304c298a.compute.dxil
 5ce5d266ed52f99f228d49938d7b7ce23511aac1b999d70ef44da85c6875dac6  02737aba304c298a.compute.views
-7cc196a3f7decc337f35036853e84d75bc9d219c416569f6efc86e17f7ddb150  07c93bfb77fecebb.compute.dxil
+39d61c0549e1730fa64b9090ebb8dd7ea7551ba90ec79888ee10b00b4e6ee421  07c93bfb77fecebb.compute.dxil
 5e27d940fcf62c283b5940330170041d732a099b5198be6e5400b9c504d07553  07c93bfb77fecebb.compute.interface
 def182a6eccc4e230efbaf5463da4a40246a70b6c93b20ac5d0b555c10354979  07c93bfb77fecebb.compute.views
 ce0cdabf5cfdb9036cdb796ea97632234d589e599a437350a10da375bc6807a4  07fb4c723c4241ed.compute.dxil
@@ -353,7 +411,7 @@ dccf0ad09ae51baa5e15b6336ed72ff4a5e480ee2f0669b3011af419f1b98402  0873f80dd84a3c
 f40ebddba940798f8261f5fa5d2dd8cf55d44acf88462ae315874ff92292d0b3  08e50a381bf0a55d.compute.views
 8c2fe4dac7ff3d25ea021ff9180e9f3995ee96ece42853d78d69cee33deb16f6  0908c3a85098c08c.compute.dxil
 2b648af97334ef7a3784544820bb995d4343f3eaa5eb07496dffe0271a6f025c  0aa7934094794dbf.compute.dxil
-a036d1497769df4aa1af18259cc45afaea24ea9f6331abd96c7150272bc164e7  0e64f14fae060d04.compute.dxil
+3f581db4a19c13f4e15a592b3c8ab2a6012b43a626542ad9f326c6c2d9451629  0e64f14fae060d04.compute.dxil
 bed308a782cc550eec2139e6a168f1201505b37232a5c4c8783c153dd0a4c4d5  0e64f14fae060d04.compute.interface
 07a6a56ef8081fedb054154abc5caa90debfe3db377e2ce1dbcb694e95f736ca  0e64f14fae060d04.compute.views
 463a908c4d4b0e6a6eea9ba3d712b6b8d1ee53a08922b0a215e6f5b6a7b5d9dc  0f9382de73901605.compute.dxil
@@ -374,7 +432,7 @@ e990425751e47790bf2cb141915968e58618f37954592c3634a953274b171e2c  221925bf9ed4e0
 257b11f2c30b0edeee9606422e3d0c02f6c10469db7b9e707dd3c5d12ebc7090  22f3f0f74693bff9.compute.views
 e23b8ceb1be7337e717ebf50f3f2eb07f9244efb3b44743f1d5f82c56124b25d  2561af9577c47289.compute.dxil
 3ab6ba2d15c3b19de301ab737c06395931cfcd616b697560b2a1f87d7156713c  2dc364df5d3278b8.compute.cbvs
-41ca24a4450a9e602bbeabce12f5b5dd28d81c319059088c034a645949d6b098  2dc364df5d3278b8.compute.dxil
+b5101c311523261a47a9d363c440feab169887d561149c11bf65aa00408878b5  2dc364df5d3278b8.compute.dxil
 f9fa7c5a957679e82bbc71c58876bb8aa4f77ad3f1ff15df305e053498db89aa  2dc364df5d3278b8.compute.srvs
 e8a9e9e7c187d46b2fd4f1fe833448801e9fb10c3f51ab1284d0fe11795fd96a  2dc364df5d3278b8.compute.tsrvs
 b6278e47bf62a41455afea4ff537355986365a4b1d62f0801f4f44d2ce79db51  2dc364df5d3278b8.compute.tuavs
@@ -422,7 +480,7 @@ d0305be8ead7c4813b31f897ba68a8594c5b0b6cc293130a592129c20d152b22  6d7fe7745ab9c6
 0becc4dda929ecae4474756eab4eb6f1490df9c5512cf67afcd3956db236ac05  6d7fe7745ab9c6d8.compute.views
 d13c5620d3c2fcf21b903e8f0fff7253c2f7dfd8bf0160bf2c9c369579517bc7  6f225b641c5b0708.compute.dxil
 91efa433d6c6d4f8dfdc64f6d43cd6a56503f08f5541b543999d259eb94216af  7c1419b5888b6d38.compute.dxil
-c341207ffe65247deaa85313a78d1cf6e4488c2266a4f272d92c9baf75942cf5  7c649c422f6208e4.pixel.dxil
+870b730ad7376dad83ea58a15ab4f0441cf49f28907cb9b510fcff5ca71807d4  7c649c422f6208e4.pixel.dxil
 d16ee282fa9a59aaec557e72866797d3b330a39806843ea9d60effb25068f8b1  7ec122fc9eedf367.compute.dxil
 b6b2ed92e901bf81a8a688cde2caa07ec55b37f09cdb3887fd0e33c59fbe30f7  7ec122fc9eedf367.compute.views
 bf8db596bad34e7d66a06dec3bb7ea8ceacf98b88941ed5f2bb59271acce08dc  813783478ebb80e6.compute.dxil
@@ -437,7 +495,7 @@ a81f22f176a967040b0cf3218035a6033b7d8bd52f5312cb840a65e0a6623426  8e5d070d8d4793
 4c37b06ab9fbcfd276dd1d231f4faf84997cb55a5f8384b83c6672dc1a092335  940c2635dc1312f4.compute.srvs
 67fa050f4c5b80605847cb8bf75989ae891544a183954f973f3f8874d55bd1b6  940c2635dc1312f4.compute.tsrvs
 feac2e1a39a8ffdb4d10c533a45143e5dd6925b659978bb669379ed3e47e564a  940c2635dc1312f4.compute.tuavs
-d7c036663398cc2d890d7d87cb618006ae2762d3f50148b7dd0c4cc923721ba0  96ccb14ef981fd85.compute.dxil
+99801ee5e569084566138d78a72d64a01335a7dfc487b7b5fc19bee6113e0b73  96ccb14ef981fd85.compute.dxil
 25677f5d15a51a38a087ef2beb41d4466366f3b941ed3aa2156753c18452d154  96ccb14ef981fd85.compute.interface
 c169b8c3c33f97d77cbe8df831bf2571ffb8859ad72f345a0f603f37ed197c7d  96ccb14ef981fd85.compute.views
 ccc82dd424d382343186a16d0d402db886e93ebe1f836740213e3f0205ef2eea  9701445db7a7e2f9.compute.dxil
@@ -466,7 +524,8 @@ cf1cfaa12817a72745b6da9133ce4c9983caee0b6b2287b8aa0ac7ced54411dc  b0f711280e2980
 0aa7f0d41606b890fbffff0aab3ec777b89dc6228468d9c2601b32fa1553a8e3  b1317a69b11072be.compute.dxil
 c037f432833e5b56213caa3a5fa0e89e3aeee68d1915068bac708c524b473137  b1e1f8b58b12a8bb.compute.dxil
 59f7c3690e7f50a83e608c39038f4410b8fba6a11ae1dc55f973a86b1d4f22c9  b1e1f8b58b12a8bb.compute.views
-d76830f637e11029bbcb6b7fcdf40456fac471ecdbf98b603c92f1b1ac26e9b1  b1eb5db361c10621.compute.dxil
+d1661bfd91d49689f7e4fc5bfc820ca1c2c24615422bca9044824fbcdd151be8  b1eb5db361c10621.compute.dxil
+4bdd06cfd01c1b3cb0c4f654fc2d0e0260bcaf0c5bfa92394e55c58b8d29966e  b30b0ce52e51bc0c.pixel.dxil
 7563c4f2a19f11f2a7cd3ff70619a2a865a43bc274cedb70fcf4378982d7f535  b58eb3ca6ee46427.compute.dxil
 a68d650b56dc0c9e07602d5956bf2a01d938e40254231dc3771727634b3d08e0  b58eb3ca6ee46427.compute.views
 36ed2cab0336d5dae48541db7d90a32e702604edf9f05a8dd1f6fd2f5d836b6a  b8f3f7979d6bbc50.compute.dxil
@@ -475,7 +534,7 @@ cb9696c6a4683016dda166f310db8d77f9bd485ee01c882a39ebc3e8cd67eadd  be1e7049f0bd75
 220e6d1292fb91d352972a030aaab3fe1aa947aecf88a556de88013bb402695d  be1e7049f0bd75d0.compute.views
 6aaace7673dacdec4aa50cd86b1765f7e0261ea53177ffc7e10ed6dcc969c5c5  be59cd593738e557.compute.dxil
 aabaf83916b7ba0df5302f9275d0a4ae4f0c11de99ce6a3dd3c24cdb7f6da018  be59cd593738e557.compute.views
-e4b0fedec247bec7e49f3d8e046aa030866af39be6429b517de36cd8510fb6f4  c07823591d4c66c0.compute.dxil
+ee8dad77b4876251378e9fb404ac76ea7052412764a886720a45fa6fcf2913b2  c07823591d4c66c0.compute.dxil
 5769812c79dfe6013b068bf9ce721003e9d3082a7cebb731a7c766b1d0f1ff35  c2d3fdeffa839418.compute.dxil
 bc9cba98501220aab033617aa1a82d34df6e7c3ce62891c2a106b956b5d9df4d  c2d3fdeffa839418.compute.views
 1294af1fc5f21c6b7b3a36aa3f425ce86584d916d1f83138b42573c843471200  c3f65a5eb6b8cbb3.pixel.dxil
@@ -487,12 +546,13 @@ b7b10ce45f054ac86f7d5e4c524d55e67a01d48d0c2b350028c74867930dc70e  ca91c1392fd098
 feed89dd705e4d041f46e688c748a56a0597a36de34e21262eaf180f7eecc93c  caf96a3229145fa6.compute.dxil
 157563441e3f0547aeafd7fcfd46d77bf24ecff93b8ea67d0564b701447a2f20  caf96a3229145fa6.compute.views
 b196ea9da16d79f8669f2d38a8e82a7369ba243d256c89c695481e771c6cc09a  d3c330847c597f3c.compute.dxil
+2459df97bb09358d0453929d70fc875ea67427d55c1929b14a4f42307dbb01c9  d4f7cbbbf181e452.pixel.dxil
 04b49cb90ad78491be59d04952abc188f7d3899f99829cb695341975ce7f9d73  d50c03da6d935d87.compute.dxil
 7ef577d66712aa1179396624ad5dc4103d117ee22e2a63710f37737e358b7f80  d50c03da6d935d87.compute.views
 b7b10ce45f054ac86f7d5e4c524d55e67a01d48d0c2b350028c74867930dc70e  d5f6125b52723fc9.compute.dxil
 15ce69f9b71202d83b3048b7bf6308ec8a2c4098858804a56935cf54859769bd  d5f6125b52723fc9.compute.views
 52f924e575a9c07d64eca5cab66ee4a07c3cdfc62a974258465fa3fff1c154d0  d72397c79be4bd1a.compute.dxil
-0d7b22c15933e3129e7c94c99827ac9f7b6239e4e39bbfa8a007d493a5178862  dbdbf36298727135.compute.dxil
+de7135ec9bb235623831f69d1ca4d0dae4ec5d53a7f30a7774deb0fc02ed2013  dbdbf36298727135.compute.dxil
 9b8f516fc98e901b055893712d5806bb4ab8550315e24a0f9098a0d2d1d12dc5  dbdbf36298727135.compute.interface
 ec1d216bf4128d1c3d74126bf2194cdcfc591cb677ce8b28e6051b5af8a4f8c4  dbdbf36298727135.compute.views
 f5f1da0eba05718141facfaf45ea900fcc1a233f7d27169cb8c7ed8250454bc0  e4a9f58e3acfcf7b.compute.dxil

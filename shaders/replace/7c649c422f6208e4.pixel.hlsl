@@ -151,7 +151,13 @@ float4 main(PSInput inp) : SV_Target0
     float3 xHigh = mad(xC - xMid, tX1, xMid);
     float3 gradX = mad(xHigh - xLow, uv.x, xLow);
 
+    // STRIP_GRADIENT: the form for `dark_edges = off` (`stripped\...gradient...`). The translation without the
+    // gradient multiplies by 1.0 twice; the local-exposure grid loses its copy of the gradient with it.
+#ifdef STRIP_GRADIENT
+    float3 color = sceneRGB;
+#else
     float3 color = (gradY * sceneRGB) * gradX;
+#endif
 
     // Vignette falloff (row 0x260) and optional blur/bloom pre-blend (row 0x50).
     const float2 r050 = CB2(80);
@@ -440,7 +446,13 @@ float4 main(PSInput inp) : SV_Target0
     }
 
     // Secondary vignette / color overlay (row 0x220).
+    // STRIP_VIGNETTE: the form for `vignette = off` (`stripped\...vignette...`). The translation without the
+    // vignette always takes the branch past this block.
+#ifdef STRIP_VIGNETTE
+    const float4 r220 = float4(0.0f, 0.0f, 0.0f, 0.0f);
+#else
     const float4 r220 = CB4(544);
+#endif
     [branch]
     if (asuint(r220.w) != 0u)
     {
@@ -516,7 +528,15 @@ float4 main(PSInput inp) : SV_Target0
     }
 
     // Output luminance, blue-noise dither (reusing noiseA), and SDR saturate.
-    const float3 r180 = CB3(384);
+    // The title's amplitude (row 0x180) measures about +-1 step of an 8-bit output, and
+    // PS_CopyDithering (b30b0ce52e51bc0c) adds the same noise value again on the way to the output:
+    // together grain of about +-2 steps, drawn anew every frame at output resolution, over the whole
+    // picture, plainest in dark areas and when the output is upscaled. In SDR this pass writes a 10-bit
+    // target, so half a step of that is all it needs here; the copy's replacement adds the half step
+    // of the 8-bit output. The other path keeps the title's amplitude up to half an 8-bit step.
+    static const float DITHER_MAX = 0.5f / 255.0f;
+    static const float DITHER_MAX_SDR = 0.5f / 1023.0f;
+    const float3 r180 = clamp(CB3(384), -DITHER_MAX, DITHER_MAX);
     const float outLuma = mad(0.07209999859333038330078125f, color.b,
                               mad(0.2125000059604644775390625f, color.r,
                                   0.7153999805450439453125f * color.g));
@@ -525,7 +545,7 @@ float4 main(PSInput inp) : SV_Target0
     [branch]
     if (isSDR)
     {
-        return float4(saturate(mad(r180, noiseA, color)), saturate(outLuma));
+        return float4(saturate(mad(clamp(r180, -DITHER_MAX_SDR, DITHER_MAX_SDR), noiseA, color)), saturate(outLuma));
     }
     else
     {

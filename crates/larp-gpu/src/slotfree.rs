@@ -138,14 +138,31 @@ impl Queue {
     }
 
     fn take_ready(&mut self, frame: u64, finished: u64) -> (Vec<u64>, u64) {
-        let mut ready = Vec::new();
-        let mut waited_frames = 0;
-        while self.stamped > 0 && self.entries[0].stamp <= finished {
-            let w = self.entries.pop_front().unwrap();
-            waited_frames += frame.saturating_sub(w.frame);
-            ready.push(w.slot);
-            self.stamped -= 1;
+        if self.stamped == 0 || self.entries[0].stamp > finished {
+            return (Vec::new(), 0);
         }
+        // Size the result once under the queue lock. Stop at the first
+        // unfinished fence even when later stamps would pass.
+        let (first, second) = self.entries.as_slices();
+        let first = &first[..first.len().min(self.stamped)];
+        let second = &second[..self.stamped - first.len()];
+        let n = first.iter().take_while(|w| w.stamp <= finished).count();
+        let m = if n == first.len() {
+            second.iter().take_while(|w| w.stamp <= finished).count()
+        } else {
+            0
+        };
+        let count = n + m;
+        let mut ready = Vec::with_capacity(count);
+        let mut waited_frames = 0;
+        for slice in [&first[..n], &second[..m]] {
+            ready.extend(slice.iter().map(|w| {
+                waited_frames += frame.saturating_sub(w.frame);
+                w.slot
+            }));
+        }
+        self.entries.drain(..count);
+        self.stamped -= count;
         (ready, waited_frames)
     }
 }
@@ -516,6 +533,33 @@ mod tests {
         assert!(holds.contains(32));
         holds.release(&[32]);
         assert!(!holds.contains(32));
+    }
+
+    #[test]
+    fn wrapped_returns_stop_at_the_first_unfinished_or_unstamped_slot() {
+        let mut q = Queue::new();
+        q.entries.reserve(8);
+        let n = q.entries.capacity() as u64;
+        for slot in 0..n - 2 {
+            q.push(slot, 0);
+        }
+        q.stamp(4, 0, true, 4);
+        q.push(n - 2, 1);
+        q.push(n - 1, 1);
+        assert_eq!(q.take_ready(5, 1).0.len() as u64, n - 2);
+        q.stamp(5, 1, true, 4);
+        for slot in n..n + 4 {
+            q.push(slot, 3);
+        }
+        q.stamp(7, 3, true, 4);
+        q.entries[4].stamp = 6;
+        q.push(n + 4, 7);
+        assert!(!q.entries.as_slices().1.is_empty());
+        assert_eq!(q.take_ready(7, 4), (vec![n - 2, n - 1, n, n + 1], 20));
+        assert_eq!(q.stamped, 2);
+        assert_eq!(q.take_ready(8, 6), (vec![n + 2, n + 3], 10));
+        assert_eq!(q.stamped, 0);
+        assert_eq!(q.entries.front().unwrap().slot, n + 4);
     }
 
     #[test]

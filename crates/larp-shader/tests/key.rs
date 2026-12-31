@@ -36,6 +36,41 @@ fn manifest_in_tree_parses() {
     }
 }
 
+// Run after generating the release table. A stale table would otherwise
+// pass the byte comparison while forcing every program onto source keys.
+#[test]
+#[ignore = "requires the regenerated release translation table"]
+fn nvidia_output_matches_v090() {
+    let table = manifest().expect("missing or invalid release table");
+    assert_eq!(table.sources, SOURCES_DIGEST, "regenerate the translation table");
+    let profile = table.profiles.iter().find(|p| p.name == "nvidia").unwrap();
+    assert_eq!(hex(&profile.signature), "8892bdbfcb91ac6f0846f912fd2dc641");
+    // BLAKE3 of the complete file, including IDs and both pixel forms: v0.9.0 but
+    // for the 41 road materials this fork's speckle fix also covers.
+    let rows = include_str!("../translation/nvidia.digests").replace("\r\n", "\n");
+    assert_eq!(rows.lines().count(), 25_904);
+    assert_eq!(
+        blake3::hash(rows.as_bytes()).to_hex().as_str(),
+        "55239df27ae664939fd6bed09f8f82e218a3b68f4cbcdcc638546c91d5a9fa86"
+    );
+}
+
+#[test]
+#[ignore = "requires the regenerated release translation table"]
+fn activate_rays_matches_across_radeon_profiles() {
+    let table = manifest().expect("missing or invalid release table");
+    assert_eq!(table.sources, SOURCES_DIGEST, "regenerate the translation table");
+    let id = table.ids().iter().find(|id| short(id) == 0x39f0_e9ae_b156_a61c).unwrap();
+    let digest = |name: &str| {
+        let index = table.profiles.iter().position(|p| p.name == name).unwrap();
+        let Some(Expected::Digest(digest)) = table.expected(index as u16, id, Covered::Base) else {
+            panic!("missing ActivateRays translation for {name}");
+        };
+        digest
+    };
+    assert_eq!(digest("amd-rdna2"), digest("amd"));
+}
+
 #[test]
 fn manifest_damage_holds_for_nothing() {
     let (header, files) = fixture();
@@ -149,7 +184,8 @@ fn sources_digest_covers_every_file() {
     let mut h = blake3::Hasher::new();
     h.update(b"vodka translator sources\0");
     for (p, s) in entries {
-        for item in [p, s.replace("\r\n", "\n")] {
+        let Some(stock) = stock_source(&p, s.replace("\r\n", "\n").as_bytes()) else { continue };
+        for item in [p, String::from_utf8(stock).unwrap()] {
             h.update(&(item.len() as u64).to_le_bytes());
             h.update(item.as_bytes());
         }
@@ -292,6 +328,10 @@ fn every_setter_moves_settings_and_generation() {
     change!(emit::set_view_heap_limit(999999));
     change!(emit::set_view_title_limit(606782));
     change!(emit::set_translator_facts(emit::TranslatorFacts {
+        rdna3: true,
+        ..Default::default()
+    }));
+    change!(emit::set_translator_facts(emit::TranslatorFacts {
         wine: true,
         ..Default::default()
     }));
@@ -306,9 +346,22 @@ fn each_later_switch_when_set_changes_signature() {
     if let Ok(mode) = std::env::var("TEST_TRANSLATOR") {
         let s = emit::effective_settings();
         assert_eq!(s.custom(), mode != "clean");
+        if mode == "clean" {
+            // Recreate the settings before the placement switch was introduced.
+            let mut previous = s.clone();
+            previous
+                .switches
+                .retain(|(name, _)| *name != "LARP_PLACE_VALUES");
+            previous
+                .later
+                .retain(|(name, _)| *name != "LARP_PLACE_VALUES");
+            assert_eq!(emit::signature_of(&s), emit::signature_of(&previous));
+        }
         println!("signature {}", hex(&emit::signature_of(&s)));
         return;
     }
+    assert!(LATER_SWITCHES.contains(&"LARP_PLACE_VALUES"));
+    assert!(LATER_SWITCHES.contains(&"LARP_HELPER_AT_ENTRY"));
     let test = "each_later_switch_when_set_changes_signature";
     let clean = child(test, "clean", None);
     for &name in LATER_SWITCHES {
@@ -366,7 +419,7 @@ fn signature_separates_real_differences() {
     );
     macro_rules! bump {($($field:ident),*)=>{$({let mut t=s.clone();t.$field^=1;different(t);})*}}
     bump!(max_wave, float_bits, view_heap, view_title, loop_limit, shader_opt);
-    for field in 0..6 {
+    for field in 0..7 {
         let mut t = s.clone();
         match field {
             0 => t.facts.wine = true,
@@ -374,6 +427,7 @@ fn signature_separates_real_differences() {
             2 => t.facts.loop_exit = true,
             3 => t.facts.uniform_first_lane = true,
             4 => t.facts.promoted_cbv_shift = true,
+            5 => t.facts.rdna3 = !t.facts.rdna3,
             _ => t.facts.kill_exclusions = &[2, 1, 2],
         }
         different(t);
@@ -502,31 +556,31 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ("emit/bitcode/opt.rs", "current", "TABLE", EnvCache("LARP_ADA_FEEDBACK")),
     (
         "emit/bitcode/opt.rs",
-        "optimise_with_profile_and_branches",
+        "optimise_with_limits",
         "EXEC",
         EnvCache("LARP_EXEC_CLEANUP"),
     ),
     (
         "emit/bitcode/opt.rs",
-        "optimise_with_profile_and_branches",
+        "optimise_with_limits",
         "TEXTURES",
         EnvCache("LARP_MATERIAL_READS"),
     ),
     (
         "emit/bitcode/opt.rs",
-        "optimise_with_profile_and_branches",
+        "optimise_with_limits",
         "FORWARD",
         EnvCache("LARP_FORWARD_RAW_LANES"),
     ),
     (
         "emit/bitcode/opt.rs",
-        "optimise_with_profile_and_branches",
+        "optimise_with_limits",
         "OPTIONS",
         EnvCache("LARP_REMATERIALIZE"),
     ),
     (
         "emit/bitcode/opt.rs",
-        "optimise_with_profile_and_branches",
+        "optimise_with_limits",
         "INPUTS",
         EnvCache("LARP_LOCAL_INPUTS"),
     ),
@@ -592,6 +646,7 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
         "SET",
         EnvCache("LARP_F16_NATIVE"),
     ),
+    ("emit/by_hash/rr_raw.rs", "tls", "RR_RAW_SCOPE", ThreadScope),
     ("emit/f16native.rs", "tls", "ATTEMPTS", ThreadScope),
     ("emit/f16native.rs", "module", "TALLY", Diagnostics),
     (
@@ -604,6 +659,12 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ("emit/key.rs", "manifest", "TABLE", Memo),
     ("emit/key.rs", "module", "FACTS", Setting("facts")),
     ("emit/key.rs", "module", "SETTINGS_GEN", Memo),
+    (
+        "emit/lower.rs",
+        "place_values",
+        "ON",
+        EnvCache("LARP_PLACE_VALUES"),
+    ),
     ("emit/lower.rs", "tls", "PROMOTE_CBVS_DISABLED", ThreadScope),
     ("emit/lower.rs", "tls", "ABI_SHRINK", ThreadScope),
     (
@@ -637,6 +698,7 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ("emit/lower.rs", "tls", "LANE_PAIRS", ThreadScope),
     ("emit/lower.rs", "tls", "QUAD_MASK", ThreadScope),
     ("emit/lower.rs", "tls", "KILLS_GO_ON", ThreadScope),
+    ("emit/lower.rs", "tls", "HELPER_AT_ENTRY", ThreadScope),
     ("emit/lower.rs", "tls", "FORCED_WAVE32", ThreadScope),
     (
         "emit/lower.rs",
@@ -709,6 +771,8 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ("emit/mod.rs", "shader_opt", "PASSES", EnvCache("LARP_SHADER_OPT")),
     ("emit/mod.rs", "kills_go_on_read", "ASKED", EnvCache("LARP_KILLS_GO_ON")),
     ("emit/mod.rs", "tls", "FELL_BACK", ThreadScope),
+    ("emit/mod.rs", "tls", "PLACEMENT_SKIP", Diagnostics),
+    ("emit/mod.rs", "tls", "PLACEMENT_AUDIT", Diagnostics),
     ("emit/mod.rs", "kept_text", "KEPT", Memo),
     (
         "emit/mod.rs",
@@ -717,7 +781,6 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
         EnvCache("LARP_MESH_EDGE_FLAGS"),
     ),
     ("emit/postfx.rs", "tls", "STRIPS", ThreadScope),
-    ("emit/rayquery.rs", "no_rt", "NO_RT", EnvCache("LARP_NO_RT")),
     (
         "emit/shader/nonuniform.rs",
         "for_index",

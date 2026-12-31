@@ -70,7 +70,7 @@ pub(super) struct Window {
     steps: f64,
     steps_n: u32,
     draws: f64,
-    /// The longest frame, ms.
+    /// The longest settled frame, including one that ends the trial window, ms.
     worst: f64,
     last_ms: Option<f64>,
 }
@@ -200,10 +200,17 @@ impl Adapt {
                 let into = now.saturating_duration_since(*since);
                 if let (Some(last), Some(draws)) = (last, draws)
                     && last.saturating_duration_since(*since) >= SETTLE
-                    && last <= now && into <= WINDOW
+                    && last <= now
                 {
-                    // Score only intervals that started after settling.
-                    window.add(now.saturating_duration_since(last).as_secs_f64() * 1000.0, draws);
+                    let ms = now.saturating_duration_since(last).as_secs_f64() * 1000.0;
+                    if into <= WINDOW {
+                        window.add(ms, draws);
+                    } else {
+                        // We switch only after this present. A hitch that
+                        // carries us past WINDOW still belongs to this way.
+                        // Keep it out of the full-interval averages.
+                        window.worst = window.worst.max(ms);
+                    }
                 }
                 if into < WINDOW {
                     return None;
@@ -235,7 +242,7 @@ mod tests {
 
     /// Frames of `ms` each (alternating `ms + jitter` and `ms - jitter`) with
     /// `draws` draws, deferring or not, for `secs` seconds from `at`.
-    fn run(a: &mut Adapt, at: &mut Instant, drawn: &mut u64, secs: f64, frame: impl Fn(bool, u64) -> (f64, u64)) -> Vec<Verdict> {
+    fn run(a: &mut Adapt, at: &mut Instant, drawn: &mut u64, secs: f64, mut frame: impl FnMut(bool, u64) -> (f64, u64)) -> Vec<Verdict> {
         let end = *at + Duration::from_secs_f64(secs);
         let mut out = Vec::new();
         let mut n = 0;
@@ -318,6 +325,42 @@ mod tests {
             if defer { (if n % 30 == 0 { 80.0 } else { 25.0 }, 6000) } else { (33.0, 6000) }
         });
         assert!(!v[0].defer, "{v:?}");
+    }
+
+    #[test]
+    fn a_hitch_past_the_cutoff_only_updates_the_longest_frame() {
+        for end in [999, 1000, 1001] {
+            let start = Instant::now();
+            let mut a = Adapt::new(start);
+            for (i, ms) in (200..=925).step_by(25).chain([end]).enumerate() {
+                a.frame(start + Duration::from_millis(ms), 6000 * i as u64);
+            }
+            let Phase::Trying { window, waiting, .. } = &a.phase else { panic!("trial ended") };
+            let w = waiting.as_ref().unwrap_or(window);
+            assert_eq!(w.worst, (end - 925) as f64);
+            assert_eq!(w.frames, if end <= 1000 { 30 } else { 29 });
+            assert_eq!(w.steps_n, w.frames - 1);
+            assert_eq!(w.draws, f64::from(w.frames) * 6000.0);
+        }
+    }
+
+    #[test]
+    fn a_periodic_hitch_cannot_hide_at_the_end_of_each_window() {
+        for hit_deferred in [true, false] {
+            let (mut at, mut drawn) = (Instant::now(), 0);
+            let mut a = Adapt::new(at);
+            let mut frames = 0;
+            let v = run(&mut a, &mut at, &mut drawn, 14.0, |defer, _| {
+                if defer != hit_deferred {
+                    return (33.0, 6000);
+                }
+                // 37 steady frames take 925 ms. The hitch ends at 1005 ms.
+                frames += 1;
+                (if frames % 38 == 0 { 80.0 } else { 25.0 }, 6000)
+            });
+            assert_eq!(v[0].pairs, PAIRS);
+            assert_ne!(v[0].defer, hit_deferred, "{v:?}");
+        }
     }
 
     #[test]

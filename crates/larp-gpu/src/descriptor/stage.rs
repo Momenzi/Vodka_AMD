@@ -36,7 +36,14 @@
 //! ([`Live`]) from its first bind of tables through lists, with a serial of
 //! a count that only grows, until its submission has run or it is reset or
 //! dropped (`crate::draw`'s `State`: the title's list, with every host list
-//! it was cut into). A staged view ends in one of these ways, which are all
+//! it was cut into). (Where freed memory is held, `crate::vendor::hold_freed`,
+//! it is live from its first bind of any kind, and a host list that names a
+//! buffer of pieces and a recording of calls written down have places of their
+//! own: what is not a view waits for them too, [`after_live_lists`]. A
+//! closed deferred recording that blocks freed memory can be abandoned
+//! after sitting idle. Only its owner can do that, before submission, and its
+//! places end through ordinary cleanup. No staged slot times out.)
+//! A staged view ends in one of these ways, which are all
 //! there are: a kept view of a table's entry let go or replaced in its
 //! entry ([`sweep`], a making); a view kept by address taken out of its map
 //! (a change met it, [`sweep`]); a view made at a bind that a change met
@@ -122,7 +129,7 @@
 //! [`ways`]); so does one whose bytes a list cannot name so, and one read
 //! by a stage whose program takes its entry as a slot alone, made at a bind.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
@@ -406,11 +413,80 @@ unsafe impl Sync for FrameSet {}
 struct SetInner {
     slots: Vec<u32>,
     resources: Vec<ID3D12Resource>,
-    /// Contiguous `(start, end, slot)` entries for cache-friendly scanning in
-    /// [`changed`] without chasing `Arc<Framed>` pointers.
-    ranges: Vec<(u64, u64, u32)>,
+    ranges: FrameRanges,
     /// Its views, by their place in the set (what a record carries).
     framed: Vec<Arc<Framed>>,
+}
+
+/// Views in insertion order. Only [`invalidate`] needs the bounds, so
+/// build them under the set lock on demand. Completed blocks never change.
+/// The partial tail can still grow and must always be checked.
+#[derive(Default)]
+struct FrameRanges {
+    entries: Vec<(u64, u64, u32)>,
+    bounds: Vec<(u64, u64)>,
+}
+
+impl FrameRanges {
+    const BLOCK: usize = 128;
+
+    fn push(&mut self, entry: (u64, u64, u32)) {
+        self.entries.push(entry);
+    }
+
+    /// Visit each matching slot once. Return the number of individual
+    /// ranges tested against the change for the staging counters.
+    fn meeting(
+        &mut self,
+        changes: impl Iterator<Item = (u64, u64)> + Clone,
+        mut visit: impl FnMut(u32),
+    ) -> u64 {
+        // Test a single buffer change directly, even for a scattered
+        // block whose bounds do not let us skip any entries.
+        let mut rest = changes;
+        let Some((start, end)) = rest.next() else { return 0 };
+        let more = rest.clone().next().is_some();
+        let meets = |from, to| {
+            (from < end && start < to) || (more && rest.clone().any(|(a, b)| from < b && a < to))
+        };
+        let mut scan = |entries: &[(u64, u64, u32)]| {
+            for &(from, to, slot) in entries {
+                if meets(from, to) {
+                    visit(slot);
+                }
+            }
+            entries.len() as u64
+        };
+        if self.entries.len() < 2 * Self::BLOCK {
+            return scan(&self.entries);
+        }
+        let blocks = self.entries.chunks_exact(Self::BLOCK);
+        if blocks.len() > self.bounds.len() {
+            self.bounds.reserve(blocks.len() - self.bounds.len());
+            for block in blocks.skip(self.bounds.len()) {
+                let mut lo = u64::MAX;
+                let mut hi = 0;
+                for &(from, to, _) in block {
+                    lo = lo.min(from);
+                    hi = hi.max(to);
+                }
+                self.bounds.push((lo, hi));
+            }
+        }
+        // Scan adjacent hits together, including the tail when possible.
+        let mut looked = 0;
+        let mut first = 0;
+        for (i, &(lo, hi)) in self.bounds.iter().enumerate() {
+            if !meets(lo, hi) {
+                let end = i * Self::BLOCK;
+                if first < end {
+                    looked += scan(&self.entries[first..end]);
+                }
+                first = end + Self::BLOCK;
+            }
+        }
+        looked + scan(&self.entries[first..])
+    }
 }
 
 /// Sets not yet ended, now (the slots they hold are counted from
@@ -425,6 +501,37 @@ static OPEN_SETS: Mutex<Vec<Weak<FrameSet>>> = Mutex::new(Vec::new());
 /// ([`changed`]).
 static FRAMED_FROM: AtomicU64 = AtomicU64::new(u64::MAX);
 static FRAMED_TO: AtomicU64 = AtomicU64::new(0);
+
+// For views sharing a few buffers, scan the list. Index on the first miss
+// past that small list, keeping the resources and their release order in
+// the set. Its sole writer can reuse the index as soon as it moves on.
+const LINEAR_RESOURCES: usize = 24;
+
+fn keep_resource<T>(
+    resources: &mut Vec<T>,
+    ids: &mut crate::host::FastSet<usize>,
+    resource: T,
+    id: impl Fn(&T) -> usize,
+) {
+    let key = id(&resource);
+    if resources.len() < LINEAR_RESOURCES {
+        if !resources.iter().any(|r| id(r) == key) {
+            resources.push(resource);
+        }
+        return;
+    }
+    if resources.len() == LINEAR_RESOURCES {
+        if resources.iter().any(|r| id(r) == key) {
+            return;
+        }
+        ids.extend(resources.iter().map(&id));
+    } else if id(&resources[0]) == key {
+        return;
+    }
+    if ids.insert(key) {
+        resources.push(resource);
+    }
+}
 
 impl FrameSet {
     fn new() -> Arc<Self> {
@@ -444,7 +551,13 @@ impl FrameSet {
     /// the set. The slot is the set's from here on ([`Heap::owner`]), and
     /// the view is found there ([`Heap::framed`], stored first: a bind
     /// that finds the owner finds the view).
-    fn add(&self, heap: &Heap, framed: Framed, resource: Option<ID3D12Resource>) -> (Arc<Framed>, u32) {
+    fn add(
+        &self,
+        heap: &Heap,
+        framed: Framed,
+        resource: Option<ID3D12Resource>,
+        resource_ids: &mut crate::host::FastSet<usize>,
+    ) -> (Arc<Framed>, u32) {
         use windows::core::Interface;
         let slot = framed.slot;
         let range = framed.range;
@@ -465,10 +578,8 @@ impl FrameSet {
         heap.owner[slot as usize].store(self.serial, Release);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.slots.push(slot);
-        if let Some(resource) = resource
-            && !inner.resources.iter().any(|r| r.as_raw() == resource.as_raw())
-        {
-            inner.resources.push(resource);
+        if let Some(resource) = resource {
+            keep_resource(&mut inner.resources, resource_ids, resource, |r| r.as_raw() as usize);
         }
         inner.ranges.push((range.0, range.1, slot));
         inner.framed.push(framed.clone());
@@ -486,7 +597,9 @@ impl Drop for FrameSet {
     /// The set ends: its slots answer no more (their owners cleared), and
     /// only then do they wait, with its views and resources ([`retire`]).
     fn drop(&mut self) {
-        let inner = std::mem::take(self.inner.get_mut().unwrap_or_else(|e| e.into_inner()));
+        let SetInner { slots, resources, framed, ranges: _ } =
+            std::mem::take(self.inner.get_mut().unwrap_or_else(|e| e.into_inner()));
+        let inner = EndedSet { slots, resources, framed };
         SETS[0].fetch_sub(1, Relaxed);
         // No list can name an empty set. Account for it as usual without
         // queuing one empty record per exited thread behind a live list.
@@ -535,20 +648,31 @@ pub(crate) struct Framed {
 struct Order {
     /// The last serial given (0: none yet).
     serial: u64,
-    /// The serials of the live lists.
-    live: BTreeSet<u64>,
+    /// By serial, the recording that can abandon this place, if any.
+    live: BTreeMap<u64, Option<Weak<crate::list::Recording>>>,
+    /// Last stamp of a freed-memory callback. A place at or below this
+    /// stamp still holds that callback, by the same rule as `ready`.
+    freed: u64,
     /// What ended, with its stamp (`serial` when it ended), in the order of
     /// the stamps.
     ended: VecDeque<(u64, Ended)>,
 }
 
-static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
+static ORDER: Mutex<Order> = Mutex::new(Order::new());
 
 impl Order {
+    const fn new() -> Self {
+        Self { serial: 0, live: BTreeMap::new(), freed: 0, ended: VecDeque::new() }
+    }
+
+    fn oldest(&self) -> Option<u64> {
+        self.live.keys().next().copied()
+    }
+
     /// What may be given back now: what ended with a stamp below every
     /// live list's serial (no list that could have found it is live).
     fn ready(&mut self) -> Vec<Ended> {
-        let oldest = self.live.first().copied().unwrap_or(u64::MAX);
+        let oldest = self.oldest().unwrap_or(u64::MAX);
         let mut ready = Vec::new();
         while self.ended.front().is_some_and(|(stamp, _)| *stamp < oldest) {
             if let Some((_, ended)) = self.ended.pop_front() {
@@ -557,16 +681,57 @@ impl Order {
         }
         ready
     }
+    /// Keeps `then` until every list live now has ended, or gives it back
+    /// where none is live. What else is ready is left to the next list that
+    /// ends: the caller may hold locks its drop would take.
+    fn after_live(&mut self, then: Box<dyn FnOnce() + Send>) -> Option<Box<dyn FnOnce() + Send>> {
+        if self.live.is_empty() {
+            return Some(then);
+        }
+        self.freed = self.serial;
+        self.ended.push_back((self.serial, Ended::Freed(Freed(Some(then)))));
+        None
+    }
+}
+
+/// Snapshot only recordings blocking actual frees. A list that is merely
+/// old remains executable. Never call into a recording or drop it under ORDER.
+pub(crate) fn holding_freed() -> Vec<Arc<crate::list::Recording>> {
+    let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    order.live.range(..=order.freed).filter_map(|(_, rec)| rec.as_ref()?.upgrade()).collect()
+}
+
+/// What to do once no list live when it was let go is live still. Done at
+/// its drop, which [`Order`] makes at that time and nothing does earlier.
+struct Freed(Option<Box<dyn FnOnce() + Send>>);
+
+impl Drop for Freed {
+    fn drop(&mut self) {
+        if let Some(then) = self.0.take() {
+            then();
+        }
+    }
+}
+
+/// Only the owners wait for live lists. Leave the scan data out of the
+/// retirement queue, where even a single kept view pays the enum size.
+#[derive(Default)]
+struct EndedSet {
+    slots: Vec<u32>,
+    resources: Vec<ID3D12Resource>,
+    framed: Vec<Arc<Framed>>,
 }
 
 /// What ended and waits ([`retire`]): a kept view (its staged slot and host
-/// resource go when it is dropped, [`Staged`]), or a set of views of
-/// per-frame memory with its slots and resources. Dropped when the last
-/// list that may name it has ended: the slots are given back and the
-/// resources let go then.
+/// resource go when it is dropped, [`Staged`]), a set of views of per-frame
+/// memory with its slots and resources, or freed memory waiting with them
+/// ([`after_live_lists`]). Dropped when the last list that may name it has
+/// ended: the slots are given back and the resources let go then.
 enum Ended {
     Kept(#[allow(dead_code)] Arc<Kept>),
-    Set(SetInner),
+    Set(EndedSet),
+    /// What waits with them though it is no view ([`after_live_lists`]).
+    Freed(#[allow(dead_code)] Freed),
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Ended {}
@@ -574,7 +739,7 @@ unsafe impl Send for Ended {}
 impl Drop for Ended {
     fn drop(&mut self) {
         let Ended::Set(inner) = self else { return };
-        let SetInner { slots, resources, framed, ranges: _ } = std::mem::take(inner);
+        let EndedSet { slots, resources, framed } = std::mem::take(inner);
         SETS[2].fetch_add(1, Relaxed);
         SETS[3].fetch_add(slots.len() as u64, Relaxed);
         if let Some(heap) = heap()
@@ -593,6 +758,17 @@ impl Drop for Ended {
         for resource in resources {
             crate::host::retire(resource);
         }
+    }
+}
+
+/// Runs `then` once every list live now has ended (its submission has run,
+/// or it was reset or dropped), here and now if none is live: for memory a
+/// list recorded but not submitted yet may name, which the submissions
+/// running do not tell of (`crate::host::retire_after_lists`).
+pub(crate) fn after_live_lists(then: Box<dyn FnOnce() + Send>) {
+    let now = ORDER.lock().unwrap_or_else(|e| e.into_inner()).after_live(then);
+    if let Some(then) = now {
+        then();
     }
 }
 
@@ -616,10 +792,11 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
         let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
         let stamp = order.serial;
         for ended in iter {
-            count(match ended {
-                Ended::Kept(_) => N::EndedViews,
-                Ended::Set(_) => N::EndedSets,
-            });
+            match ended {
+                Ended::Kept(_) => count(N::EndedViews),
+                Ended::Set(_) => count(N::EndedSets),
+                Ended::Freed(_) => {}
+            }
             order.ended.push_back((stamp, ended));
         }
         let ready = order.ready();
@@ -627,7 +804,7 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
         // it: said once.)
         if order.ended.len() > WAITING_MOST {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            let age = order.serial - order.live.first().copied().unwrap_or(order.serial);
+            let age = order.serial - order.oldest().unwrap_or(order.serial);
             ONCE.call_once(|| {
                 tracing::warn!(
                     waiting = order.ended.len(),
@@ -645,6 +822,37 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
 /// Ended views and sets waiting past which [`retire`] says so once.
 const WAITING_MOST: usize = 1 << 16;
 
+/// One late-heap inspection. Report age in list serials, without adding
+/// timestamps to every bind. Limit the sample under ORDER and query the
+/// driver's private data only after releasing the lock.
+pub(crate) fn alias_waiters(heap: usize, candidates: &std::collections::HashSet<usize>) -> Option<[u64; 5]> {
+    use windows::core::Interface;
+    let order = ORDER.try_lock().ok()?;
+    let oldest = order.oldest().unwrap_or(order.serial);
+    let waiting = order.ended.len() as u64;
+    let age = order.serial.saturating_sub(oldest);
+    let mut matched = Vec::new();
+    let mut scanned = 0;
+    for (_, ended) in order.ended.iter().take(4096) {
+        let resources = match ended {
+            Ended::Kept(k) => k.staged.resource.as_slice(),
+            Ended::Set(s) => s.resources.as_slice(),
+            Ended::Freed(_) => &[],
+        };
+        for resource in resources {
+            if scanned >= 4096 { break; }
+            scanned += 1;
+            if candidates.contains(&(resource.as_raw() as usize)) {
+                matched.push(resource.clone());
+            }
+        }
+        if scanned >= 4096 { break; }
+    }
+    drop(order);
+    let hits = matched.iter().filter(|r| crate::poolheap::held_heap(r) == Some(heap)).count();
+    Some([waiting, oldest, age, scanned, hits as u64])
+}
+
 /// A draw state's place in the order of lists (the module notes, "The
 /// order of lists"): its serial while it is live, 0 otherwise. Made live
 /// at its first bind of tables through lists ([`Live::begin`], before any
@@ -659,12 +867,20 @@ impl Live {
     /// Its serial, given now if it is not live: the next of the count, its
     /// place among the live lists taken under the same lock.
     pub(crate) fn begin(&mut self) -> u64 {
+        self.begin_with(None)
+    }
+
+    pub(crate) fn begin_recording(&mut self, recording: &Arc<crate::list::Recording>) {
+        self.begin_with(Some(Arc::downgrade(recording)));
+    }
+
+    fn begin_with(&mut self, recording: Option<Weak<crate::list::Recording>>) -> u64 {
         if self.0 == 0 {
             let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
             order.serial += 1;
             self.0 = order.serial;
             let serial = self.0;
-            order.live.insert(serial);
+            order.live.insert(serial, recording);
         }
         self.0
     }
@@ -921,16 +1137,14 @@ fn invalidate(ranges: impl Iterator<Item = (u64, u64)> + Clone, buffer: bool) {
         if !ranges.clone().any(|(start, end)| set.filter.may_meet(start, end)) {
             continue;
         }
-        let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
-        count_n(N::LookedFramed, inner.ranges.len() as u64);
-        for &(from, to, slot) in &inner.ranges {
-            if ranges.clone().any(|(start, end)| from < end && start < to)
-                && heap.owner[slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok()
-            {
+        let mut inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let looked = inner.ranges.meeting(ranges.clone(), |slot| {
+            if heap.owner[slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok() {
                 moved_now();
                 count(N::Cleared);
             }
-        }
+        });
+        count_n(N::LookedFramed, looked);
     }
 }
 
@@ -2780,6 +2994,8 @@ struct Mine {
     /// The views of per-frame memory it made at a bind since it began
     /// `set`, by record words.
     fallback: Map<Arc<Framed>>,
+    /// Raw addresses only. The resources stay alive in `set`.
+    resource_ids: crate::host::FastSet<usize>,
     /// The views it made in `set`.
     made: usize,
     /// The graphics heap's runs (`crate::regions::graphics_heap`), as of
@@ -2811,6 +3027,7 @@ impl Mine {
             set: FrameSet::new(),
             framed_in: 0,
             fallback: Map::default(),
+            resource_ids: crate::host::FastSet::default(),
             made: 0,
             heap: Vec::new(),
             heap_told: u64::MAX,
@@ -2846,6 +3063,7 @@ impl Mine {
         }
         self.made = 0;
         self.fallback.clear();
+        crate::host::Reuse::reuse(&mut self.resource_ids);
         self.set = FrameSet::new();
         count(N::Sets);
     }
@@ -2895,7 +3113,7 @@ impl Mine {
             #[cfg(feature = "diagnostics")]
             why: crate::nullviews::last(),
         };
-        let (framed, position) = self.set.add(heap, framed, resource);
+        let (framed, position) = self.set.add(heap, framed, resource, &mut self.resource_ids);
         self.made += 1;
         // A change told while it was made that meets it: its slot is not
         // its set's. (A change told after this look finds it in its set.)
@@ -3567,7 +3785,7 @@ pub(crate) fn line(frames: f64) {
     );
     let (waiting, live, oldest, serial) = {
         let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-        (order.ended.len(), order.live.len(), order.live.first().copied(), order.serial)
+        (order.ended.len(), order.live.len(), order.oldest(), order.serial)
     };
     let oldest = oldest.map_or_else(|| "none".to_owned(), |first| format!("made live {} lists ago", serial - first));
     static SERIAL_SEEN: AtomicU64 = AtomicU64::new(0);
@@ -3589,6 +3807,36 @@ pub(crate) use tests::{framed_test_record, indexed_test_record, run_isolated, ru
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn frame_resources_keep_first_owners_in_order_and_reset_on_rollover() {
+        let mut mine = Mine::new();
+        let mut held = Vec::new();
+        let owners: Vec<_> = (0..LINEAR_RESOURCES * 2).map(Arc::new).collect();
+        for (i, owner) in owners.iter().enumerate() {
+            assert_eq!(mine.resource_ids.is_empty(), i <= LINEAR_RESOURCES);
+            keep_resource(&mut held, &mut mine.resource_ids, owner.clone(), |r| **r);
+            keep_resource(&mut held, &mut mine.resource_ids, Arc::new(**owner), |r| **r);
+        }
+        assert_eq!(mine.resource_ids.len(), owners.len());
+        for owner in owners.iter().rev() {
+            keep_resource(&mut held, &mut mine.resource_ids, owner.clone(), |r| **r);
+        }
+        assert_eq!(held, owners);
+        assert!(owners.iter().all(|r| Arc::strong_count(r) == 2));
+
+        mine.made = FRAMED_MOST;
+        mine.next_set(mine.framed_in);
+        assert!(mine.resource_ids.is_empty());
+        let mut next = Vec::new();
+        for owner in owners.iter().rev() {
+            keep_resource(&mut next, &mut mine.resource_ids, owner.clone(), |r| **r);
+        }
+        assert!(next.iter().eq(owners.iter().rev()));
+        drop(held);
+        drop(next);
+        assert!(owners.iter().all(|r| Arc::strong_count(r) == 1));
+    }
 
     #[cfg(target_arch = "x86_64")]
     #[test]
@@ -4811,6 +5059,29 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn frame_range_blocks_skip_misses_and_follow_appends() {
+        let mut ranges = FrameRanges::default();
+        let n = FrameRanges::BLOCK as u32;
+        for i in 0..(3 * n - 1) {
+            let start = u64::from(i) * 16;
+            ranges.push((start, start + 8, i));
+        }
+        let mut hits = Vec::new();
+        let looked = ranges.meeting([(8, 17), (16, 24)].into_iter(), |slot| hits.push(slot));
+        assert_eq!(hits, [1]);
+        assert_eq!(looked, u64::from(2 * n - 1));
+
+        // Seal a block with a low address, then add a new tail at the top.
+        ranges.push((0, 9, 3 * n - 1));
+        ranges.push((u64::MAX - 1, u64::MAX, 3 * n));
+        hits.clear();
+        let changes = [(8, 9), (u64::MAX - 1, u64::MAX)];
+        let looked = ranges.meeting(changes.into_iter(), |slot| hits.push(slot));
+        assert_eq!(hits, [3 * n - 1, 3 * n]);
+        assert_eq!(looked, u64::from(2 * n + 1));
+    }
+
+    #[test]
     #[ignore = "benchmark"]
     fn bench_frameset_changed_scan_vs_filter() {
         use std::hint::black_box;
@@ -4976,10 +5247,93 @@ pub(super) mod tests {
 
             // Odd seqlock version falls back to `Slow`.
             e.version.fetch_add(1, AcqRel);
-            let slow_res = probe_or_take(&record, &live, |_| (0, 0), |_| Some(1u32));
-            assert!(matches!(slow_res, ProbeOrTake::Slow(Got::Staged(t)) if t.index() == 77));
+            assert!(matches!(probe_or_take(&record, &live, |_| (0, 0), |_| Some(1u32)), ProbeOrTake::Slow(Got::Staged(t)) if t.index() == 77));
             e.version.fetch_add(1, Release);
         }
         live.end();
+    }
+
+    #[test]
+    fn retiring_an_idle_front_never_expires_a_staged_view_reader() {
+        if run_isolated_with("descriptor::stage::tests::retiring_an_idle_front_never_expires_a_staged_view_reader", |cmd| {
+            cmd.env("LARP_HOLD_FREED", "1");
+        }) {
+            return;
+        }
+        let parked = crate::list::parked_thin_for_test();
+        let mut reader = Live::default();
+        reader.begin();
+        let kept = fake_kept(0, None);
+        let view = Arc::downgrade(&kept);
+        retire(Ended::Kept(kept));
+        retire(Ended::Set(EndedSet { slots: vec![3], ..Default::default() }));
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        after_live_lists(Box::new(move || flag.store(true, Release)));
+        crate::queue::present_for_test(64);
+        assert_eq!(ORDER.lock().unwrap().oldest(), Some(reader.serial()));
+        assert!(view.upgrade().is_some());
+        assert_eq!(SETS[3].load(Relaxed), 0);
+        assert!(!ran.load(Acquire));
+        reader.end();
+        assert!(view.upgrade().is_none());
+        assert_eq!(SETS[3].load(Relaxed), 1);
+        assert!(ran.load(Acquire));
+        drop(parked);
+    }
+
+    #[test]
+    fn what_is_let_go_waits_for_the_lists_live_then_only() {
+        let ran = Arc::new(AtomicU64::new(0));
+        let then = || {
+            let ran = ran.clone();
+            Box::new(move || {
+                ran.fetch_add(1, Relaxed);
+            }) as Box<dyn FnOnce() + Send>
+        };
+        let mut order = Order::new();
+        assert!(order.after_live(then()).is_some(), "nothing live: given back");
+        assert!(order.ended.is_empty());
+
+        order.serial = 1;
+        order.live.insert(1, None);
+        assert!(order.after_live(then()).is_none());
+        // A list made live later was recorded without it.
+        order.serial = 2;
+        order.live.insert(2, None);
+        assert!(order.ready().is_empty());
+        assert_eq!(ran.load(Relaxed), 0);
+        order.live.remove(&1);
+        drop(order.ready());
+        assert_eq!(ran.load(Relaxed), 1);
+        assert!(order.ended.is_empty());
+    }
+
+    #[test]
+    fn reverse_list_retirement_order_keeps_freed_held_until_earlier_list_ends() {
+        let ran = Arc::new(AtomicU64::new(0));
+        let then = || {
+            let ran = ran.clone();
+            Box::new(move || {
+                ran.fetch_add(1, Relaxed);
+            }) as Box<dyn FnOnce() + Send>
+        };
+        let mut order = Order::new();
+        order.serial = 1;
+        order.live.insert(1, None);
+        assert!(order.after_live(then()).is_none());
+        order.serial = 2;
+        order.live.insert(2, None);
+        assert!(order.after_live(then()).is_none());
+        // Ending the later list first must not release either entry.
+        order.live.remove(&2);
+        drop(order.ready());
+        assert_eq!(ran.load(Relaxed), 0);
+        assert_eq!(order.ended.len(), 2);
+        // Ending the earlier list releases both.
+        order.live.remove(&1);
+        drop(order.ready());
+        assert_eq!(ran.load(Relaxed), 2);
+        assert!(order.ended.is_empty());
     }
 }

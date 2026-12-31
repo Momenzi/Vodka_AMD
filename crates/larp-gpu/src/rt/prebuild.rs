@@ -279,8 +279,20 @@ pub(super) fn query_prebuild(
     geometries: &[Geometry],
     site: Site,
 ) -> Info {
+    let nvapi_ex = inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
+        && ready.nvapi_triangles(geometries);
     let direct = || {
         let mut info = Info::default();
+        if nvapi_ex
+            && super::nvapi::prebuild_blas_ex(
+                &ready.device,
+                inputs.Flags.0 as u32,
+                geometries,
+                &mut info,
+            )
+        {
+            return info;
+        }
         // SAFETY: both callers keep the host_inputs array alive through
         // this synchronous query. The driver reads no GPU addresses.
         unsafe {
@@ -293,9 +305,13 @@ pub(super) fn query_prebuild(
     let Some(memo) = &ready.prebuild else {
         return direct();
     };
+    let mut keyed = *inputs;
+    if nvapi_ex {
+        keyed.Flags.0 |= super::nvapi::NVAPI_BUILD_FLAG_ALLOW_DATA_ACCESS_EX as i32;
+    }
     // SAFETY: the interface belongs to this live Ready.
     let healthy = || unsafe { ready.device.GetDeviceRemovedReason() }.is_ok();
-    memo.query(inputs, geometries, site, healthy, direct)
+    memo.query(&keyed, geometries, site, healthy, direct)
 }
 
 #[cfg(test)]

@@ -264,8 +264,8 @@ if (-not $AllowDirty) {
 }
 
 # One version everywhere: the launcher reads its own to offer updates.
-# Supports stable X.Y.Z and SemVer prereleases X.Y.Z-beta.N / X.Y.Z-rc.N (where
-# CHANGELOG.md may already carry the base X.Y.Z section header).
+# Supports stable X.Y.Z, SemVer prereleases X.Y.Z-beta.N / X.Y.Z-rc.N and this fork's
+# X.Y.Z-amd.N (where CHANGELOG.md may already carry the base X.Y.Z section header).
 $version = Get-LauncherVersion (Join-Path $launcherDir 'src-tauri\Cargo.toml')
 $baseVersion = ($version -split '-', 2)[0]
 $changelogVersion = ([regex]::Match((Get-Content -Raw -LiteralPath (Join-Path $repo 'CHANGELOG.md')), '(?m)^## (\d\S*)')).Groups[1].Value
@@ -276,8 +276,8 @@ $versions = [ordered]@{
     'launcher/package.json' = (Get-Content -Raw -LiteralPath (Join-Path $launcherDir 'package.json') | ConvertFrom-Json).version
 }
 $mismatches = @($versions.Values | Where-Object { $_ -isnot [string] -or $_ -cne $version })
-$changelogOk = ($changelogVersion -ceq $version) -or ($version -cmatch '-(?:beta|rc)\.\d+$' -and $changelogVersion -ceq $baseVersion)
-if ($version -cnotmatch '^\d+\.\d+\.\d+(?:-(?:beta|rc)\.\d+)?$' -or $mismatches.Count -or -not $changelogOk) {
+$changelogOk = ($changelogVersion -ceq $version) -or ($version -cmatch '-(?:beta|rc|amd)\.\d+$' -and $changelogVersion -ceq $baseVersion)
+if ($version -cnotmatch '^\d+\.\d+\.\d+(?:-(?:beta|rc|amd)\.\d+)?$' -or $mismatches.Count -or -not $changelogOk) {
     $versions['CHANGELOG.md'] = $changelogVersion
     throw "Versions disagree: $(($versions.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')."
 }
@@ -361,7 +361,12 @@ if ($SkipBuild) {
 
     # vodka.exe: fat LTO and one codegen unit, as the published builds are.
     $selector = @(if ($Toolchain) { "+$Toolchain" })
-    $flags = @('-C', 'target-cpu=x86-64-v3')
+    # Keep the builder's folders out of both programs: file names in panic messages and
+    # the PDB reference in the executable carry them otherwise. A later prefix wins.
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+    $private = @("--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$repo=vodka",
+        "--remap-path-prefix=$TargetDir=target", '-C', 'link-arg=/PDBALTPATH:%_PDB%')
+    $flags = @('-C', 'target-cpu=x86-64-v3') + $private
     if ($PgoProfdata) { $flags += @('-C', "profile-use=$PgoProfdata") }
     $runtimeEnv = @{
         DXC = $dxc
@@ -373,7 +378,7 @@ if ($SkipBuild) {
         VODKA_BUILD_ID = $buildId
     }
     # Cargo splits RUSTFLAGS on whitespace, even inside quotes.
-    if ($PgoProfdata -match '\s') {
+    if (($flags -join '') -match '\s') {
         $runtimeEnv.RUSTFLAGS = $null
         $runtimeEnv.CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
     }
@@ -395,7 +400,7 @@ if ($SkipBuild) {
     # Embed the web UI built above.
     Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
         RUSTFLAGS = $null
-        CARGO_ENCODED_RUSTFLAGS = $null
+        CARGO_ENCODED_RUSTFLAGS = $private -join [char]31
         CARGO_TARGET_DIR = $launcherTargetDir
         VODKA_BUILD_ID = $buildId
     } { cargo build --release --locked }
@@ -543,7 +548,7 @@ $copies = [ordered]@{
     'README.md' = 'README.md'
     'CHANGELOG.md' = 'CHANGELOG.md'
     'scripts/get-runtimes.ps1' = 'scripts\get-runtimes.ps1'
-    'licenses/Archivo-OFL.txt' = 'crates\larp-overlay\assets\OFL.txt'
+    'licenses/Archivo-OFL.txt' = 'launcher\src\fonts\OFL.txt'
     'licenses/D3D12MA-LICENSE.txt' = 'crates\larp-gpu\d3d12ma\LICENSE.txt'
     'licenses/D3D12MA-NOTICES.txt' = 'crates\larp-gpu\d3d12ma\NOTICES.txt'
     'licenses/NIS-LICENSE.txt' = 'crates\larp-gpu\src\nis\LICENSE.txt'
@@ -599,6 +604,10 @@ try {
     $notices = Join-Path $payload 'licenses/D3D12MA-NOTICES.txt'
     $archivo = [IO.File]::ReadAllText((Join-Path $payload 'licenses/Archivo-OFL.txt'))
     [IO.File]::AppendAllText($notices, "`r`n`r`nArchivo`r`n`r`n$archivo")
+    # The overlay's font is Outfit, compiled into the program. Its license goes into the same
+    # notices file, as updaters only install the license filenames they know.
+    $outfit = [IO.File]::ReadAllText((Join-Path $repo 'launcher\src\fonts\Outfit-OFL.txt'))
+    [IO.File]::AppendAllText($notices, "`r`n`r`nOutfit`r`n`r`n$outfit")
     $nis = [IO.File]::ReadAllText((Join-Path $payload 'licenses/NIS-LICENSE.txt'))
     $nis = $nis -replace '(?m)^// ?', ''
     [IO.File]::AppendAllText($notices, "`r`n`r`nNVIDIA Image Scaling (NIS)`r`n`r`n$nis")

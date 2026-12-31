@@ -1,10 +1,11 @@
+// VODKA Continued, 2026-12-28. Identify the Native renderer without moving overlay controls.
 use super::layout::*;
 use super::{Control, Row, Setting, SettingsView, Target, SIZE};
 use crate::text::{baseline, fit, measure, Face, TextStyle};
 use crate::widgets::{self, ButtonLook, Stepper};
-use crate::{Canvas, Picture, Point, Rect, Rgb, Theme, Vram};
+use crate::{CORNER, Canvas, Picture, Point, Rect, Rgb, Theme, Vram};
 
-pub(super) fn panel(view: &SettingsView, theme: &Theme, scale: f32, opacity: u32) -> Picture {
+pub(super) fn panel(view: &SettingsView, theme: &Theme, scale: f32, opacity: u32, native: bool) -> Picture {
     let mut canvas = Canvas::panel(SIZE, scale, theme.bg, opacity);
     header(&mut canvas, theme, view);
     lead(&mut canvas, theme, view);
@@ -15,9 +16,9 @@ pub(super) fn panel(view: &SettingsView, theme: &Theme, scale: f32, opacity: u32
     if view.info != Default::default() {
         info(&mut canvas, theme, view);
     }
-    footer(&mut canvas, theme, view);
-    canvas.outline(PANEL, 10.0, 1.0, theme.line);
-    canvas.finish(10.0)
+    footer(&mut canvas, theme, view, native);
+    canvas.outline(PANEL, CORNER, 1.0, theme.line);
+    canvas.finish(CORNER)
 }
 
 fn text(c: &mut Canvas, x: f32, y: f32, s: &str, style: TextStyle, colour: Rgb) -> f32 {
@@ -30,38 +31,43 @@ fn centred(c: &mut Canvas, rect: Rect, s: &str, style: TextStyle, colour: Rgb) {
 }
 
 fn header(c: &mut Canvas, t: &Theme, view: &SettingsView) {
-    widgets::logo(c, t, Point::new(LOGO.x, LOGO.y), LOGO.width);
+    let sky = Rect { height: LEAD.y, ..PANEL };
+    c.sky(sky, t.sky_top, t.sky_mid);
+    // The sun goes down behind the menu, as on the launcher's pages.
+    c.clipped(sky, |c| c.circle(Point::new(CLOSE.x - 52.0, sky.bottom() + 12.0), 46.0, t.sky_low));
+    widgets::logo(c, Point::new(LOGO.x, LOGO.y), LOGO.width);
+    if let Some(menu) = menu(view) {
+        c.rounded(menu, menu.height / 2.0, t.night);
+    }
+    let on_sky = widgets::on_sky(t);
     for (i, rect) in tabs(view) {
         let colour = if i == view.tab {
-            widgets::accent_slab(c, t, slab(rect));
-            t.on_accent
-        } else if view.hover == Some(Target::Tab(i)) {
-            t.fg
+            c.rounded(rect, rect.height / 2.0, t.day);
+            t.night
         } else {
-            t.muted
+            if view.hover == Some(Target::Tab(i)) {
+                c.rounded(rect, rect.height / 2.0, on_sky.hover);
+            }
+            t.day
         };
-        centred(c, rect.inset(5.0), &view.tabs[i], TAB, colour);
+        centred(c, rect.inset(5.0), &view.tabs[i], tab_style(view), colour);
     }
     let hover = view.hover == Some(Target::Close);
-    if hover {
-        c.rounded(CLOSE, 7.0, t.surface);
-    }
+    c.rounded(CLOSE, CLOSE.height / 2.0, if hover { on_sky.hover } else { t.night });
     let style = TextStyle::new(Face::SemiBold, 15.0);
     let y = CLOSE.center().y;
-    let x = CLOSE.x + 10.0;
-    let width = text(c, x, y, "Close", style, if hover { t.fg } else { t.muted });
-    widgets::key_cap(c, t, Point::new(x + width + 8.0, y), "Esc");
+    let x = CLOSE.x + 14.0;
+    let width = text(c, x, y, "Close", style, t.day);
+    widgets::key_cap(c, &on_sky, Point::new(x + width + 8.0, y), "Esc");
 }
 
 fn lead(c: &mut Canvas, t: &Theme, view: &SettingsView) {
-    for y in [LEAD.y, LEAD.bottom() - 1.0] {
-        c.fill(rule(LEAD.x, y, LEAD.right()), t.line);
-    }
+    c.fill(rule(LEAD.x, LEAD.bottom() - 1.0, LEAD.right()), t.line);
     let middle = LEAD.center().y;
     let mut width = LEAD.width;
     if let Some(fps) = view.fps.filter(|v| v.is_finite() && *v >= 0.0) {
-        let unit = TextStyle::new(Face::ItalicBold, 14.0);
-        let number = TextStyle::new(Face::ItalicBlack, 32.0);
+        let unit = TextStyle::new(Face::SemiBold, 14.0);
+        let number = TextStyle::new(Face::Heading, 32.0);
         let y = baseline(middle, number);
         let unit_x = LEAD.right() - measure("FPS", unit);
         let digits = format!("{fps:.0}");
@@ -124,7 +130,9 @@ fn list(c: &mut Canvas, t: &Theme, view: &SettingsView) {
 fn row(c: &mut Canvas, t: &Theme, view: &SettingsView, i: usize, rect: Rect, setting: &Setting) {
     let selected = view.selected == i;
     if selected {
-        c.surface(rect, 8.0, t.surface);
+        c.surface(rect, 14.0, t.surface);
+    } else if i > 0 && view.selected != i - 1 && matches!(view.rows[i - 1], Row::Setting(_)) {
+        c.fill(rule(LABEL_X, rect.y, rect.right() - (LABEL_X - rect.x)), t.line);
     }
     let y = rect.center().y;
     let control = control_rect(&setting.control, y);
@@ -132,7 +140,7 @@ fn row(c: &mut Canvas, t: &Theme, view: &SettingsView, i: usize, rect: Rect, set
     text(c, LABEL_X, y, &label.text, LABEL, t.fg);
     if let (Some(tag), Some(bounds)) = (&setting.tag, label.tag) {
         let (line, ink) = if tag.warn { (t.warn, t.warn) } else { (t.line_strong, t.muted) };
-        c.outline(bounds, 5.0, 1.0, line);
+        c.outline(bounds, 10.0, 1.0, line);
         centred(c, bounds.inset(4.0), &tag.text, TAG, ink);
     }
     if let Some(dot) = label.dot {
@@ -162,7 +170,7 @@ fn row(c: &mut Canvas, t: &Theme, view: &SettingsView, i: usize, rect: Rect, set
         }
         Control::Slider { value, fraction } => {
             if matches!(hover, Some(Target::Slider(n, _)) if n == i) {
-                c.rounded(highlight(control), 7.0, t.hover);
+                c.rounded(highlight(control), 15.0, t.hover);
             }
             widgets::slider(c, t, control, *fraction);
             let bounds = slider_value(control);
@@ -173,14 +181,24 @@ fn row(c: &mut Canvas, t: &Theme, view: &SettingsView, i: usize, rect: Rect, set
             let look = if *listening { ButtonLook::Listening } else { ButtonLook::Key };
             widgets::button(c, t, control, text, look, pressed, selected);
         }
+        Control::Pad { buttons, look, listening } => {
+            let text = pad_text(buttons, *listening);
+            let look_of = if *listening { ButtonLook::Listening } else { ButtonLook::Key };
+            widgets::button(c, t, control, text, look_of, pressed, selected);
+            if text.is_empty() {
+                let wide = crate::pad::row_width(buttons, *look, PAD_ICON, PAD_GAP);
+                let x = control.center().x - wide / 2.0;
+                crate::pad::draw_row(c, x, control.center().y, PAD_ICON, PAD_GAP, buttons, *look);
+            }
+        }
         Control::Button(text) => widgets::button(c, t, control, text, ButtonLook::Plain, pressed, selected),
         Control::Fixed(value) => centred(c, control, value, VALUE, t.muted),
     }
 }
 
 fn card(c: &mut Canvas, t: &Theme, rect: Rect) {
-    c.surface(rect, 10.0, t.panel);
-    c.outline(rect, 10.0, 1.0, t.line);
+    c.surface(rect, 14.0, t.panel);
+    c.outline(rect, 14.0, 1.0, t.line);
 }
 
 fn vram_suffix(target: Option<u64>, budget: u64) -> String {
@@ -254,13 +272,16 @@ fn info(c: &mut Canvas, t: &Theme, view: &SettingsView) {
     }
 }
 
-fn footer(c: &mut Canvas, t: &Theme, view: &SettingsView) {
+fn footer(c: &mut Canvas, t: &Theme, view: &SettingsView, native: bool) {
     c.surface(FOOT, 0.0, t.panel);
     c.fill(rule(FOOT.x, FOOT.y, FOOT.right()), t.line);
     let style = TextStyle::new(Face::SemiBold, 14.0);
     let y = FOOT.center().y;
-    let version = fit(&format!("VODKA - AMD {} · by Momenzi", view.version), style, 280.0);
+    let version = fit(&format!("Vodka Continued {}", view.version), style, 240.0);
     let left = EDGE + text(c, EDGE, y, &version, style, t.muted) + 22.0;
+    if native {
+        text(c, EDGE, y + 15.0, "Native", TextStyle::new(Face::SemiBold, 12.0), t.muted);
+    }
     let mut x = FOOT.right() - EDGE;
     for hint in view.hints.iter().rev() {
         let start = x - widgets::key_hint_width(hint);

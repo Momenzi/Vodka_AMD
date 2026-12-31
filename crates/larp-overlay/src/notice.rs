@@ -1,11 +1,11 @@
 //! What shows at the top of the picture: a warning, the limiter bar and the
 //! shaders' progress.
 
-use crate::canvas::{Canvas, Picture, SLANT};
+use crate::canvas::{Canvas, Picture};
 use crate::geometry::{Point, Rect, Size};
 use crate::text::{self, Face, TextStyle};
 use crate::theme::Theme;
-use crate::{KeyHint, Limiter, count, widgets};
+use crate::{CORNER, KeyHint, Limiter, count, widgets};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Notice {
@@ -32,7 +32,7 @@ impl Notice {
         let layout = self.layout(most);
         let Size { width, height } = layout.size;
         let mut canvas = Canvas::panel(layout.size, scale, theme.bg, opacity);
-        canvas.outline(Rect::new(0.0, 0.0, width, height), 10.0, 1.0, theme.line);
+        canvas.outline(Rect::new(0.0, 0.0, width, height), CORNER, 1.0, theme.line);
         if matches!(self, Self::Warning { .. }) {
             warning_icon(&mut canvas, theme, height);
         }
@@ -50,7 +50,7 @@ impl Notice {
         if let Some((rect, fraction)) = layout.meter {
             widgets::meter(&mut canvas, theme, rect, fraction, true);
         }
-        canvas.finish(10.0)
+        canvas.finish(CORNER)
     }
 
     fn layout(&self, most: f32) -> Layout<'_> {
@@ -99,15 +99,10 @@ const BODY: TextStyle = TextStyle::new(Face::Regular, 14.5);
 
 fn warning_icon(canvas: &mut Canvas, theme: &Theme, height: f32) {
     let middle = height / 2.0;
-    // On taller, wrapped notices keep the tip clear of the headline.
-    let lean = (middle * SLANT).min(10.0);
-    canvas.polygon(&[
-        Point::new(0.0, 0.0), Point::new(ICON_WIDTH + lean, 0.0),
-        Point::new(ICON_WIDTH - lean, height), Point::new(0.0, height),
-    ], theme.warn);
+    canvas.circle(Point::new(ICON_WIDTH / 2.0 + 4.0, middle), 20.0, theme.warn);
 
-    let unit = 28.0 / 24.0;
-    let point = |x: f32, y: f32| Point::new(ICON_WIDTH / 2.0 + (x - 12.0) * unit, middle + (y - 12.0) * unit);
+    let unit = 21.0 / 24.0;
+    let point = |x: f32, y: f32| Point::new(ICON_WIDTH / 2.0 + 4.0 + (x - 12.0) * unit, middle + (y - 13.2) * unit);
     let top = point(12.0, 4.0);
     canvas.line(&[top, point(2.8, 20.0), point(21.2, 20.0), top], 2.6 * unit, theme.on_warn);
     canvas.line(&[point(12.0, 10.5), point(12.0, 14.5)], 2.6 * unit, theme.on_warn);
@@ -116,7 +111,7 @@ fn warning_icon(canvas: &mut Canvas, theme: &Theme, height: f32) {
 
 fn warning<'a>(headline: &str, detail: &str, keys: &'a [KeyHint], most: f32) -> Layout<'a> {
     const TITLE: TextStyle = TextStyle::new(Face::Heading, 18.0);
-    const LEFT: f32 = ICON_WIDTH + 15.0;
+    const LEFT: f32 = ICON_WIDTH + 9.0;
     const GAP: f32 = 15.0;
     let mut layout = Layout::default();
     let text_width = text::measure(headline, TITLE).max(text::measure(detail, BODY));

@@ -38,7 +38,7 @@ pub fn definitions() -> Vec<Definition> {
             label: def.label,
             description: def.about,
             choices: def.choices.iter().map(|choice| choice.text).collect(),
-            default_detail: def.target.layer_default(),
+            default_detail: def.layer_default(),
             advanced: def.page == Page::Untested,
             launch_only: def.at_launch(),
         })
@@ -304,7 +304,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
         }
     }
 
-    for (page, section) in [(Page::Picture, "picture"), (Page::Untested, "untested")] {
+    for (page, section) in [(Page::Picture, "picture"), (Page::Controller, "controller"), (Page::Untested, "untested")] {
         let additions: Vec<_> = launcher_settings()
             .filter_map(|def| {
                 let value = changes.get(def.key)?;
@@ -344,13 +344,36 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
     Ok(format!("{bom}{}{newline}", out.join(newline)))
 }
 
+/// Whether profiles carry the setting of this key: see `Setting::in_profiles`.
+pub(crate) fn in_profiles(key: &str) -> bool {
+    SETTINGS.iter().find(|def| def.key == key).is_none_or(|def| def.in_profiles())
+}
+
+/// The values a profile keeps: not this PC's own, such as the controller's.
+pub(crate) fn profile_values(mut values: Values) -> Values {
+    values.retain(|key, _| in_profiles(key));
+    values
+}
+
 pub(crate) fn apply_profile(text: &str, values: &Values) -> Result<String> {
     let mut changes: Values = launcher_settings()
-        .filter(|def| !def.at_launch())
+        .filter(|def| !def.at_launch() && def.in_profiles())
         .map(|def| (def.key.to_owned(), DEFAULT.to_owned()))
         .collect();
-    changes.extend(values.clone());
+    changes.extend(profile_values(values.clone()));
     rewrite(text, &changes)
+}
+
+/// The launcher's old overlay switch meant the full overlay. A `perf_overlay`
+/// already in the file, chosen in game, wins over it.
+pub(crate) fn migrate_overlay(data_dir: &Path) -> Result<()> {
+    let path = path(data_dir);
+    let text = read_optional(&path)?;
+    if text.trim_start_matches('\u{feff}').lines().filter_map(entry).any(|(key, _)| key == "perf_overlay") {
+        return Ok(());
+    }
+    save(data_dir, &Values::from([("perf_overlay".into(), "full".into())]))?;
+    Ok(())
 }
 
 pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {

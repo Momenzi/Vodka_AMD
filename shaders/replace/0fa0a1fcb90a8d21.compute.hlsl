@@ -96,16 +96,21 @@ RaytracingAccelerationStructure scene1 : register(t249, space1);
 // a copy is dword 0 the geometries G, dwords 1..G each geometry's first triangle, dword G + 1 the
 // triangles, then from byte 4 (G + 2) 36 bytes a triangle: its vertices' float3 in index order,
 // in the bottom level's space. Read only.
+#ifdef LARP_NVAPI_OP98
+#include "nvapi_op98.hlsli"
+#else
 RWByteAddressBuffer rt_pool : register(u254, space1);
 // The instance array of the top level at t248: per instance index, the pool offset of the copy of
 // its bottom level, or all ones. Read only.
 RWByteAddressBuffer rt_instances0 : register(u248, space1);
+#endif
 // The counters: from byte RT_COUNTS_AT, block b (0 site 1, 1 site 2) at dword 3b lanes at its
 // position test, 3b + 1 lanes with positions, 3b + 2 normals of length 0; dword 12 lanes at the
 // facing test, 13 lanes passing it.
 RWByteAddressBuffer rt_counts : register(u252, space1);
 #define RT_NONE 4294967295u
 #define RT_COUNTS_AT 34000u
+#ifndef LARP_NVAPI_OP98
 // The pool address of triangle `primitive` of geometry `geometry` in the copy at `copy`, or
 // RT_NONE (no copy, or no such triangle in it).
 uint rt_triangle(uint copy, uint geometry, uint primitive)
@@ -120,6 +125,7 @@ uint rt_triangle(uint copy, uint geometry, uint primitive)
         return RT_NONE;
     return copy + 4u * (geometries + 2u) + 36u * (first.x + primitive);
 }
+#endif
 // Diagnostic builds add the active lanes where `lanes` holds to counter `i`, once a wave.
 void rt_count(uint i, bool lanes)
 {
@@ -800,6 +806,11 @@ void comp_main()
                                 uint rq1_geom = 0u;
                                 uint rq1_prim = 0u;
                                 uint rq1_tri = RT_NONE;
+#ifdef LARP_NVAPI_OP98
+                                float3 rq1_p0 = (float3)0;
+                                float3 rq1_p1 = (float3)0;
+                                float3 rq1_p2 = (float3)0;
+#endif
                                 float3x4 rq1_o2w = (float3x4)0;
                                 float2 rq1_bary = float2(0.0f, 0.0f);
                                 bool rq1_front = false;
@@ -1545,7 +1556,12 @@ void comp_main()
                                             rq1_index = rq.CommittedInstanceIndex();
                                             rq1_geom = rq.CommittedGeometryIndex();
                                             rq1_prim = rq.CommittedPrimitiveIndex();
+#ifdef LARP_NVAPI_OP98
+                                            rq1_tri = 0u;
+                                            nv_rt_committed_triangle_object_positions(rq, rq1_p0, rq1_p1, rq1_p2);
+#else
                                             rq1_tri = rt_triangle(rt_instances0.Load(4u * rq.CommittedInstanceIndex()), rq.CommittedGeometryIndex(), rq.CommittedPrimitiveIndex());
+#endif
                                             rq1_o2w = rq.CommittedObjectToWorld3x4();
                                         }
                                     }
@@ -1794,9 +1810,15 @@ void comp_main()
                                                 uint _11640 = asuint(_11637.x);
                                                 uint _11650 = min((_193 + _11640), 999999u);
                                                 uint _11655 = min((asuint(_11637.y) + (_11603 & 65535u)), 2147483584u) >> 2u;
+#ifdef LARP_NVAPI_OP98
+                                                uint _11657 = asuint(rq1_p1.x);
+                                                uint _11660 = asuint(rq1_p1.y);
+                                                uint _11663 = asuint(rq1_p1.z);
+#else
                                                 uint _11657 = rt_pool.Load(rq1_tri + 12u);
                                                 uint _11660 = rt_pool.Load(rq1_tri + 12u + 4u);
                                                 uint _11663 = rt_pool.Load(rq1_tri + 12u + 8u);
+#endif
                                                 float3 _11665 = asfloat(uint3(_11657, _11660, _11663));
                                                 float _11666 = _11665.x;
                                                 float _11668 = _11665.y;
@@ -1808,9 +1830,15 @@ void comp_main()
                                                 uint _11697 = asuint(_11694.x);
                                                 uint _11707 = min((_193 + _11697), 999999u);
                                                 uint _11712 = min((asuint(_11694.y) + (_11612 & 65535u)), 2147483584u) >> 2u;
+#ifdef LARP_NVAPI_OP98
+                                                uint _11714 = asuint(rq1_p0.x);
+                                                uint _11717 = asuint(rq1_p0.y);
+                                                uint _11720 = asuint(rq1_p0.z);
+#else
                                                 uint _11714 = rt_pool.Load(rq1_tri + 0u);
                                                 uint _11717 = rt_pool.Load(rq1_tri + 0u + 4u);
                                                 uint _11720 = rt_pool.Load(rq1_tri + 0u + 8u);
+#endif
                                                 float3 _11722 = asfloat(uint3(_11714, _11717, _11720));
                                                 float _11723 = _11722.x;
                                                 float _11725 = _11722.y;
@@ -1821,7 +1849,11 @@ void comp_main()
                                                 uint _11746 = asuint(_11743.x);
                                                 uint _11756 = min((_193 + _11746), 999999u);
                                                 uint _11761 = min((asuint(_11743.y) + (_11621 & 65535u)), 2147483584u) >> 2u;
+#ifdef LARP_NVAPI_OP98
+                                                float3 _11771 = rq1_p2;
+#else
                                                 float3 _11771 = asfloat(rt_pool.Load3(rq1_tri + 24u));
+#endif
                                                 rt_count(2u, !(dot(cross(_11665 - _11722, _11771 - _11722), cross(_11665 - _11722, _11771 - _11722)) > 0.0f));
                                                 float _11772 = _11771.x;
                                                 float _11774 = _11771.y;
@@ -2501,6 +2533,11 @@ void comp_main()
                                 uint rq2_geom = 0u;
                                 uint rq2_prim = 0u;
                                 uint rq2_tri = RT_NONE;
+#ifdef LARP_NVAPI_OP98
+                                float3 rq2_p0 = (float3)0;
+                                float3 rq2_p1 = (float3)0;
+                                float3 rq2_p2 = (float3)0;
+#endif
                                 float3x4 rq2_o2w = (float3x4)0;
                                 float2 rq2_bary = float2(0.0f, 0.0f);
                                 bool rq2_front = false;
@@ -3207,7 +3244,12 @@ void comp_main()
                                             rq2_index = rq.CommittedInstanceIndex();
                                             rq2_geom = rq.CommittedGeometryIndex();
                                             rq2_prim = rq.CommittedPrimitiveIndex();
+#ifdef LARP_NVAPI_OP98
+                                            rq2_tri = 0u;
+                                            nv_rt_committed_triangle_object_positions(rq, rq2_p0, rq2_p1, rq2_p2);
+#else
                                             rq2_tri = rt_triangle(rt_instances0.Load(4u * rq.CommittedInstanceIndex()), rq.CommittedGeometryIndex(), rq.CommittedPrimitiveIndex());
+#endif
                                             rq2_o2w = rq.CommittedObjectToWorld3x4();
                                         }
                                     }
@@ -3455,9 +3497,15 @@ void comp_main()
                                                 uint _6041 = asuint(_6038.x);
                                                 uint _6051 = min((_193 + _6041), 999999u);
                                                 uint _6056 = min((asuint(_6038.y) + (_6004 & 65535u)), 2147483584u) >> 2u;
+#ifdef LARP_NVAPI_OP98
+                                                uint _6058 = asuint(rq2_p1.x);
+                                                uint _6061 = asuint(rq2_p1.y);
+                                                uint _6064 = asuint(rq2_p1.z);
+#else
                                                 uint _6058 = rt_pool.Load(rq2_tri + 12u);
                                                 uint _6061 = rt_pool.Load(rq2_tri + 12u + 4u);
                                                 uint _6064 = rt_pool.Load(rq2_tri + 12u + 8u);
+#endif
                                                 float3 _6066 = asfloat(uint3(_6058, _6061, _6064));
                                                 float _6067 = _6066.x;
                                                 float _6069 = _6066.y;
@@ -3469,9 +3517,15 @@ void comp_main()
                                                 uint _6098 = asuint(_6095.x);
                                                 uint _6108 = min((_193 + _6098), 999999u);
                                                 uint _6113 = min((asuint(_6095.y) + (_6013 & 65535u)), 2147483584u) >> 2u;
+#ifdef LARP_NVAPI_OP98
+                                                uint _6115 = asuint(rq2_p0.x);
+                                                uint _6118 = asuint(rq2_p0.y);
+                                                uint _6121 = asuint(rq2_p0.z);
+#else
                                                 uint _6115 = rt_pool.Load(rq2_tri + 0u);
                                                 uint _6118 = rt_pool.Load(rq2_tri + 0u + 4u);
                                                 uint _6121 = rt_pool.Load(rq2_tri + 0u + 8u);
+#endif
                                                 float3 _6123 = asfloat(uint3(_6115, _6118, _6121));
                                                 float _6124 = _6123.x;
                                                 float _6126 = _6123.y;
@@ -3482,7 +3536,11 @@ void comp_main()
                                                 uint _6147 = asuint(_6144.x);
                                                 uint _6157 = min((_193 + _6147), 999999u);
                                                 uint _6162 = min((asuint(_6144.y) + (_6022 & 65535u)), 2147483584u) >> 2u;
+#ifdef LARP_NVAPI_OP98
+                                                float3 _6172 = rq2_p2;
+#else
                                                 float3 _6172 = asfloat(rt_pool.Load3(rq2_tri + 24u));
+#endif
                                                 rt_count(5u, !(dot(cross(_6066 - _6123, _6172 - _6123), cross(_6066 - _6123, _6172 - _6123)) > 0.0f));
                                                 float _6173 = _6172.x;
                                                 float _6175 = _6172.y;

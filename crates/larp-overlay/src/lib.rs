@@ -11,9 +11,12 @@
 //! Lengths are in design units: pixels of a 1280 x 720 picture.
 
 pub mod canvas;
+pub mod generation;
 pub mod cash;
 pub mod geometry;
 pub mod notice;
+pub mod pad;
+pub mod pathtracing;
 pub mod perf;
 pub mod settings;
 pub mod text;
@@ -24,9 +27,13 @@ pub use canvas::{Canvas, Picture};
 pub use cash::{CashTone, CashView};
 pub use geometry::{Point, Rect, Size};
 pub use notice::Notice;
+pub use pathtracing::PathTracingView;
 pub use perf::PerfView;
 pub use settings::SettingsView;
 pub use theme::{Rgb, Theme};
+
+/// How round a panel's own corners are.
+pub(crate) const CORNER: f32 = 16.0;
 
 /// A number with its thousands separated: "3,798".
 pub fn count(value: u64) -> String {

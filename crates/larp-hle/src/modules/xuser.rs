@@ -6,9 +6,9 @@
 
 use std::ffi::{c_char, c_void};
 
-use super::xasync::{self, AsyncBlock, ProviderData};
+use super::xasync::{self, AsyncBlock};
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, put_string, text, token,
+    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, put_string, token,
 };
 
 /// The user provider.
@@ -56,15 +56,16 @@ pub const USER_NOT_FOUND: HRESULT = 0x8924_5104_u32 as i32;
 
 pub const XUID: u64 = 0x0009_0000_0000_0001;
 pub const LOCAL_ID: u64 = 1;
-const GAMERTAG: &str = "Player";
+pub(crate) const GAMERTAG: &str = "Player";
 
 /// The only user; a handle is its address, duplicating and closing are free.
 pub struct User;
-static USER: User = User;
+// Give the opaque handle a stable nonzero-sized address on both runtimes.
+static USER: u8 = 0;
 type Handle = *const User;
 
-fn user() -> Handle {
-    &USER
+pub(crate) fn user() -> Handle {
+    (&raw const USER).cast()
 }
 
 fn found(found: bool, out: *mut Handle) -> HRESULT {
@@ -97,36 +98,16 @@ extern "system" fn compare(_: This, a: Handle, b: Handle) -> i32 {
     i32::from(a != b)
 }
 
-/// The async provider for adding a user: done at once, the result is a
-/// handle.
-extern "system" fn add_provider(op: u32, data: *const ProviderData) -> HRESULT {
-    const BEGIN: u32 = 0;
-    const GET_RESULT: u32 = 2;
-    // SAFETY: the async runtime passes valid provider data.
-    let data = unsafe { &*data };
-    match op {
-        BEGIN => xasync::XAsyncComplete(data.block, S_OK, size_of::<Handle>()),
-        GET_RESULT => return put(data.buffer.cast::<Handle>(), user()),
-        _ => {}
-    }
-    S_OK
-}
-
 /// Tells our add calls apart from other async calls on the same block.
 static ADD: u8 = 0;
 
 /// Any options add the one user, silently.
-extern "system" fn add_async(_: This, options: u32, block: *mut AsyncBlock) -> HRESULT {
+pub(crate) extern "system" fn add_async(_: This, options: u32, block: *mut AsyncBlock) -> HRESULT {
     tracing::debug!(options, "XUserAddAsync: the offline local user");
-    xasync::XAsyncBegin(
-        block,
-        std::ptr::null_mut(),
-        (&raw const ADD).cast(),
-        std::ptr::null(),
-        Some(add_provider),
-    )
+    let handle = (user() as usize).to_ne_bytes().to_vec();
+    xasync::finished_with(block, (&raw const ADD).cast(), Ok(handle))
 }
-extern "system" fn add_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
+pub(crate) extern "system" fn add_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::XAsyncGetResult(
         block,
         (&raw const ADD).cast(),
@@ -197,7 +178,7 @@ static RESOLVE: u8 = 0;
 static TOKEN: u8 = 0;
 
 /// Every privilege is granted, so there is nothing to resolve.
-extern "system" fn resolve_privilege_async(
+pub(crate) extern "system" fn resolve_privilege_async(
     _: This,
     _: Handle,
     _options: u32,
@@ -206,7 +187,7 @@ extern "system" fn resolve_privilege_async(
 ) -> HRESULT {
     xasync::finished(block, (&raw const RESOLVE).cast(), S_OK)
 }
-extern "system" fn resolve_privilege_result(_: This, block: *mut AsyncBlock) -> HRESULT {
+pub(crate) extern "system" fn resolve_privilege_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
     xasync::XAsyncGetResult(block, (&raw const RESOLVE).cast(), 0, none, none.cast())
 }
@@ -215,28 +196,25 @@ extern "system" fn resolve_privilege_result(_: This, block: *mut AsyncBlock) -> 
 pub const FAILED_TO_GET_TOKEN: HRESULT = 0x8924_5111_u32 as i32;
 
 #[allow(clippy::too_many_arguments)]
-extern "system" fn token_async(
+pub(crate) extern "system" fn token_async(
     _: This,
     _: Handle,
     _options: u32,
     _method: *const c_char,
-    url: *const c_char,
+    _url: *const c_char,
     _header_count: usize,
     _headers: *const c_void,
     _body_size: usize,
     _body: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        url = text(url).unwrap_or_default(),
-        "token and signature: offline"
-    );
+    tracing::debug!("token and signature: offline");
     xasync::finished(block, (&raw const TOKEN).cast(), FAILED_TO_GET_TOKEN)
 }
 extern "system" fn token_size(_: This, block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
     xasync::XAsyncGetResultSize(block, out)
 }
-extern "system" fn token_result(
+pub(crate) extern "system" fn token_result(
     _: This,
     block: *mut AsyncBlock,
     size: usize,
@@ -322,3 +300,32 @@ static DEVICE_VTABLE: Methods<6> = Methods([
     register as *const (),        // 0x20 device association changed
     unregister as *const (),      // 0x28
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::xgameruntime::{E_INVALIDARG, E_NOT_SUFFICIENT_BUFFER};
+    use std::ptr::{null, null_mut};
+
+    #[test]
+    fn adding_the_offline_player_returns_one_retryable_handle() {
+        // SAFETY: a fresh, zeroed block uses the default queue and has no callback.
+        let mut block: AsyncBlock = unsafe { std::mem::zeroed() };
+        let mut handle = null();
+        assert_eq!(add_async(&OBJECT, 1, null_mut()), E_INVALIDARG);
+        assert_eq!(add_async(&OBJECT, 1, &mut block), S_OK);
+        let mut len = 0;
+        assert_eq!(xasync::XAsyncGetResultSize(&mut block, &mut len), S_OK);
+        assert_eq!(len, size_of::<Handle>());
+        assert_eq!(resolve_privilege_result(&OBJECT, &mut block), E_INVALIDARG);
+        assert_eq!(add_result(&OBJECT, &mut block, null_mut()), E_NOT_SUFFICIENT_BUFFER);
+        assert_eq!(add_result(&OBJECT, &mut block, &mut handle), S_OK);
+        assert_eq!(handle, user());
+        assert!(!handle.is_null());
+        assert!(add_result(&OBJECT, &mut block, &mut handle) < 0);
+        assert_eq!(add_async(&OBJECT, 0, &mut block), S_OK);
+        let mut again = null();
+        assert_eq!(add_result(&OBJECT, &mut block, &mut again), S_OK);
+        assert_eq!(compare(&OBJECT, handle, again), 0);
+    }
+}

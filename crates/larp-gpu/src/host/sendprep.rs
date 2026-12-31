@@ -303,10 +303,11 @@ fn meets_other(p: &Prefix, copy: usize, from: usize, to: usize) -> bool {
 }
 
 /// Why `rest` is not closed against the prefix `p`, if it is not.
-fn rest_reason(p: &Prefix, rest: &[Summary]) -> Option<usize> {
+fn rest_reason<'a>(prefix: impl FnOnce() -> &'a Prefix, rest: &[Summary]) -> Option<usize> {
     if rest.iter().any(|s| s.run) {
         return Some(CUT_RUN);
     }
+    let p = prefix();
     if rest.iter().flat_map(|s| s.title_writes.iter()).any(|&(a, b)| super::touches(&p.read, a, b)) {
         return Some(CUT_TITLE_WRITE);
     }
@@ -516,9 +517,14 @@ fn cut_bounds_with(
         if weight < total >> remaining {
             continue;
         }
-        prefix.take(&sums[covered..j], last_title_write.is_some_and(|i| i >= j));
-        covered = j;
-        match rest_reason(&prefix, &sums[j..]) {
+        // A later run rules out the cut without any range checks. Leave
+        // covered in place so the next real check includes the skipped lists.
+        let reason = rest_reason(|| {
+            prefix.take(&sums[covered..j], last_title_write.is_some_and(|i| i >= j));
+            covered = j;
+            &prefix
+        }, &sums[j..]);
+        match reason {
             None => {
                 bounds.push(j);
                 while remaining != 0 && weight >= total >> remaining {
@@ -621,7 +627,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             // signal could pass us or another call could take the owed copy.
             let (taken, order) = crate::list::detach(lists);
             crate::list::mark_sent(&taken, &order);
-            drop(host.execute_late_group(taken, order, queue, [0; 2], submitted));
+            drop(host.execute_late_group(taken, order, queue, [0; 2], submitted, false));
             return true;
         }
         Cuts::Split(bounds) => bounds,
@@ -656,7 +662,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             add(UNMATCHED, 1);
         }
         crate::list::mark_sent(&taken, &order);
-        drop(host.execute_late_group(taken, order, queue, [0; 2], submitted));
+        drop(host.execute_late_group(taken, order, queue, [0; 2], submitted, false));
         return true;
     }
     CALL.with(|c| {
@@ -682,7 +688,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         });
         let (taken, order) = crate::list::detach(&lists[bounds[g]..bounds[g + 1]]);
         crate::list::mark_sent(&taken, &order);
-        submitted = host.execute_late_group(taken, order, queue, [0; 2], submitted);
+        submitted = host.execute_late_group(taken, order, queue, [0; 2], submitted, g + 1 < groups);
     }
     drop(submitted);
     let sends = CALL.with(|c| c.borrow_mut().as_mut().map(|call| std::mem::take(&mut call.sends))).unwrap_or_default();
@@ -824,7 +830,7 @@ fn check_sent(call: &Call, sent: &super::Sent, now: Instant) {
         .collect();
     super::join_ranges(&mut p.written, more.iter().map(|&(_, a, b)| (a, b)));
     super::join_copy_ranges(&mut p.by_copy, more);
-    if let Some(why) = rest_reason(&p, rest) {
+    if let Some(why) = rest_reason(|| &p, rest) {
         add(DEP_UNSENT, 1);
         said("sent_with_unsent_dependency", format_args!("group {g} of {}: {}", call.bounds.len() - 1, reason_name(why)));
     }
@@ -969,6 +975,21 @@ mod tests {
     }
 
     #[test]
+    fn cut_after_a_run_still_checks_earlier_lists() {
+        let mut lists = [64; 4].map(|weight| Summary { weight, ..Summary::default() });
+        lists[0].writes.push((1, 10, 20));
+        lists[1].run = true;
+        lists[2].reads.push((2, 15, 25, K_REFRESH));
+        assert_eq!(cut_bounds(&lists, 3), [0, 3, 4]);
+        lists[2].reads.clear();
+        lists[0].reads.push((0, 10, 20, K_HOST));
+        lists[3].title_writes.push((15, 25));
+        assert_eq!(cut_bounds(&lists, 3), [0, 4]);
+        lists[3].title_writes.clear();
+        assert_eq!(cut_bounds(&lists, 3), [0, 2, 4]);
+    }
+
+    #[test]
     fn duplicate_title_lists_keep_their_single_submission() {
         // The duplicate guard returns before the title lists are inspected.
         let list: This = std::ptr::dangling();
@@ -1019,15 +1040,15 @@ mod tests {
             writes: vec![(1, 30, 40)],
             ..Summary::default()
         }], true);
-        assert_eq!(rest_reason(&prefix, &[Summary { run: true, ..Summary::default() }]), Some(CUT_RUN));
+        assert_eq!(rest_reason(|| unreachable!(), &[Summary { run: true, ..Summary::default() }]), Some(CUT_RUN));
         let write = Summary { title_writes: vec![(19, 22)], ..Summary::default() };
-        assert_eq!(rest_reason(&prefix, &[write]), Some(CUT_TITLE_WRITE));
+        assert_eq!(rest_reason(|| &prefix, &[write]), Some(CUT_TITLE_WRITE));
         for (kind, reason) in [(K_REFRESH, CUT_READ_REFRESH), (K_FILL, CUT_READ_FILL), (K_HOST, CUT_READ_HOST), (K_COPY, CUT_READ_COPY)] {
             let read = Summary { reads: vec![(2, 35, 45, kind)], ..Summary::default() };
-            assert_eq!(rest_reason(&prefix, &[read]), Some(reason));
+            assert_eq!(rest_reason(|| &prefix, &[read]), Some(reason));
         }
         let read = Summary { reads: vec![(1, 35, 45, K_REFRESH), (0, 40, 50, K_HOST)], ..Summary::default() };
-        assert_eq!(rest_reason(&prefix, &[read]), None);
+        assert_eq!(rest_reason(|| &prefix, &[read]), None);
     }
 }
 

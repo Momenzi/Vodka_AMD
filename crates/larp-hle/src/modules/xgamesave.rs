@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-29. Share the game save interface table with Native.
 //! XGameSave: the user's game saves, kept on the host under the title's
 //! data directory, next to persistent local storage (`runtime::Title::
 //! saves`), never in the cache. A provider is a folder per user and
@@ -32,32 +33,17 @@ use super::{storage, xuser};
 use crate::runtime;
 
 mod layout;
+mod legacy;
 mod order;
 #[cfg(test)]
 mod async_tests;
 #[cfg(test)]
 mod read_tests;
 use layout::{BLOB_COUNT, MANIFEST, QUOTA, container_dir, file_name, legacy_name, linked, manifest, version_number};
+use legacy::{legacy_dir, quarantine_legacy};
 
-pub const PROVIDER: Guid = Guid::new(
-    0x704c_3f58,
-    0xe629,
-    0x4cc2,
-    [0xb1, 0x97, 0x30, 0x51, 0x1b, 0x99, 0x6f, 0xe2],
-);
-/// As the title (2026) asks for it; every slot it calls takes
-/// the public API's arguments in the same order as under the provider's
-/// own id (older titles).
-pub const IID_2026: Guid = Guid::new(
-    0x1bff_f3af,
-    0xf14a,
-    0x40a3,
-    [0x8e, 0x35, 0x9a, 0xda, 0x90, 0x65, 0x93, 0xf9],
-);
-
-pub static OBJECT: Object = Object::new("game save", &VTABLE);
-pub const INTERFACES: &[Interface] =
-    &[(PROVIDER, PROVIDER, &OBJECT), (PROVIDER, IID_2026, &OBJECT)];
+mod objects;
+pub use objects::*;
 
 // The public API's error codes.
 pub const INVALID_CONTAINER_NAME: HRESULT = 0x8083_0001_u32 as i32;
@@ -329,44 +315,15 @@ fn summaries(root: &Path) -> Vec<Summary> {
 /// Convert an old save only if every blob and its optional display name are
 /// readable. An existing committed save is not proof that these are its files.
 fn migrate(root: &Path, name: &str, old: &Path) -> std::io::Result<Option<PathBuf>> {
-    use std::fs;
-    use std::io::{Error, ErrorKind};
-
     let dir = container_dir(root, name);
-    if dir.try_exists()? && (linked(&fs::symlink_metadata(&dir)?) || current(&dir)?.is_some()) {
+    if dir.try_exists()? && (linked(&std::fs::symlink_metadata(&dir)?) || current(&dir)?.is_some()) {
         return Ok(None);
     }
-    let legacy = layout::legacy_contents(old)?;
-    if legacy.blobs.is_empty() {
-        return Ok(None); // Leftover files like save.bak must not recreate a deleted slot.
-    }
-    let display = legacy.display;
-    let display_path = old.join(".display");
-    let mut blobs = Vec::with_capacity(legacy.blobs.len());
-    for (blob, path, size) in legacy.blobs {
-        let data = fs::read(&path)?;
-        if data.len() as u64 != size {
-            return Err(Error::new(ErrorKind::InvalidData, "legacy blob changed while reading"));
-        }
-        blobs.push((blob, path, data));
-    }
-    let sources: Vec<_> = blobs.iter().map(|(n, _, data)| (n.as_str(), Source::Data(data))).collect();
-    commit(&dir, 1, name, display.as_deref().unwrap_or(""), &sources)?;
-
-    // Never recursively remove a legacy folder. Leave unrelated files and any
-    // input that changed while writing the new version in the original place.
-    for (_, path, data) in blobs {
-        if fs::read(&path).is_ok_and(|bytes| bytes == data) {
-            let _ = fs::remove_file(path);
-        }
-    }
-    if let Some(display) = display
-        && fs::read_to_string(&display_path).is_ok_and(|s| s == display)
-    {
-        let _ = fs::remove_file(display_path);
-    }
-    let _ = fs::remove_dir(old);
-    Ok(Some(dir))
+    let migrated = legacy::migrate_files(old, |shown, blobs| {
+        let sources: Vec<_> = blobs.iter().map(|(n, _, data)| (n.as_str(), Source::Data(data))).collect();
+        commit(&dir, 1, name, shown, &sources)
+    })?;
+    Ok(migrated.then_some(dir))
 }
 
 fn used_bytes(root: &Path) -> u64 {
@@ -984,68 +941,6 @@ mod legacy_tests {
     }
 }
 
-/// Do not construct root.join(file_name(name)): a valid new name may exceed
-/// the old filesystem component limit, and a case-insensitive lookup could
-/// consume a different slot. Only a missing provider or no exact match is absent.
-fn legacy_dir(root: &Path, name: &str) -> std::io::Result<Option<PathBuf>> {
-    use std::io::{Error, ErrorKind};
-    let entries = match std::fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let mut matched = None;
-    for entry in entries {
-        let entry = entry?;
-        if entry.file_name().to_str().and_then(legacy_name).as_deref() != Some(name) {
-            continue;
-        }
-        let meta = entry.metadata()?;
-        if linked(&meta) || !meta.is_dir() || matched.is_some() {
-            return Err(Error::new(ErrorKind::InvalidData, "invalid or ambiguous legacy save folder"));
-        }
-        matched = Some(entry.path());
-    }
-    Ok(matched)
-}
-
-/// A conflicting old slot or a blob left after incomplete cleanup must not
-/// become the live save again when the versioned slot is deleted. Keep the
-/// whole old folder recoverable under a name ignored by both save scanners.
-/// This happens first: a failed rename cannot lose the committed version.
-fn quarantine_legacy(root: &Path, name: &str, dir: &Path) -> std::io::Result<()> {
-    use std::fs;
-    use std::io::ErrorKind;
-
-    let Some(old) = legacy_dir(root, name)? else {
-        return Ok(());
-    };
-    let mut has_blob = false;
-    for child in fs::read_dir(&old)? {
-        if child?.file_name().to_str().and_then(legacy_name).is_some() {
-            has_blob = true;
-            break;
-        }
-    }
-    if !has_blob {
-        return Ok(()); // Leave a folder with only unrelated files in place.
-    }
-    let mut backup = dir.with_extension("legacy");
-    let mut suffix = 0_u64;
-    loop {
-        match fs::symlink_metadata(&backup) {
-            Err(e) if e.kind() == ErrorKind::NotFound => break,
-            Err(e) => return Err(e),
-            Ok(_) => {
-                suffix += 1;
-                backup = dir.with_extension(format!("legacy.{suffix}"));
-            }
-        }
-    }
-    fs::rename(&old, &backup)?;
-    Ok(())
-}
-
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
     let _saves = saves_lock();
@@ -1571,39 +1466,6 @@ extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
     xasync::XAsyncGetResult(block, (&raw const SUBMIT).cast(), 0, none, none.cast())
 }
-
-static VTABLE: Methods<30> = Methods([
-    missing::<0> as *const (),
-    add_ref as *const (),
-    add_ref as *const (),
-    missing::<3> as *const (),         // 0x18 initialize (blocking)
-    initialize_async as *const (),     // 0x20
-    initialize_result as *const (),    // 0x28
-    close_provider as *const (),       // 0x30
-    missing::<7> as *const (),         // 0x38 remaining quota (blocking)
-    quota_async as *const (),          // 0x40
-    quota_result as *const (),         // 0x48
-    missing::<10> as *const (),        // 0x50 delete (blocking)
-    delete_async as *const (),         // 0x58
-    delete_result as *const (),        // 0x60
-    container_info as *const (),       // 0x68
-    enumerate_containers as *const (), // 0x70
-    missing::<15> as *const (),        // 0x78 by name prefix
-    create_container as *const (),     // 0x80
-    close_container as *const (),      // 0x88
-    missing::<18> as *const (),        // 0x90 all blob info
-    enumerate_blobs as *const (),      // 0x98 by name prefix
-    read_blobs as *const (),           // 0xa0
-    read_async as *const (),           // 0xa8
-    read_result as *const (),          // 0xb0
-    create_update as *const (),        // 0xb8
-    close_update as *const (),         // 0xc0
-    write_blob as *const (),           // 0xc8
-    delete_blob as *const (),          // 0xd0
-    missing::<27> as *const (),        // 0xd8 submit (blocking)
-    submit_async as *const (),         // 0xe0
-    submit_result as *const (),        // 0xe8
-]);
 
 /// A newer version whose manifest lost its tail (#5210) does not displace
 /// the last complete save. Cut at a string boundary, the manifest still

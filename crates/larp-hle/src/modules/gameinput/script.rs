@@ -20,7 +20,9 @@
 //! Buttons: A, B, X, Y, MENU, VIEW, UP, DOWN, LEFT, RIGHT, LEFT_SHOULDER,
 //! RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK (any case). Each step happens
 //! once, at the first poll at or after its moment; steps due at the same
-//! poll happen in file order. A bad line refuses the whole script.
+//! poll happen in file order. A new step for a button replaces the release
+//! an earlier press of it still has to come. A bad line refuses the whole
+//! script.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -211,6 +213,9 @@ impl Scripted {
                 elapsed.as_secs_f64(),
                 step.what
             );
+            if let What::Press(bit, _) | What::Down(bit) | What::Up(bit) = step.what {
+                self.releases.retain(|&(_, pressed)| pressed != bit);
+            }
             match step.what {
                 What::Press(bit, held) => {
                     self.buttons |= bit;
@@ -256,6 +261,9 @@ impl Source for Scripted {
     }
     fn keys(&mut self) -> Vec<super::KeyState> {
         self.host.keys()
+    }
+    fn trigger_rumble(&self) -> bool {
+        self.host.trigger_rumble()
     }
     fn rumbler(&self) -> super::Rumbler {
         self.host.rumbler()
@@ -340,5 +348,58 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             tracing::warn!(path = %path.display(), line, "input script: refused, none is played: {e}");
             host
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoHost;
+
+    impl Source for NoHost {
+        fn pad(&mut self, _slot: usize) -> Option<(PadState, u32)> {
+            None
+        }
+        fn keys(&mut self) -> Vec<super::super::KeyState> {
+            Vec::new()
+        }
+        fn rumbler(&self) -> super::super::Rumbler {
+            Box::new(|_, _| {})
+        }
+    }
+
+    /// The buttons down once every step has happened and the 1 ms presses
+    /// among them have run out.
+    fn after(steps: &str) -> u32 {
+        let mut script = Scripted {
+            host: Box::new(NoHost),
+            started: Instant::now(),
+            pending: parse(steps).unwrap(),
+            buttons: 0,
+            releases: Vec::new(),
+            sticks: [None; 2],
+            triggers: [None; 2],
+        };
+        script.advance();
+        assert!(script.pending.is_empty());
+        std::thread::sleep(Duration::from_millis(5));
+        script.advance();
+        script.buttons
+    }
+
+    #[test]
+    fn a_press_lifts_only_its_own_button() {
+        assert_eq!(after("0s press A 1"), 0);
+        assert_eq!(after("0s press A 1\n0s down B"), B);
+        assert_eq!(after("0s press A 1\n0s press B 60000"), B);
+    }
+
+    #[test]
+    fn a_later_step_for_the_button_outlives_an_earlier_press() {
+        assert_eq!(after("0s press A 1\n0s down A"), A);
+        assert_eq!(after("0s press A 1\n0s press A 60000"), A);
+        assert_eq!(after("0s press A 1\n0s up A\n0s down A"), A);
+        assert_eq!(after("0s press A 1\n0s down A\n0s up A"), 0);
     }
 }

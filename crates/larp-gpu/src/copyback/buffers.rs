@@ -562,16 +562,34 @@ pub fn card_written(resource: usize) -> bool {
         && crate::resource::host_copy(this).is_some()
 }
 
+// The reader can widen its stride to match the copy, but cannot shrink it.
+// Keep any padding the item already requested before aligning the row.
+fn item_row_pitch(pitch: u32, host: u32) -> Result<u32, &'static str> {
+    let aligned = pitch.max(host).checked_next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)
+        .ok_or("the item's aligned row pitch is too large")?;
+    if aligned != pitch {
+        add(ITEM_PITCH, 1);
+        once!(pitch, aligned, "a readback item's rows were padded for the host copy");
+    }
+    Ok(aligned)
+}
+
 /// A block for an item over card-written texture `resource`
 /// ([`card_written`]) of the title's level `level` and slice `slice`,
-/// rows at the item's pitch `pitch`, at least `size` bytes: its address.
+/// rows at the item's pitch `pitch` or wider, at least `size` bytes: its address.
 /// `Err` says why there is none.
 pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32) -> Result<usize, &'static str> {
     let this = resource as crate::object::This;
     let copy = crate::resource::host_copy(this).ok_or("no host copy of the texture")?;
-    let host = crate::host::host().ok_or("no host")?;
     // SAFETY: a live texture.
     let d = unsafe { copy.texture.GetDesc() };
+    make_item_block(resource, &d, level, slice, pitch, size)
+}
+
+fn make_item_block(
+    resource: usize, d: &D3D12_RESOURCE_DESC, level: u32, slice: u32, pitch: u32, size: u32,
+) -> Result<usize, &'static str> {
+    let host = crate::host::host().ok_or("no host")?;
     let mips = u32::from(d.MipLevels).max(1);
     let subresource =
         if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { level } else { level + slice * mips };
@@ -579,19 +597,16 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
     let mut rows = 0u32;
     // SAFETY: outputs for one subresource.
     unsafe {
-        host.device.GetCopyableFootprints(&d, subresource, 1, 0, Some(&raw mut footprint), Some(&raw mut rows), None, None)
+        host.device.GetCopyableFootprints(d, subresource, 1, 0, Some(&raw mut footprint), Some(&raw mut rows), None, None)
     };
     if footprint.Footprint.RowPitch == 0 || rows == 0 {
         return Err("no copyable footprint of the item's level");
     }
-    // Rows in order at the item's pitch, which its getter reads with; a
-    // pitch the host's copy cannot write is said, and the host's taken.
-    if pitch >= footprint.Footprint.RowPitch && pitch.is_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) {
-        footprint.Footprint.RowPitch = pitch;
-    } else {
-        add(ITEM_PITCH, 1);
-        once!(pitch, host = footprint.Footprint.RowPitch, "a readback item's row pitch is not one the host's copy can write: its block's rows are at the host's");
+    let stride = item_row_pitch(pitch, footprint.Footprint.RowPitch)?;
+    if stride != pitch && stride.checked_mul(rows).is_none() {
+        return Err("the item's padded slice pitch is too large");
     }
+    footprint.Footprint.RowPitch = stride;
     let bytes = u64::from(footprint.Footprint.RowPitch) * u64::from(rows) * u64::from(footprint.Footprint.Depth.max(1));
     let block = Block::make(bytes.max(u64::from(size))).ok_or("no read-back buffer")?;
     let data = block.data;
@@ -634,21 +649,9 @@ pub fn item_free(block: usize) -> bool {
     true
 }
 
-/// Computes adjusted `(row_pitch, slice_pitch)` for a title `LinearLayout`
-/// reading directly from a layer-owned `ItemBlock` whose D3D12 `RowPitch`
-/// exceeds the unpadded row width.
-pub fn linear_layout_pitches(
-    orig_pitch: u32,
-    orig_rows: u32,
-    block_pitch: u32,
-    block_rows: u32,
-) -> Option<(u32, u32)> {
-    if block_pitch > orig_pitch && block_rows == orig_rows && block_rows > 0 {
-        Some((block_pitch, block_pitch.checked_mul(block_rows)?))
-    } else {
-        None
-    }
-}
+#[path = "pitch.rs"]
+mod pitch;
+pub use pitch::linear_layout_pitches;
 
 /// Returns `(RowPitch, rows)` if `block` is a live layer-owned `ItemBlock`.
 pub fn item_pitch_and_rows(block: usize) -> Option<(u32, u32)> {
@@ -812,6 +815,97 @@ pub(super) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn padded_item_rows_never_shrink_below_the_readers_stride() {
+        assert_eq!(item_row_pitch(252, 256), Ok(256));
+        assert_eq!(item_row_pitch(256, 256), Ok(256));
+        assert_eq!(item_row_pitch(512, 256), Ok(512));
+        assert_eq!(item_row_pitch(260, 256), Ok(512));
+        assert!(item_row_pitch(u32::MAX, 256).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 hardware with enhanced barriers"]
+    fn item_readback_preserves_every_pixel_across_padded_rows() {
+        use windows::Win32::Graphics::Dxgi::{Common::*, *};
+        let host = crate::host::host().expect("D3D12 device");
+        let device = &host.device;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 2,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let mut texture: Option<ID3D12Resource> = None;
+        let dest = D3D12_RESOURCE_STATE_COPY_DEST;
+        let source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        // SAFETY: query the device's own adapter and allocate a two-row texture.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().unwrap();
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(device.GetAdapterLuid()).unwrap();
+            assert_eq!(adapter.GetDesc1().unwrap().Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE, &desc, dest, None, &mut texture,
+            ).unwrap();
+        }
+        let texture = texture.unwrap();
+        let pixels = std::array::from_fn::<_, 128, _>(|i| 0xff00_0000u32 + i as u32);
+        let (upload, data) = host.upload_buffer(crate::hostmem::Pool::Bind, 512).unwrap();
+        let mut input = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        // SAFETY: the mapped upload holds both full rows. The resources
+        // stay live through each synchronous execution.
+        unsafe {
+            device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut input), None, None, None);
+            assert_eq!(input.Footprint.RowPitch, 256);
+            std::ptr::copy_nonoverlapping(pixels.as_ptr(), data.cast::<u32>(), pixels.len());
+        }
+        for pitch in [256, 260] {
+            let address = make_item_block(0, &desc, 0, 0, pitch, pitch * 2).unwrap();
+            let (buffer, output) = {
+                let items = kept();
+                let item = &items.items[&address];
+                (item.block.buffer.clone(), item.footprint)
+            };
+            let list = host.new_list().unwrap();
+            // SAFETY: the copy locations borrow live resources. The barrier
+            // orders the upload before readback and restores the initial state.
+            unsafe {
+                let rows = |buffer: &ID3D12Resource, footprint| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(buffer),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                };
+                let image = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.list.CopyTextureRegion(&image, 0, 0, 0, &rows(&upload, input), None);
+                list.list.ResourceBarrier(&[crate::host::transition(&texture, dest, source)]);
+                list.list.CopyTextureRegion(&rows(&buffer, output), 0, 0, 0, &image, None);
+                list.list.ResourceBarrier(&[crate::host::transition(&texture, source, dest)]);
+            }
+            list.note_gpu_work();
+            list.close();
+            host.execute(&[&list]);
+            let (actual, rows) = item_pitch_and_rows(address).unwrap();
+            let (stride, size) = linear_layout_pitches(pitch, 2, actual, rows).unwrap_or((pitch, pitch * 2));
+            // SAFETY: the completed block contains at least the requested
+            // bytes and both full device rows, whichever is larger.
+            let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, size as usize) };
+            for (i, pixel) in pixels.iter().enumerate() {
+                let offset = i / 64 * stride as usize + i % 64 * 4;
+                assert_eq!(bytes[offset..offset + 4], pixel.to_le_bytes(), "pitch {pitch}, pixel {i}");
+            }
+            assert!(item_free(address));
+        }
+    }
 
     #[test]
     fn linear_layout_only_expands_matching_padded_rows_without_overflow() {

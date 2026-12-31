@@ -1,7 +1,7 @@
 //! D3D12 direct ABI from larpcity/larp#3157 (31cad6e), by @Git-Uzair
 //! and @morphberry, for @clshortfuse's openNR compatibility builds.
 use super::{Calls, Compatibility, OUT_OF_DATE, Parameters, UNVERIFIED, UPDATE, caller, succeeded};
-use crate::dlss::{NGX_VERSION_API, Params, export};
+use super::dlss::{self, NGX_VERSION_API, Params, export};
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
@@ -24,7 +24,7 @@ impl Drop for Library {
     }
 }
 
-pub(in crate::dlss::nr) struct Session {
+pub(in super::super) struct Session {
     shutdown: Shutdown,
     device: ID3D12Device,
     // Fields drop in declaration order, after Shutdown1. Keep the module
@@ -36,7 +36,7 @@ pub(in crate::dlss::nr) struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _held = crate::dlss::lock();
+        let _held = dlss::lock();
         // SAFETY: successful Init_Ext on this device, after the last feature
         // and every in-flight reference to this session have been retired.
         let result = caller::scoped(|| unsafe { (self.shutdown)(self.device.as_raw()) });
@@ -98,9 +98,9 @@ impl Session {
             (
                 std::mem::transmute::<usize, Init>(init),
                 Calls {
-                    create: std::mem::transmute::<usize, crate::dlss::CreateFeature>(create),
-                    evaluate: std::mem::transmute::<usize, crate::dlss::EvaluateFeature>(evaluate),
-                    release: std::mem::transmute::<usize, crate::dlss::ReleaseFeature>(release),
+                    create: std::mem::transmute::<usize, dlss::CreateFeature>(create),
+                    evaluate: std::mem::transmute::<usize, dlss::EvaluateFeature>(evaluate),
+                    release: std::mem::transmute::<usize, dlss::ReleaseFeature>(release),
                 },
                 std::mem::transmute::<usize, Shutdown>(shutdown),
             )
@@ -113,7 +113,7 @@ impl Session {
             .chain(Some(0))
             .collect();
         let result = {
-            let _held = crate::dlss::lock();
+            let _held = dlss::lock();
             // SAFETY: live D3D12 device, terminated data path and private
             // capability map retained until after Shutdown1.
             caller::scoped(|| unsafe {

@@ -2,7 +2,7 @@ import { experimentalOverrides } from '../../graphics-presets'
 import { renderPins } from '../../runner-settings'
 import { advancedGroup, advancedGroups, gameTabPathKeys, hdrSliderFields, icons } from '../../controls'
 import { renderSubviewLink } from './links'
-import { groups } from './sections'
+import { collapsedGroups, groups } from './sections'
 import { settingValue, unlockerRelevant } from '../../render'
 import { LAUNCHER_LANGUAGES, t } from '../../i18n'
 import {
@@ -98,7 +98,7 @@ function fields(keys: string[], filtering = false): string {
     if (key === 'rain_fix' && settingValue(key) === 'default') return ''
     if (!filtering) {
       if (hdrSliderFields.includes(key) && settingValue('hdr') !== 'on') return ''
-      if (key === 'panel_scale' && !state.config.launch.perfOverlay) return ''
+      if ((key === 'panel_scale' || key === 'panel_position') && ['default', 'off'].includes(settingValue('perf_overlay'))) return ''
       if (key === 'useMfgUnlocker' && !unlockerRelevant()) return ''
     }
     switch (key) {
@@ -126,10 +126,17 @@ function group(label: string, contents: string): string {
   return `<div class="adv-section"><h3 class="adv-section-title">${tx(label)}</h3>${contents}</div>`
 }
 
+function disclosure(label: string, contents: string): string {
+  return `<div class="adv-section"><details class="adv-disclosure" data-disclosure="${esc(label)}">
+    <summary class="adv-section-title">${tx(label)}</summary>${contents}</details></div>`
+}
+
 export function renderSection(section: Section, filtering: boolean): string {
   switch (section.id) {
     case 'controls':
-      return renderKeybindsTab(false) + group('Controller', fields(groups.controls![2][1]))
+      // Mouse and Keyboard are the key bindings view. The controller's groups follow it.
+      return renderKeybindsTab(false) + groups.controls!.slice(2).map(([label, keys]) =>
+        (collapsedGroups.has(label) ? disclosure : group)(label, fields(keys, filtering))).join('')
     case 'keybinds':
       return renderKeybindsTab()
     case 'launcher':

@@ -1,4 +1,4 @@
-//! DLSS Ray Reconstruction (`NVSDK_NGX_Feature_SuperSamplingDenoising = 13`) in place of
+//! DLSS Ray Reconstruction (`NVSDK_NGX_Feature_RayReconstruction = 13`) in place of
 //! DLSS Super Resolution when `LARP_RR=1` or `settings.ini` enables `ray_reconstruction`.
 //!
 //! Converts the title's G-buffer targets into linear diffuse albedo (`RGBA16F`),
@@ -7,6 +7,10 @@
 //! a short menu upscale for stale guides, or DLSS Super Resolution otherwise.
 
 mod convert;
+pub(crate) mod motion;
+pub(crate) mod hit;
+#[cfg(test)]
+pub(crate) use convert::create_texture as test_texture;
 pub(crate) mod gbuffer;
 pub(crate) mod water;
 
@@ -15,11 +19,11 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
+use crate::dlss::FFX_HDR;
 use crate::host::HostList;
 
 pub const BUILT_IN: &str = "pass:29/28/28/28/34/28,albedo:0,specular:2f0sq,normals:1oct24,roughness:1gloss";
 
-const FFX_HDR: u32 = 1 << 0;
 const GIVE_UP_AFTER: u64 = 30;
 
 // Tequila 94e3ef8 lets fades reuse guides for up to 600 frames. These
@@ -52,6 +56,12 @@ const PLAIN_GAP_MOST: u64 = 3600;
 
 fn plain_for(on: bool, last_taken: u8, stale_gap: Option<u64>) -> bool {
     on && last_taken == 2 && stale_gap.is_some_and(|gap| gap <= PLAIN_GAP_MOST)
+}
+
+/// Whether the dispatch at hand found no surfaces drawn in the last frames: a menu, a map or a
+/// loading screen over the world.
+pub(crate) fn menu() -> bool {
+    STALE_GAP.get().is_some()
 }
 
 pub(crate) fn menu_frame() -> bool {
@@ -98,15 +108,9 @@ impl Noted {
 }
 
 fn env_flag(name: &str) -> Option<bool> {
-    let v = std::env::var(name).ok()?;
-    let t = v.trim();
-    if t.eq_ignore_ascii_case("1") || t.eq_ignore_ascii_case("on") || t.eq_ignore_ascii_case("true") {
-        Some(true)
-    } else if t.eq_ignore_ascii_case("0") || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false") {
-        Some(false)
-    } else {
-        None
-    }
+    let value = std::env::var(name).ok();
+    let on = larp_core::switch::is_on(value.as_deref());
+    (on || larp_core::switch::is_off(value.as_deref())).then_some(on)
 }
 
 pub fn ask(on: Option<bool>) {
@@ -122,6 +126,15 @@ pub fn ask(on: Option<bool>) {
 }
 
 pub fn asked() -> bool {
+    if crate::full_pt::wants_rr() {
+        return true;
+    }
+    // Nothing else cleans the title's reflections in a run with raw reflections.
+    crate::rrraw::running() || own_choice()
+}
+
+/// The player's choice, whatever the run needs.
+pub(crate) fn own_choice() -> bool {
     match ASKED_OVERRIDE.load(Relaxed) {
         1 => false,
         2 => true,
@@ -130,6 +143,14 @@ pub fn asked() -> bool {
             *ENV.get_or_init(|| env_flag("LARP_RR").or_else(|| env_flag("DARNER_RR")).unwrap_or(false))
         }
     }
+}
+
+pub(crate) fn hit_target(render: [u32; 2]) -> Option<ID3D12Resource> {
+    convert::hit_target(render)
+}
+
+pub(crate) fn given_up() -> bool {
+    GIVEN_UP.load(Relaxed)
 }
 
 pub(crate) fn ready() -> bool {
@@ -146,12 +167,14 @@ pub fn status() -> String {
     if !asked() {
         return "Off (DLSS Super Resolution active).".to_owned();
     }
+    let hint = crate::dlss::preset_name(preset());
     let used = USED.load(Relaxed);
     let fell = FELL_BACK.load(Relaxed);
     if used > 0 {
-        format!("Active ({used} upscalings, {fell} SR fallbacks).")
+        let held = if crate::rrraw::running() { " Raw reflections keep it on while they run." } else { "" };
+        format!("RR preset {hint} requested ({used} upscalings, {fell} SR fallbacks).{held}")
     } else {
-        "On (waiting for G-buffer pass).".to_owned()
+        format!("RR preset {hint} requested (waiting for G-buffer pass).")
     }
 }
 
@@ -160,6 +183,9 @@ const PRESET_F: u32 = 6;
 const PRESET_F_MIN_DRIVER: u32 = 58000;
 
 pub(crate) fn preset() -> u32 {
+    if let Some(model) = crate::full_pt::rr_model() {
+        return model;
+    }
     static PRESET: OnceLock<u32> = OnceLock::new();
     *PRESET.get_or_init(|| {
         let raw = std::env::var("LARP_RR_PRESET").unwrap_or_default();
@@ -180,19 +206,11 @@ pub(crate) fn preset() -> u32 {
 fn preset_for(raw: &str, wine: bool, driver: impl FnOnce() -> Option<u32>) -> (u32, Option<u32>) {
     let trimmed = raw.trim().to_ascii_lowercase();
     let requested = match trimmed.as_str() {
-        "default" => return (0, None),
-        "a" => 1,
-        "b" => 2,
-        "c" => 3,
-        "d" => 4,
-        "e" => PRESET_E,
-        "f" | "" => PRESET_F,
-        "g" => 7,
-        "j" => 10,
-        "k" => 11,
-        "l" => 12,
-        "m" => 13,
-        _ => PRESET_F,
+        "d" | "4" => 4,
+        "e" | "5" => PRESET_E,
+        "f" | "6" | "auto" | "" => PRESET_F,
+        // NGX 310.9.16 removed A–C. G–O are reserved, including SR presets.
+        _ => return (0, None),
     };
     if requested != PRESET_F {
         return (requested, None);
@@ -387,7 +405,36 @@ pub(crate) struct View {
 }
 
 impl View {
-    pub(crate) fn of_constants(words: &[u32]) -> Option<View> {
+    fn from_title(v: crate::dlssfg::View) -> View {
+        use crate::dlssfg::single;
+        let view_to_world = single(&v.to_world);
+        let [x, y, z, _] = view_to_world[3];
+        View {
+            view_to_world,
+            world_to_view: single(&v.from_world),
+            position: [x, y, z],
+            scale: [v.to_clip[0][0] as f32, v.to_clip[1][1] as f32],
+        }
+    }
+
+    /// Raw reflections: the program [`note_view`] reads the camera of does not run then, so the evaluate
+    /// gives the frame's camera itself. The map is kilometres wide: products summed as `f32` leave the
+    /// eye about a millimetre off, another way each frame.
+    pub(crate) fn from_raw(camera: &crate::rrraw::hit::Camera) -> View {
+        let mut world_to_view = camera.world_to_view;
+        for j in 0..3 {
+            world_to_view[3][j] =
+                -(0..3).map(|i| f64::from(camera.position[i]) * f64::from(world_to_view[i][j])).sum::<f64>() as f32;
+        }
+        View {
+            world_to_view,
+            view_to_world: camera.view_to_world,
+            position: camera.position,
+            scale: [camera.projection[0][0], camera.projection[1][1]],
+        }
+    }
+
+    fn of_constants(words: &[u32]) -> Option<View> {
         if words.len() < 51 {
             return None;
         }
@@ -404,7 +451,8 @@ impl View {
         if !(rotation_rows && no_translation && transposed) {
             return None;
         }
-        let position = [w(48), w(49), w(50)];
+        // The resolve stores the origin relative to the eye.
+        let position = [-w(48), -w(49), -w(50)];
         if !position.iter().all(|p| p.is_finite()) {
             return None;
         }
@@ -418,19 +466,34 @@ impl View {
     }
 }
 
-pub(crate) fn note_view(words: &[u32]) {
+// Stamp on the title thread, before a deferred recorder can fall behind.
+// A present (including a generated one) does not advance this clock.
+static NEXT_UPSCALE: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_upscale() -> u64 {
+    NEXT_UPSCALE.load(Relaxed)
+}
+
+pub(crate) fn begin_upscale() -> u64 {
+    NEXT_UPSCALE.fetch_add(1, Relaxed)
+}
+
+pub(crate) fn note_view(words: &[u32], frame: u64) {
     if let Some(view) = View::of_constants(words) {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::info!(forward = ?view.view_to_world[2], position = ?view.position, "Ray Reconstruction: captured camera view");
         }
-        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((view, crate::queue::presented() + 1));
+        let mut last = VIEW.lock().unwrap_or_else(|e| e.into_inner());
+        if last.as_ref().is_none_or(|(_, f)| *f <= frame) {
+            *last = Some((view, frame));
+        }
     }
 }
 
-pub(crate) fn note_hit_distance(resource: usize) {
+pub(crate) fn note_hit_distance(resource: usize, frame: u64) {
     if let Some(noted) = Noted::of(resource) {
-        *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((noted, crate::queue::presented() + 1));
+        *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((noted, frame));
     }
 }
 
@@ -450,10 +513,11 @@ fn translation_off() -> bool {
     turned_off(&OFF, "LARP_RR_TRANSLATION", None)
 }
 
-/// Whether the guides are to have the title's water ([`water`]).
+/// Whether the guides are to have the title's water ([`water`]). Raw reflections put in their own, with the
+/// distance of the water's reflections, from the same programs.
 pub(crate) fn wants_water() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
-    ready() && !turned_off(&OFF, "LARP_RR_WATER", None) && crate::queues::told_by_list()
+    ready() && !crate::rrraw::state::boot_surfaces() && !turned_off(&OFF, "LARP_RR_WATER", None) && crate::queues::told_by_list()
 }
 
 fn hit_off() -> bool {
@@ -461,18 +525,52 @@ fn hit_off() -> bool {
     turned_off(&OFF, "LARP_RR_HIT", Some("DARNER_RR_HIT"))
 }
 
-fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
+pub(crate) fn title_mode() -> bool {
+    static TITLE: OnceLock<bool> = OnceLock::new();
+    *TITLE.get_or_init(|| !std::env::var("LARP_RR_CAMERA").is_ok_and(|s| s.trim().eq_ignore_ascii_case("old")) && !camera_off())
+}
+
+#[derive(Default)]
+pub(crate) struct Camera {
+    pub frame: u64,
+    /// The camera the raw reflections were traced with, before any other.
+    pub raw: Option<View>,
+    pub title: Option<crate::dlssfg::View>,
+    pub projection: Option<[[f32; 4]; 4]>,
+}
+
+fn view(fresh: &std::ops::RangeInclusive<u64>, camera: &Camera) -> Option<(View, u64)> {
     if camera_off() {
         return None;
     }
-    let (mut v, frame) = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
-    if !fresh.contains(&frame) {
-        return None;
-    }
+    let now = *fresh.end();
+    let (mut v, frame) = if let Some(raw) = camera.raw {
+        (raw, now)
+    } else if let Some(title) = camera.title {
+        (View::from_title(title), now)
+    } else {
+        let (mut v, frame) = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
+        if title_mode() {
+            if frame != now {
+                return None;
+            }
+            v.scale = camera.projection.map_or([0.0; 2], |m| [m[0][0], m[1][1]]);
+        } else {
+            if !fresh.contains(&frame) {
+                return None;
+            }
+            // Reproduce the old offset convention for comparison.
+            for i in 0..3 {
+                v.position[i] *= -1.0;
+                v.world_to_view[3][i] *= -1.0;
+            }
+        }
+        (v, frame)
+    };
     if translation_off() {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
     }
-    Some(v)
+    Some((v, frame))
 }
 
 // Both SR and RR call took() on success. This survives the periodic reset
@@ -481,13 +579,65 @@ fn has_evaluated() -> bool {
     LAST_TAKEN.load(Relaxed) != 0
 }
 
+/// The last picture made was made by Ray Reconstruction.
+pub(crate) fn made_the_last() -> bool {
+    LAST_TAKEN.load(Relaxed) == 2
+}
+
 pub(crate) fn switching(by_rr: bool) -> bool {
     let want = if by_rr { 2 } else { 1 };
     let last = LAST_TAKEN.load(Relaxed);
     last != 0 && last != want
 }
 
+/// Whether Ray Reconstruction is denoising, judged over runs rather than the last dispatch: SR
+/// takes over only after more than [`RR_STOCK_AFTER_FALLBACKS`] fallbacks in a row, and RR again
+/// after [`RR_RAW_AFTER_RECONSTRUCTIONS`] reconstructions in a row. A lone SR dispatch (a refused
+/// raw frame, a second view) then does not send Beer RR back to the title's denoisers and
+/// forward again, each switch restarting Ray Reconstruction's history. Adapted from
+/// larp-more-better v0.8.1 (GPL-3.0-or-later).
+const RR_STOCK_AFTER_FALLBACKS: u32 = 4;
+const RR_RAW_AFTER_RECONSTRUCTIONS: u32 = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DenoiseRuns {
+    denoising: bool,
+    fallbacks: u32,
+    reconstructions: u32,
+}
+
+impl DenoiseRuns {
+    const fn new() -> Self {
+        Self { denoising: true, fallbacks: 0, reconstructions: 0 }
+    }
+
+    fn evaluated(&mut self, reconstructed: bool) -> bool {
+        if reconstructed {
+            self.fallbacks = 0;
+            self.reconstructions = self.reconstructions.saturating_add(1);
+            if !self.denoising && self.reconstructions >= RR_RAW_AFTER_RECONSTRUCTIONS {
+                self.denoising = true;
+            }
+        } else {
+            self.reconstructions = 0;
+            self.fallbacks = self.fallbacks.saturating_add(1);
+            if self.denoising && self.fallbacks > RR_STOCK_AFTER_FALLBACKS {
+                self.denoising = false;
+            }
+        }
+        self.denoising
+    }
+}
+
+static DENOISE_RUNS: Mutex<DenoiseRuns> = Mutex::new(DenoiseRuns::new());
+
+/// [`DenoiseRuns`]: whether Ray Reconstruction denoises, over runs of evaluations.
+pub(crate) fn denoising_sustained() -> bool {
+    DENOISE_RUNS.lock().unwrap_or_else(|e| e.into_inner()).denoising
+}
+
 pub(crate) fn took(by_rr: bool) {
+    DENOISE_RUNS.lock().unwrap_or_else(|e| e.into_inner()).evaluated(by_rr);
     let want = if by_rr { 2 } else { 1 };
     let before = LAST_TAKEN.swap(want, Relaxed);
     if before != 0 && before != want {
@@ -505,15 +655,26 @@ pub(crate) fn eval_succeeded() {
 
 pub(crate) fn creation_failed() {
     let _ = fallback("NGX could not create the Ray Reconstruction feature");
+    // A refused request is not made again: nothing would clean unfiltered reflections.
+    crate::rrraw::state::stand_down("Ray Reconstruction could not be made");
 }
 
 // The dispatch reset arrives after this frame's bindings. Keep them on
 // a camera cut, but discard every address before a target rebuild.
 pub(crate) fn reset_guides(keep_frame: Option<u64>) {
     gbuffer::reset(keep_frame);
+    if keep_frame.is_none() {
+        hit::release();
+        crate::rrraw::clear();
+    }
     let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
     let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
     water::forget(|frame| Some(frame) != keep_frame);
+}
+
+/// The picture raw reflections clean ahead of Ray Reconstruction.
+pub(crate) fn release_raw_picture() {
+    convert::release_color();
 }
 
 pub(crate) fn release_guides() {
@@ -524,18 +685,85 @@ pub(crate) fn release_guides() {
 
 pub(crate) fn eval_failed(code: u32) {
     let _ = fallback(&format!("NGX EvaluateFeature refused Ray Reconstruction ({code:#x})"));
+    // The picture was unfiltered: no second try with reflections nothing else cleans.
+    crate::rrraw::state::stand_down("Ray Reconstruction refused a frame");
     if FAILED_IN_A_ROW.fetch_add(1, Relaxed) + 1 >= GIVE_UP_AFTER && !GIVEN_UP.swap(true, Relaxed) {
         tracing::warn!("Ray Reconstruction: {GIVE_UP_AFTER} consecutive NGX refusals; falling back to DLSS SR for this run");
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Check {
+    frame: u64,
+    camera: Option<u64>,
+    hit: Option<u64>,
+    water: Option<u64>,
+    water_hit: Option<u64>,
+    pub glass: bool,
+}
+
+fn checking() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag("LARP_RR_CHECK") == Some(true))
+}
+
+impl Check {
+    fn age(&self, source: Option<u64>) -> Option<u64> {
+        self.frame.checked_sub(source?)
+    }
+
+    fn missing(&self) -> bool {
+        self.hit.is_none() || (self.water.is_some() && self.water_hit.is_none())
+    }
+
+    pub(crate) fn submitted(&self, hit: bool, motion: bool) {
+        if !checking() {
+            return;
+        }
+        // Both water resolves may try. A failed candidate is not a missing
+        // guide when another resolve or a retained copy supplied it.
+        static MISSED: AtomicU64 = AtomicU64::new(0);
+        if hit::enabled() && self.missing() {
+            MISSED.fetch_add(1, Relaxed);
+        }
+        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if last.is_some_and(|t| now.duration_since(t).as_secs() == 0) {
+            return;
+        }
+        *last = Some(now);
+        let probe = motion::probe().filter(|p| motion && p.frame <= self.frame);
+        let mask = probe.filter(|p| p.has_mask);
+        tracing::info!(upscale = self.frame, camera_lag = ?self.age(self.camera),
+            hit_bound = hit && self.hit.is_some(), hit_age = ?self.age(self.hit),
+            water_bound = self.water.is_some(), water_age = ?self.age(self.water),
+            water_hit_bound = self.water_hit.is_some(), water_hit_age = ?self.age(self.water_hit),
+            missed = MISSED.load(Relaxed), refused_copies = hit::REFUSED.load(Relaxed),
+            no_traced_size = hit::NO_SIZE.load(Relaxed), traced = ?hit::traced_now(), busy = hit::BUSY.load(Relaxed),
+            pressure = crate::cardmem::pressure_level(),
+            specular_motion = motion, mask_bound = self.glass, mask_upscale = ?probe.map(|p| p.frame),
+            motion_samples = ?probe.map(|p| p.samples), reflection_pct = ?probe.map(|p| p.reflection_pct),
+            reflection_weight_pct = ?probe.map(|p| p.reflection_weight_pct),
+            glossy_dry = ?probe.map(|p| p.glossy_dry), dry_fallback_pct = ?probe.and_then(|p| p.dry_fallback_pct),
+            water_samples = ?probe.map(|p| p.wet), water_mask_over_01 = ?mask.map(|p| p.masked),
+            water_mask_max = ?mask.map(|p| p.max), "RR check");
+    }
+}
+
 pub(crate) struct Guides {
+    pub check: Check,
+    water: Option<convert::Water>,
     pub albedo: ID3D12Resource,
     pub specular: ID3D12Resource,
     pub normals: ID3D12Resource,
     pub roughness: Option<ID3D12Resource>,
     pub hit: Option<ID3D12Resource>,
     pub reactive: Option<ID3D12Resource>,
+    /// Raw reflections: the picture without invalid values, in place of the title's.
+    pub color: Option<ID3D12Resource>,
+    /// How quickly the denoiser follows the light (the path tracer's).
+    pub quick: Option<ID3D12Resource>,
     pub specular_mv: Option<ID3D12Resource>,
     pub packed: bool,
     pub converted: bool,
@@ -620,11 +848,14 @@ pub(crate) fn gather(
     flags: u32,
     color: Option<&ID3D12Resource>,
     depth: Option<&ID3D12Resource>,
+    camera: &Camera,
 ) -> Option<Guides> {
     STALE_GAP.set(None);
     if !ready() {
         return None;
     }
+    let now = camera.frame;
+    let [scene, water_hit] = if hit::enabled() { hit::latest(list, now, render) } else { [None, None] };
     let taken_water = water::take(render);
     let map = match map() {
         None => return fallback("LARP_RR_GBUFFER=none disables G-buffer detection"),
@@ -634,7 +865,6 @@ pub(crate) fn gather(
     if flags & FFX_HDR == 0 {
         return fallback("colour input is not HDR");
     }
-    let now = crate::queue::presented() + 1;
     let bound = if let Some(bound) = gbuffer::latest_for(render) {
         bound
     } else if let Some(other) = gbuffer::latest() {
@@ -647,19 +877,26 @@ pub(crate) fn gather(
     };
     let limit = fresh_frames();
     let fresh = now.saturating_sub(limit)..=now;
-    if !fresh.contains(&bound.frame) {
-        STALE_GAP.set(now.checked_sub(bound.frame));
+    // G-buffer and water surface turns use the present clock.
+    let present = crate::queue::presented() + 1;
+    if !(present.saturating_sub(limit)..=present).contains(&bound.frame) {
+        STALE_GAP.set(present.checked_sub(bound.frame));
         return fallback(&format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass)));
     }
+    let raw = crate::rrraw::state::boot_mode();
     let mut held = Vec::new();
-    let mut hit_tex = None;
-    if !hit_off() {
+    let mut check = Check { frame: now, ..Check::default() };
+    check.hit = scene.as_ref().map(|s| s.0);
+    let mut hit_tex = scene.map(|s| s.1);
+    // (The raw reflections write their own over the whole frame.)
+    if !hit::enabled() && !hit_off() && !raw {
         let noted = HIT.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((noted, frame)) = noted
             && fresh.contains(&frame)
             && let Ok(tex) = noted.texture(list, "specular hit distance", &mut held).map_err(said_once)
             && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
         {
+            check.hit = Some(frame);
             hit_tex = Some(tex);
         }
     }
@@ -667,7 +904,14 @@ pub(crate) fn gather(
         let &addr = bound.slots.get(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_texture(list, addr, name, &mut held, render)
     };
-    let view = view(&fresh);
+    let view = view(&fresh, camera).map(|(view, frame)| {
+        check.camera = Some(frame);
+        view
+    });
+    let specular_mv = map
+        .specular_motion
+        .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
+        .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
     if map.converts() {
         let mut cache: Vec<(usize, ID3D12Resource)> = Vec::new();
         let mut get_slot = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
@@ -703,24 +947,30 @@ pub(crate) fn gather(
         if let Some(why) = map.plain_normals_refused(convert::view_format(&inputs[1]).0 as u32) {
             return fallback(&format!("normals: {why}"));
         }
-        let specular_mv = map
-            .specular_motion
-            .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
-            .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
+        let water_frame = taken_water.as_ref().map(|w| w.upscale);
         let water = water_inputs(list, taken_water, bound.frame, render, flags, depth);
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view, water.as_ref()) {
+        check.water = water.as_ref().and(water_frame);
+        let water_hit = water_hit.as_ref().filter(|_| water.is_some());
+        check.water_hit = water_hit.map(|s| s.0);
+        let water_hit = water_hit.map(|s| &s.1);
+        let hits = convert::Hits { scene: hit_tex.as_ref(), water: water_hit, real: hit::enabled() };
+        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hits, color, view, water.as_ref(), raw) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
         // The hit distance and reactive mask are made only where their input is.
-        let convert::Outputs { albedo, specular, normals, hit, reactive } = made;
+        let convert::Outputs { albedo, specular, normals, hit, reactive, color, quick } = made;
         return Some(Guides {
+            check,
+            water,
             albedo,
             specular,
             normals,
             roughness: None,
             hit,
             reactive,
+            color,
+            quick,
             specular_mv,
             packed: true,
             converted: true,
@@ -747,19 +997,22 @@ pub(crate) fn gather(
             Err(why) => return fallback(&why),
         },
     };
-    let specular_mv = map.specular_motion.and_then(|s| slot_tex(s, "specular motion vectors").ok());
     let hit = hit_tex.filter(|t| {
         // SAFETY: live texture.
         let desc = unsafe { t.GetDesc() };
-        desc.Width >= u64::from(render[0]) && desc.Height >= render[1]
+        matches!(desc.Format.0, 41 | 54) && desc.Width >= u64::from(render[0]) && desc.Height >= render[1]
     });
     Some(Guides {
+        check,
+        water: None,
         albedo,
         specular,
         normals,
         roughness,
         hit,
         reactive: None,
+        color: None,
+        quick: None,
         specular_mv,
         packed: map.roughness == Roughness::Packed,
         converted: false,
@@ -768,9 +1021,41 @@ pub(crate) fn gather(
     })
 }
 
+/// The conversion of four empty surfaces and `color`: the mask it makes, and the cleaned picture.
+#[cfg(test)]
+pub(crate) fn test_convert(
+    list: &HostList, size: [u32; 2], surface: &ID3D12Resource, color: &ID3D12Resource, raw: bool,
+) -> Result<(ID3D12Resource, Option<ID3D12Resource>), String> {
+    let kinds = convert::Kinds::of(&Map::parse(BUILT_IN)?);
+    let inputs = std::array::from_fn(|_| convert::Input { texture: surface, view_format: 28 });
+    let made = convert::record(list, size, kinds, &inputs, convert::Hits::default(), Some(color), None, None, raw)?;
+    Ok((made.reactive.ok_or("no mask")?, made.color))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retained_copy_covers_a_refused_resolve_but_water_needs_its_own_distance() {
+        let mut check = Check { frame: 8, hit: Some(7), ..Check::default() };
+        assert!(!check.missing());
+        check.water = Some(8);
+        assert!(check.missing());
+        check.water_hit = Some(6);
+        assert!(!check.missing());
+        check.hit = None;
+        assert!(check.missing());
+    }
+
+    #[test]
+    fn check_distinguishes_missing_current_and_late_sources() {
+        let check = Check { frame: 17, ..Check::default() };
+        assert_eq!(check.age(None), None);
+        assert_eq!(check.age(Some(18)), None);
+        assert_eq!(check.age(Some(17)), Some(0));
+        assert_eq!(check.age(Some(15)), Some(2));
+    }
 
     #[test]
     fn fade_override_can_only_shorten_the_guide_lifetime() {
@@ -823,13 +1108,17 @@ mod tests {
         let list = crate::host::host().expect("D3D12 device").new_list().unwrap();
         ASKED_OVERRIDE.store(1, Relaxed);
         STALE_GAP.set(Some(5));
-        assert!(gather(&list, [16, 16], FFX_HDR, None, None).is_none());
+        assert!(gather(&list, [16, 16], FFX_HDR, None, None, &Camera::default()).is_none());
         assert_eq!(STALE_GAP.get(), None);
     }
 
+    static TOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn switching_triggers_reset_only_when_changing_mode() {
+        let _guard = TOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         LAST_TAKEN.store(0, Relaxed);
+        *DENOISE_RUNS.lock().unwrap_or_else(|e| e.into_inner()) = DenoiseRuns::new();
         assert!(!has_evaluated());
         assert!(!switching(true) && !switching(false));
         took(false);
@@ -841,6 +1130,70 @@ mod tests {
         assert!(!switching(true));
         assert!(switching(false));
         LAST_TAKEN.store(0, Relaxed);
+        *DENOISE_RUNS.lock().unwrap_or_else(|e| e.into_inner()) = DenoiseRuns::new();
+    }
+
+    #[test]
+    fn denoising_hands_back_only_after_a_sustained_sr_run() {
+        let mut runs = DenoiseRuns::new();
+        for _ in 0..RR_STOCK_AFTER_FALLBACKS {
+            assert!(runs.evaluated(false));
+        }
+        assert!(!runs.evaluated(false), "the fifth fallback in a row hands back");
+        for _ in 1..RR_RAW_AFTER_RECONSTRUCTIONS {
+            assert!(!runs.evaluated(true));
+        }
+        // An SR fallback before reaching the threshold resets the recovery streak.
+        assert!(!runs.evaluated(false));
+        for _ in 1..RR_RAW_AFTER_RECONSTRUCTIONS {
+            assert!(!runs.evaluated(true));
+        }
+        assert!(runs.evaluated(true), "sixteen reconstructions in a row take over again");
+        // Up to RR_STOCK_AFTER_FALLBACKS SR dispatches followed by RR stay in RR.
+        for _ in 0..4 {
+            for _ in 0..RR_STOCK_AFTER_FALLBACKS {
+                assert!(runs.evaluated(false));
+            }
+            assert!(runs.evaluated(true));
+        }
+        let mut alternating = DenoiseRuns::new();
+        for _ in 0..100 {
+            assert!(alternating.evaluated(false) && alternating.evaluated(true), "RR and SR in turn stay RR");
+        }
+    }
+
+    #[test]
+    fn took_preserves_denoising_across_lone_sr_and_clears_on_consecutive_sr() {
+        let _guard = TOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        LAST_TAKEN.store(0, Relaxed);
+        *DENOISE_RUNS.lock().unwrap_or_else(|e| e.into_inner()) = DenoiseRuns::new();
+
+        took(true);
+        assert!(denoising_sustained());
+        // A lone SR dispatch keeps sustained RR denoising active.
+        took(false);
+        assert!(denoising_sustained());
+        took(true);
+        assert!(denoising_sustained());
+
+        // Five consecutive SR dispatches clear sustained RR denoising.
+        for _ in 0..RR_STOCK_AFTER_FALLBACKS {
+            took(false);
+            assert!(denoising_sustained());
+        }
+        took(false);
+        assert!(!denoising_sustained());
+
+        // Recovery requires RR_RAW_AFTER_RECONSTRUCTIONS consecutive RR dispatches.
+        for _ in 1..RR_RAW_AFTER_RECONSTRUCTIONS {
+            took(true);
+            assert!(!denoising_sustained());
+        }
+        took(true);
+        assert!(denoising_sustained());
+
+        LAST_TAKEN.store(0, Relaxed);
+        *DENOISE_RUNS.lock().unwrap_or_else(|e| e.into_inner()) = DenoiseRuns::new();
     }
 
     #[test]
@@ -853,7 +1206,7 @@ mod tests {
                 assert_eq!(preset_for(raw, false, || Some(version)), (6, None));
             }
         }
-        for (raw, hint) in [("default", 0), ("d", 4), ("E", 5), ("k", 11)] {
+        for (raw, hint) in [("default", 0), ("d", 4), ("E", 5), ("k", 0), ("A", 0), ("g", 0), ("4", 4)] {
             assert_eq!(preset_for(raw, false, || panic!("no probe needed")), (hint, None));
         }
     }
@@ -865,6 +1218,20 @@ mod tests {
             assert_eq!(preset_for(raw, false, || Some(0)), (hint, None));
             assert_eq!(preset_for(raw, true, || panic!("emulated NVAPI")), (hint, None));
         }
+    }
+
+    #[test]
+    fn dispatch_camera_uses_the_inverse_pose_and_real_lens() {
+        let camera = crate::dlssfg::Camera {
+            matrix: [[0., 1., 0., 0.], [-1., 0., 0., 0.], [0., 0., 1., 0.], [3., 7., -2., 1.]],
+            near: 0.1, far: 500., fov_degrees: 90., aspect: 2.,
+        };
+        let get = |fov| crate::dlssfg::View::validated(&camera, [500., 0.1], fov, true);
+        assert!(get(1.).is_none());
+        let view = View::from_title(get(std::f32::consts::FRAC_PI_2).unwrap());
+        assert_eq!(view.position, [3., 7., -2.]);
+        assert_eq!(view.world_to_view[3], [-7., 3., 2., 1.]);
+        assert_eq!(view.scale, [0.5, 1.]);
     }
 
     #[test]
@@ -892,9 +1259,9 @@ mod tests {
         }
         words[16] = 1.0f32.to_bits();
         words[21] = 1.0f32.to_bits();
-        words[48] = pos[0].to_bits();
-        words[49] = pos[1].to_bits();
-        words[50] = pos[2].to_bits();
+        words[48] = (-pos[0]).to_bits();
+        words[49] = (-pos[1]).to_bits();
+        words[50] = (-pos[2]).to_bits();
 
         let view = View::of_constants(&words).expect("valid camera constants");
         let p = [pos[0], pos[1], pos[2], 1.0f32];

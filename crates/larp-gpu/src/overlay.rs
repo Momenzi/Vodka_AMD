@@ -11,14 +11,14 @@ pub mod perf;
 mod places;
 
 pub use perf::settings_stats;
-pub use places::{SettingsTransform, hide, settings_point, settings_point_is_current, settings_transform, show_cash, show_settings};
+pub use places::{SettingsTransform, hide, settings_point, settings_point_is_current, settings_transform, show_cash, show_path_tracing, show_settings};
 pub(crate) use copy::record;
 pub(crate) use places::{hide_alert, hide_corner, hide_top, menu_shown, show_notice, show_perf, show_progress, shown, top_shown};
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// The version of the running `vodka.exe`, for the panels. Set once at start.
+/// The version of the running `vodka-continued.exe`, for the panels. Set once at start.
 static VERSION: OnceLock<String> = OnceLock::new();
 
 pub fn set_version(version: &str) {
@@ -27,6 +27,11 @@ pub fn set_version(version: &str) {
 
 pub fn version() -> &'static str {
     VERSION.get().map_or("", String::as_str)
+}
+
+/// How busy the card was over the last second, in percent.
+pub(crate) fn card_busy() -> Option<f32> {
+    perf::gpu_busy()
 }
 
 static PANEL_PERCENT: AtomicU32 = AtomicU32::new(100);
@@ -49,6 +54,8 @@ pub enum PanelPosition {
     TopRight,
     BottomLeft,
     BottomRight,
+    TopCenter,
+    BottomCenter,
 }
 
 impl PanelPosition {
@@ -57,6 +64,8 @@ impl PanelPosition {
             1 => Self::TopRight,
             2 => Self::BottomLeft,
             3 => Self::BottomRight,
+            4 => Self::TopCenter,
+            5 => Self::BottomCenter,
             _ => Self::TopLeft,
         }
     }

@@ -90,6 +90,15 @@ struct Configure {
     frame: u64,
 }
 
+/// `ffxConfigureDescFrameGenerationRegisterDistortionFieldResource`.
+#[repr(C)]
+struct RegisterDistortion {
+    header: Header,
+    resource: Resource,
+}
+
+const REGISTER_DISTORTION: u64 = 0x0002_0008;
+
 /// `ffxDispatchDescFrameGenerationPrepareV2`.
 #[repr(C)]
 struct Prepare {
@@ -148,6 +157,8 @@ const _: () = {
     assert!(std::mem::size_of::<Resource>() == 48);
     assert!(std::mem::size_of::<CreateDesc>() == 40);
     assert!(std::mem::size_of::<Configure>() == 144);
+    assert!(std::mem::size_of::<RegisterDistortion>() == 64);
+    assert!(std::mem::offset_of!(RegisterDistortion, resource) == 16);
     assert!(std::mem::size_of::<Prepare>() == 232);
     assert!(std::mem::size_of::<Generate>() == 312);
 };
@@ -221,6 +232,7 @@ fn unfit_frame(
     vectors: [u32; 2],
     picture: [u32; 2],
     output: [u32; 2],
+    flags: u32,
 ) -> Option<String> {
     let fits = |inner: [u32; 2], outer: [u32; 2]| inner[0] <= outer[0] && inner[1] <= outer[1];
     let text = |s: [u32; 2]| format!("{}x{}", s[0], s[1]);
@@ -236,11 +248,15 @@ fn unfit_frame(
     if render[0] == 0 || render[1] == 0 || !fits(render, max_render) {
         return Some(format!("inputs of {} given to a context made for {} at most", text(render), text(max_render)));
     }
-    if !fits(render, depth) || !fits(render, vectors) {
+    // Depth stays at render resolution even when the context samples
+    // motion vectors across the full output picture.
+    let required_vectors = if flags & MOTION_VECTORS_AT_OUTPUT != 0 { size } else { render };
+    if !fits(render, depth) || !fits(required_vectors, vectors) {
         return Some(format!(
-            "inputs of {} in a depth texture of {} and a motion vector texture of {}",
+            "depth needs {} in a texture of {}, motion vectors need {} in a texture of {}",
             text(render),
             text(depth),
+            text(required_vectors),
             text(vectors)
         ));
     }
@@ -260,12 +276,15 @@ pub(crate) struct Context {
     /// The pictures' size and the largest inputs it was made for.
     size: [u32; 2],
     max_render: [u32; 2],
+    flags: u32,
     /// The number of the next frame given to it.
     next: AtomicU64,
     /// The version the runtime runs for it, as it names it.
     pub(crate) provider: String,
     /// The card memory it took, in bytes (0: not said).
     pub(crate) memory: u64,
+    /// Its passes that are ours ([`crate::fgcar`]).
+    pub(crate) patched: crate::fgcar::swap::Passes,
 }
 
 // SAFETY: the runtime's handle, used under [`crate::dlssfg`]'s lock.
@@ -317,6 +336,8 @@ pub(crate) struct Frame<'a> {
     pub up: [f32; 3],
     pub right: [f32; 3],
     pub forward: [f32; 3],
+    /// The car's marks ([`crate::fgcar`]), in a non-pixel shader read state.
+    pub distortion: Option<&'a ID3D12Resource>,
 }
 
 impl Context {
@@ -330,29 +351,61 @@ impl Context {
         if let Some(why) = unfit_context(size, render, ffx::surface_format(format)) {
             return Err(format!("the context is not asked for: {why}"));
         }
-        let mut backend = ffx::backend().ok_or("no host device")?;
-        let mut version =
-            CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
-        let mut desc = CreateDesc {
-            header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
-            flags,
-            display: size,
-            max_render: render,
-            format: ffx::surface_format(format),
+        let make = || -> Result<ffx::Context, String> {
+            let mut backend = ffx::backend().ok_or("no host device")?;
+            let mut version = CreateVersion {
+                header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header },
+                version: HEADERS_VERSION,
+            };
+            let mut desc = CreateDesc {
+                header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
+                flags,
+                display: size,
+                max_render: render,
+                format: ffx::surface_format(format),
+            };
+            let mut handle: ffx::Context = std::ptr::null_mut();
+            // SAFETY: a chain of descriptions that live until the call returns;
+            // no allocation callbacks.
+            let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+            if result != OK || handle.is_null() {
+                return Err(format!("the context could not be made (FidelityFX {result})"));
+            }
+            Ok(handle)
         };
-        let mut handle: ffx::Context = std::ptr::null_mut();
-        // SAFETY: a chain of descriptions that live until the call returns;
-        // no allocation callbacks.
-        let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
-        if result != OK || handle.is_null() {
-            return Err(format!("the context could not be made (FidelityFX {result})"));
-        }
+        // The runtime makes its pipelines in this call.
+        let wanted = crate::fgcar::wanted();
+        let host = crate::host::host().filter(|_| wanted.any());
+        let (made, swapped) = match host {
+            Some(host) => crate::fgcar::swap::creating(&host.device, flags & DEPTH_INVERTED != 0, wanted, make),
+            None => (make(), Default::default()),
+        };
+        let mut handle = made?;
         let provider = ffx::provider(&mut handle).unwrap_or_else(|| "?".to_owned());
         let mut usage = MemoryUsage::default();
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { handle, size, max_render: render, next: AtomicU64::new(0), provider, memory })
+        if host.is_some() {
+            use crate::fgcar::swap::Outcome;
+            match crate::fgcar::swap::outcome(wanted, swapped) {
+                Outcome::Active => {
+                    tracing::info!(provider, ?wanted, "FSR frame generation fixes: active, AMD's passes swapped for ours");
+                }
+                Outcome::CarOff { missing } => tracing::warn!(
+                    provider,
+                    ?wanted,
+                    ?swapped,
+                    edge = wanted.edge && swapped.interpolation,
+                    "FSR frame generation fixes: car fix off, AMD's {} pass was not swapped and the car mask needs both",
+                    missing.name()
+                ),
+                Outcome::NotFound => {
+                    tracing::warn!(provider, ?wanted, ?swapped, "FSR frame generation fixes: AMD's passes not found; off");
+                }
+            }
+        }
+        Ok(Context { handle, size, max_render: render, flags, next: AtomicU64::new(0), provider, memory, patched: swapped })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
@@ -371,6 +424,7 @@ impl Context {
             dims(f.vectors),
             dims(f.picture),
             dims(f.output),
+            self.flags,
         );
         if let Some(why) = unfit {
             return Err(format!("the frame is not given to the context: {why}"));
@@ -378,7 +432,11 @@ impl Context {
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
-        let configure = Configure {
+        let mut distortion = f.distortion.map(|field| RegisterDistortion {
+            header: Header::new(REGISTER_DISTORTION),
+            resource: ffx::resource(field, ffx::STATE_COMPUTE_READ),
+        });
+        let mut configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
             swap_chain: f.swap_chain,
             present_callback: std::ptr::null(),
@@ -393,8 +451,11 @@ impl Context {
             rect,
             frame,
         };
-        // SAFETY: a context the runtime made and a description that lives
-        // until the call returns.
+        if let Some(d) = &mut distortion {
+            configure.header.next = &mut d.header;
+        }
+        // SAFETY: a context the runtime made and a chain of descriptions that
+        // live until the call returns.
         let result = unsafe { (api.configure)(&mut handle, &configure.header) };
         if result != OK {
             return Err(format!("configuring returned FidelityFX {result}"));
@@ -471,18 +532,79 @@ mod tests {
         let (size, render) = ([2560, 1440], [1712, 960]);
         // Inputs in textures of the render size or larger (the part the
         // frame uses at their top left), motion vectors at either size.
-        assert_eq!(unfit_frame(size, render, size, render, render, render, size, size), None);
-        assert_eq!(unfit_frame(size, render, size, render, size, size, size, size), None);
-        assert_eq!(unfit_frame(size, render, size, [1280, 720], render, render, size, size), None);
+        assert_eq!(unfit_frame(size, render, size, render, render, render, size, size, 0), None);
+        assert_eq!(unfit_frame(size, render, size, render, size, size, size, size, 0), None);
+        assert_eq!(unfit_frame(size, render, size, [1280, 720], render, render, size, size, 0), None);
         // Pictures of another size than the context's, or ours not of it.
-        assert!(unfit_frame(size, render, [3840, 2160], render, render, render, size, size).is_some());
-        assert!(unfit_frame(size, render, size, render, render, render, [3840, 2160], size).is_some());
-        assert!(unfit_frame(size, render, size, render, render, render, size, render).is_some());
+        assert!(unfit_frame(size, render, [3840, 2160], render, render, render, size, size, 0).is_some());
+        assert!(unfit_frame(size, render, size, render, render, render, [3840, 2160], size, 0).is_some());
+        assert!(unfit_frame(size, render, size, render, render, render, size, render, 0).is_some());
         // Inputs past the most the context was made for, or of nothing.
-        assert!(unfit_frame(size, render, size, [1968, 1104], size, size, size, size).is_some());
-        assert!(unfit_frame(size, render, size, [0, 960], render, render, size, size).is_some());
+        assert!(unfit_frame(size, render, size, [1968, 1104], size, size, size, size, 0).is_some());
+        assert!(unfit_frame(size, render, size, [0, 960], render, render, size, size, 0).is_some());
         // A depth or motion vector texture smaller than the part used.
-        assert!(unfit_frame(size, render, size, render, [1280, 720], render, size, size).is_some());
-        assert!(unfit_frame(size, render, size, render, render, [1712, 720], size, size).is_some());
+        assert!(unfit_frame(size, render, size, render, [1280, 720], render, size, size, 0).is_some());
+        assert!(unfit_frame(size, render, size, render, render, [1712, 720], size, size, 0).is_some());
+    }
+
+    fn check_vector_sizes(size: [u32; 2], render: [u32; 2], short: [u32; 2], full: [u32; 2]) {
+        let check = |vectors, at_output| {
+            let flags = super::flags(false, false, at_output, super::DXGI_FORMAT_R16G16B16A16_FLOAT);
+            unfit_frame(size, render, size, render, render, vectors, size, size, flags)
+        };
+        assert_eq!(check(short, false), None);
+        assert_eq!(check(full, true), None);
+        assert!(check(short, true).is_some(), "output vectors must cover the picture");
+    }
+
+    #[test]
+    fn output_vectors_cover_both_picture_axes() {
+        for short in [[128, 72], [192, 107], [191, 108]] {
+            check_vector_sizes([192, 108], [128, 72], short, [192, 108]);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires hardware D3D12"]
+    fn output_vectors_use_actual_d3d12_extents() -> windows::core::Result<()> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16_FLOAT, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::*;
+
+        // SAFETY: all descriptors and output slots live through their calls.
+        unsafe {
+            let factory = CreateDXGIFactory1::<IDXGIFactory6>()?;
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)?;
+            assert_eq!(adapter.GetDesc1()?.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            let device = device.unwrap();
+            let vectors = |width, height| -> windows::core::Result<ID3D12Resource> {
+                let mut resource = None;
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: width,
+                        Height: height,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_R16G16_FLOAT,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    None,
+                    &mut resource,
+                )?;
+                Ok(resource.unwrap())
+            };
+            let short = vectors(128, 72)?;
+            let full = vectors(192, 108)?;
+            check_vector_sizes([192, 108], [128, 72], super::dims(&short), super::dims(&full));
+            device.GetDeviceRemovedReason()
+        }
     }
 }

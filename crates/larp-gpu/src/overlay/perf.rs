@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-28. Share the F9 samples and memory totals with Native.
 //! F9 performance sampling. Hidden, a present only counts the frame for
 //! the advisor and reads the toggle. While visible, the present records
 //! frame times and stages a snapshot every 250 ms. The worker queries the
@@ -17,6 +18,15 @@ pub enum Size {
 }
 
 impl Size {
+    pub fn from_env(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(Self::Off),
+            "mini" | "small" | "simple" => Some(Self::Simple),
+            "1" | "on" | "true" | "yes" | "full" | "2" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
     pub fn of(n: u32) -> Size {
         match n % 3 {
             1 => Size::Simple,
@@ -37,11 +47,8 @@ fn toggles() -> u32 {
     if t != UNREAD {
         return t;
     }
-    let start = match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "off" => Size::Off,
-        "mini" | "small" | "simple" => Size::Simple,
-        _ => Size::Full,
-    };
+    let start = std::env::var("LARP_PERF_OVERLAY").ok()
+        .and_then(|text| Size::from_env(&text)).unwrap_or(Size::Off);
     let _ = TOGGLES.compare_exchange(UNREAD, start as u32, Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
 }
@@ -51,14 +58,21 @@ pub(super) fn panel_open() -> bool {
     Size::of(toggles()) != Size::Off
 }
 
-/// Cycles the performance overlay: Off -> Simple -> Full -> Off.
-pub fn toggle() {
+pub fn size() -> Size {
+    Size::of(toggles())
+}
+
+/// Keep the sampler generation increasing even when selecting a smaller panel.
+pub fn set_size(target: Size) {
     toggles();
-    // Under the sampler's lock, so that a panel being made as it is hidden
-    // is not shown after.
     let mut held = sampler::lock();
-    let next = TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    match Size::of(next) {
+    let current = TOGGLES.load(Ordering::Acquire);
+    let step = (target as u32 + 3 - current % 3) % 3;
+    if step == 0 {
+        return;
+    }
+    let next = TOGGLES.fetch_add(step, Ordering::AcqRel).wrapping_add(step);
+    match target {
         Size::Off => {
             *held = None;
             sampler::clear();
@@ -155,14 +169,7 @@ fn vram([budget, used, ..]: [u64; 4]) -> larp_overlay::Vram {
 fn pools(account: &crate::hostmem::Account, used: u64) -> Vec<larp_overlay::Pool> {
     use crate::hostmem::{Place, Pool};
 
-    const LIMIT: usize = 6;
-    const MIN_BYTES: u64 = (1u64 << 30).div_ceil(10);
-    let mut other = used.max(account.total(Place::Card));
-    let mut entries = Vec::with_capacity(LIMIT);
-    for (pool, bytes) in account.largest(Place::Card) {
-        if bytes < MIN_BYTES || entries.len() == LIMIT {
-            break;
-        }
+    let largest = account.largest(Place::Card).into_iter().filter_map(|(pool, bytes)| {
         let name = match pool {
             Pool::Streamed => "Streamed",
             Pool::Textures => "Textures",
@@ -175,68 +182,27 @@ fn pools(account: &crate::hostmem::Account, used: u64) -> Vec<larp_overlay::Pool
             Pool::RayReconstruction => "Ray Reconstruction",
             Pool::Upload => "Upload",
             Pool::ReadBack => "Readback",
-            Pool::FedHeap | Pool::Diagnostics | Pool::AliasPool => continue,
+            Pool::FedHeap | Pool::Diagnostics | Pool::AliasPool => return None,
         };
-        entries.push(larp_overlay::Pool { name: name.into(), bytes });
-        other -= bytes;
-    }
-    if other > 0 {
-        if entries.len() == LIMIT {
-            other += entries.pop().unwrap().bytes;
-        }
-        let at = entries.partition_point(|p| p.bytes >= other);
-        entries.insert(at, larp_overlay::Pool { name: "Other".into(), bytes: other });
-    }
-    entries
+        Some((name, bytes))
+    });
+    larp_overlay::perf::group_pools(used.max(account.total(Place::Card)), largest)
 }
 
-/// Thread IDs and kernel + user times from a Windows x64 SystemProcessInformation snapshot.
-#[cfg(any(test, all(windows, target_arch = "x86_64")))]
-fn process_threads(mut buf: &[u8], me: u32) -> Vec<(u32, u64)> {
-    const HEADER: usize = 0x100;
-    const THREAD: usize = 0x50;
-    while buf.len() >= HEADER {
-        let next = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
-        let end = if next == 0 { buf.len() } else { next };
-        if !(HEADER..=buf.len()).contains(&end) {
-            break;
-        }
-        // UniqueProcessId is at +0x50. +0x68 is the process key (#315).
-        let pid = u64::from_le_bytes(buf[0x50..0x58].try_into().unwrap());
-        if pid == u64::from(me) {
-            let count = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
-            let mut out = Vec::with_capacity(count.min((end - HEADER) / THREAD));
-            for thread in buf[HEADER..end].chunks_exact(THREAD).take(count) {
-                let tid = u64::from_le_bytes(thread[0x30..0x38].try_into().unwrap()) as u32;
-                if tid != 0 {
-                    let kernel = i64::from_le_bytes(thread[..8].try_into().unwrap()).max(0) as u64;
-                    let user = i64::from_le_bytes(thread[8..16].try_into().unwrap()).max(0) as u64;
-                    out.push((tid, kernel + user));
-                }
-            }
-            return out;
-        }
-        buf = &buf[end..];
-    }
-    Vec::new()
+mod cpu;
+use cpu::{ThreadTime, thread_usage, threads};
+
+// A slow query can finish after F9 hid the panel or opened a new one.
+fn thread_report(sample: u32, current: u32, active: &[(u32, u64)]) -> Option<&[(u32, u64)]> {
+    (sample == current).then(|| &active[..active.len().min(16)])
 }
 
-#[cfg(test)]
 #[test]
-fn thread_sample_matches_the_process_id_and_stays_within_its_record() {
-    let mut buf = [0u8; 0x350];
-    buf[..4].copy_from_slice(&0x100u32.to_le_bytes());
-    buf[0x68..0x70].copy_from_slice(&42u64.to_le_bytes()); // Decoy process key.
-    let process = &mut buf[0x100..];
-    process[..4].copy_from_slice(&0x150u32.to_le_bytes());
-    process[4..8].copy_from_slice(&2u32.to_le_bytes()); // Only one complete thread fits.
-    process[0x50..0x58].copy_from_slice(&42u64.to_le_bytes());
-    process[0x100..0x108].copy_from_slice(&7i64.to_le_bytes());
-    process[0x108..0x110].copy_from_slice(&11i64.to_le_bytes());
-    process[0x130..0x138].copy_from_slice(&17u64.to_le_bytes());
-    process[0x180..0x188].copy_from_slice(&99u64.to_le_bytes()); // In the next process.
-    assert_eq!(process_threads(&buf, 42), [(17, 18)]);
-    assert!(process_threads(&buf, 43).is_empty());
+fn delayed_cpu_report_requires_the_same_full_panel() {
+    let active = [(1, 2); 21];
+    assert_eq!(thread_report(2, 2, &active), Some(&active[..16]));
+    assert_eq!(thread_report(2, 3, &active), None);
+    assert_eq!(thread_report(2, 5, &active), None);
 }
 
 /// CPU use over the last second or more: this process's and the whole PC's,
@@ -244,13 +210,14 @@ fn thread_sample_matches_the_process_id_and_stays_within_its_record() {
 /// this process, in percent of one processor (near 100% that thread is what
 /// holds the frame rate back). `None` until two readings a second apart.
 /// The thread percentage needs at least one thread common to both readings.
-fn cpu_percent() -> Option<Cpu> {
+fn cpu_percent(toggles: u32) -> Option<Cpu> {
     use std::sync::Mutex;
 
     /// One reading: when, this process's kernel + user time, and the PC's
     /// idle and kernel + user time (all in 100 ns units).
     #[derive(Clone, Copy)]
     struct Reading {
+        toggles: u32,
         at: Instant,
         process: u64,
         idle: u64,
@@ -258,67 +225,10 @@ fn cpu_percent() -> Option<Cpu> {
     }
     /// The last reading, the figures of the last full second, and each
     /// thread's kernel + user time at the last reading.
-    static LAST: Mutex<(Option<Reading>, Option<Cpu>, Vec<(u32, u64)>)> = Mutex::new((None, None, Vec::new()));
-
-    /// Each thread of this process: its id and kernel + user time (100 ns units).
-    /// Uses `NtQuerySystemInformation(SystemProcessInformation)` directly instead
-    /// of `CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD)` so it avoids mapping and
-    /// unmapping a kernel section (`ZwUnmapViewOfSection`) and ~100 OpenThread
-    /// syscalls every second while the F9 overlay is open.
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    fn threads() -> Vec<(u32, u64)> {
-        use std::ffi::c_void;
-        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-
-        #[link(name = "ntdll", kind = "raw-dylib")]
-        unsafe extern "system" {
-            fn NtQuerySystemInformation(
-                class: u32,
-                info: *mut c_void,
-                len: u32,
-                ret_len: *mut u32,
-            ) -> i32;
-        }
-
-        const SYSTEM_PROCESS_INFORMATION: u32 = 5;
-        const STATUS_INFO_LENGTH_MISMATCH: i32 = -1073741820; // 0xC0000004
-        static BUF: Mutex<Vec<u8>> = Mutex::new(Vec::new());
-        let mut buf = BUF.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if buf.len() < 256 * 1024 {
-            buf.resize(256 * 1024, 0);
-        }
-        let mut ret_len = 0u32;
-        for _ in 0..4 {
-            // SAFETY: querying SystemProcessInformation into a reusable buffer.
-            let st = unsafe {
-                NtQuerySystemInformation(
-                    SYSTEM_PROCESS_INFORMATION,
-                    buf.as_mut_ptr().cast(),
-                    buf.len() as u32,
-                    &mut ret_len,
-                )
-            };
-            if st >= 0 {
-                // SAFETY: plain process ID query.
-                let me = unsafe { GetCurrentProcessId() };
-                return process_threads(&buf[..ret_len as usize], me);
-            }
-            if st == STATUS_INFO_LENGTH_MISMATCH {
-                let next_len = (ret_len as usize).max(buf.len() * 2).min(32 * 1024 * 1024);
-                buf.resize(next_len, 0);
-            } else {
-                break;
-            }
-        }
-        Vec::new()
-    }
-    #[cfg(not(all(windows, target_arch = "x86_64")))]
-    fn threads() -> Vec<(u32, u64)> {
-        Vec::new()
-    }
+    static LAST: Mutex<(Option<Reading>, Option<Cpu>, Vec<ThreadTime>)> = Mutex::new((None, None, Vec::new()));
 
     #[cfg(windows)]
-    fn read() -> Option<Reading> {
+    fn read(toggles: u32) -> Option<Reading> {
         use windows_sys::Win32::Foundation::FILETIME;
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
         let ticks = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
@@ -332,6 +242,7 @@ fn cpu_percent() -> Option<Cpu> {
         };
         // The PC's kernel time includes its idle time.
         ok.then(|| Reading {
+            toggles,
             at: Instant::now(),
             process: ticks(kernel) + ticks(user),
             idle: ticks(idle),
@@ -339,13 +250,15 @@ fn cpu_percent() -> Option<Cpu> {
         })
     }
     #[cfg(not(windows))]
-    fn read() -> Option<Reading> {
+    fn read(_: u32) -> Option<Reading> {
         None
     }
 
     let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let now = read()?;
-    match last.0 {
+    let now = read(toggles)?;
+    let mut report = None;
+    // Exclude time spent with the full panel hidden from the next interval.
+    match last.0.filter(|before| before.toggles == toggles) {
         Some(before) if now.at.duration_since(before.at).as_secs_f32() >= 1.0 => {
             let total = now.total.saturating_sub(before.total);
             let wall = now.at.duration_since(before.at).as_secs_f64() * 1e7;
@@ -354,10 +267,12 @@ fn cpu_percent() -> Option<Cpu> {
                 let busy = total.saturating_sub(now.idle.saturating_sub(before.idle));
                 let process = now.process.saturating_sub(before.process);
                 let pct = |part: u64| (part as f64 * 100.0 / total as f64).clamp(0.0, 100.0) as f32;
-                let busiest = threads
-                    .iter()
-                    .filter_map(|&(id, t)| last.2.iter().find(|p| p.0 == id).map(|p| t.saturating_sub(p.1)))
-                    .max();
+                static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let log = *LOG.get_or_init(|| larp_core::switch::on("LARP_LOG_THREAD_CPU"));
+                let (busiest, active) = thread_usage(&last.2, &threads, log);
+                if log && busiest.is_some() {
+                    report = Some((wall / 10_000.0, active));
+                }
                 let one_core = busiest.map(|t| (t as f64 * 100.0 / wall).clamp(0.0, 100.0) as f32);
                 last.1 = Some(Cpu { own: pct(process), pc: pct(busy), busiest_thread: one_core });
             }
@@ -367,10 +282,21 @@ fn cpu_percent() -> Option<Cpu> {
         Some(_) => {}
         None => {
             last.0 = Some(now);
+            last.1 = None;
             last.2 = threads();
         }
     }
-    last.1
+    let result = last.1;
+    drop(last);
+    if let Some((interval_ms, active)) = report
+        && let Some(top) = thread_report(toggles, TOGGLES.load(Ordering::Acquire), &active)
+    {
+        tracing::info!(
+            interval_ms, active_threads = active.len(),
+            tid_and_cpu_100ns = ?top, "full overlay: thread CPU time"
+        );
+    }
+    result
 }
 
 pub(crate) use sampler::frame;
@@ -570,7 +496,7 @@ mod sampler {
 
     /// One of the title's frames reached the host's present (on either
     /// path). Hidden, this is a counter add and one atomic read.
-    pub(crate) fn frame() {
+    pub(crate) fn frame(now: Instant) {
         advisor::frame();
         if Size::of(toggles()) == Size::Off {
             return;
@@ -580,7 +506,6 @@ mod sampler {
         if Size::of(t) == Size::Off {
             return;
         }
-        let now = Instant::now();
         if held.as_ref().is_none_or(|s| s.toggles != t) {
             *held = Some(Sampler::new(t, now));
         }
@@ -640,27 +565,6 @@ mod sampler {
         }
     }
 
-    /// The estimated ratio under which frame generation counts as paused:
-    /// DLSS-G can stand aside frame by frame (no inputs, no camera, a plain
-    /// frame, no Reflex frame) while its count and generator stay set, and
-    /// then the swap chain shows only the title's own frames. Real ratios
-    /// are 2 or more; a window paused for part of the time still shows its
-    /// share.
-    const FG_PAUSED_BELOW: f64 = 1.1;
-
-    /// Adapted from recompdev/tequila v0.3.0 (49973e7, GPL-3.0).
-    fn frame_generation(backend: &str, presented: f64, title: f64) -> Option<FrameGeneration> {
-        if !(title.is_finite() && presented.is_finite() && title > 0.0 && presented > 0.0) {
-            return None;
-        }
-        let ratio = presented / title;
-        (ratio >= FG_PAUSED_BELOW).then(|| FrameGeneration {
-            backend: backend.into(),
-            ratio: ratio.min(9.9) as f32,
-            fps: presented.min(9999.0) as f32,
-        })
-    }
-
     impl Sampler {
         /// The headline's one-second rate is independent of the graph cap.
         fn rate(&self) -> Option<(f64, f32)> {
@@ -683,7 +587,7 @@ mod sampler {
             // XeSS's proxy presents once per game frame and reports how
             // many pictures it shows. Other backends already count them.
             let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
-            frame_generation(fg.backend(), rate * f64::from(fg.xess.unwrap_or(1)), title)
+            FrameGeneration::from_rates(fg.backend(), rate * f64::from(fg.xess.unwrap_or(1)), title)
         }
 
         fn view(&self) -> PerfView {
@@ -712,9 +616,11 @@ mod sampler {
             Full {
                 gpu_percent: super::gpu_busy(),
                 copied_mb: copied.is_finite().then_some(copied),
-                cpu: super::cpu_percent(),
+                cpu: super::cpu_percent(self.toggles),
                 ram: crate::host::private_resident(),
                 ram_total: physical_ram(),
+                ram_free: None,
+                generated_fps: None,
                 vram: groups.map(|[local, _]| super::vram(local)),
                 shared: groups.and_then(|[_, [budget, used, ..]]| (used >= 1 << 29).then_some((used, budget))),
                 frame_warp: crate::framewarp::overlay_stats().map(frame_warp),
@@ -764,6 +670,61 @@ mod sampler {
         use crate::hostmem::{Account, POOLS, Pool};
         use crate::overlay::advisor::{Diagnosis, VramFix};
         use larp_overlay::perf::Lows;
+
+        #[test]
+        fn set_size_advances_toggles_monotonically_and_clears_when_off() {
+            const CHILD: &str = "LARP_TEST_PERF_SET_SIZE";
+            if std::env::var_os(CHILD).is_none() {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, "1")
+                    .env_remove("LARP_PERF_OVERLAY")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return;
+            }
+
+            assert_eq!(super::super::size(), Size::Off);
+            let t0 = toggles();
+            super::super::set_size(Size::Off);
+            assert_eq!(TOGGLES.load(Ordering::Acquire), t0);
+
+            super::super::set_size(Size::Full);
+            assert_eq!(super::super::size(), Size::Full);
+            let t1 = TOGGLES.load(Ordering::Acquire);
+            assert!(t1 > t0);
+
+            {
+                let mut held = lock();
+                *held = Some(Sampler::new(t1, Instant::now()));
+            }
+            super::super::set_size(Size::Simple);
+            assert_eq!(super::super::size(), Size::Simple);
+            let t2 = TOGGLES.load(Ordering::Acquire);
+            assert!(t2 > t1);
+            assert_eq!(lock().as_ref().unwrap().toggles, t2);
+
+            super::super::set_size(Size::Simple);
+            assert_eq!(TOGGLES.load(Ordering::Acquire), t2);
+
+            super::super::set_size(Size::Full);
+            assert_eq!(super::super::size(), Size::Full);
+            let t3 = TOGGLES.load(Ordering::Acquire);
+            assert!(t3 > t2);
+            assert_eq!(lock().as_ref().unwrap().toggles, t3);
+
+            super::super::set_size(Size::Off);
+            assert_eq!(super::super::size(), Size::Off);
+            let t4 = TOGGLES.load(Ordering::Acquire);
+            assert!(t4 > t3);
+            assert!(lock().is_none());
+        }
 
         #[test]
         fn graph_retains_twelve_seconds_across_rates_and_snapshots() {
@@ -879,7 +840,7 @@ mod sampler {
 
         #[test]
         fn generation_omits_paused_and_invalid_windows_and_bounds_outliers() {
-            let estimate = |shown, game| frame_generation("DLSS", shown, game).map(|fg| (fg.ratio, fg.fps));
+            let estimate = |shown, game| FrameGeneration::from_rates("DLSS", shown, game).map(|fg| (fg.ratio, fg.fps));
             for (shown, game) in [(109.0, 100.0), (1.0, 0.0), (0.0, 1.0), (f64::NAN, 1.0), (1.0, f64::INFINITY)] {
                 assert_eq!(estimate(shown, game), None);
             }

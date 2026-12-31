@@ -234,6 +234,9 @@ fn read_profile(path: &Path) -> Result<ProfileFile> {
         else {
             bail!(field_error("unknown", &path, raw, ""));
         };
+        if !def.in_profiles() {
+            continue; // This PC's own, as some launch options are.
+        }
         let value = serde_json::from_str::<String>(raw)
             .ok()
             .filter(|v| settings::valid_choice(def, v))
@@ -247,10 +250,15 @@ fn read_profile(path: &Path) -> Result<ProfileFile> {
             })?;
         values.insert(key, value);
     }
-    Ok(ProfileFile {
-        name,
+    let mut profile = SettingsProfile {
         launch,
         settings: values,
+    };
+    profile.store_overlay();
+    Ok(ProfileFile {
+        name,
+        launch: profile.launch,
+        settings: profile.settings,
     })
 }
 
@@ -326,7 +334,7 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
         let outgoing = std::mem::replace(&mut config.active_profile, name);
         let profile = SettingsProfile {
             launch: config.launch.portable(),
-            settings: values.clone(),
+            settings: settings::profile_values(values.clone()),
         };
         let kept = if outgoing != "Default" {
             outgoing
@@ -470,7 +478,7 @@ pub(crate) fn export(config: Config, path: &Path) -> Result<()> {
     let settings = if config.paths.data_dir.as_os_str().is_empty() {
         Values::new()
     } else {
-        settings::load(&crate::config::data_dir(&config.paths.data_dir)?)?
+        settings::profile_values(settings::load(&crate::config::data_dir(&config.paths.data_dir)?)?)
     };
     let mut json = serde_json::to_vec_pretty(&ProfileFile {
         name: config.active_profile,
@@ -1248,8 +1256,19 @@ mod tests {
             r#"{"name":"New","launch":{},"settings":{"frame_rate":"60"}}"#,
         )
         .unwrap();
-        let error = edit(&file, config, Action::Import(file.clone())).unwrap_err();
-        assert!(error.to_string().contains("Creating"), "{error:#}");
+        // Reading the config finds nothing there, and writing it fails.
+        #[cfg(windows)]
+        let locked = file.clone();
+        #[cfg(unix)]
+        let locked = {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = base.join("locked");
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+            dir
+        };
+        let error = edit(&locked, config, Action::Import(file.clone())).unwrap_err();
+        assert!(format!("{error:#}").contains(&locked.display().to_string()), "{error:#}");
         assert!(!ini.exists());
     }
 }

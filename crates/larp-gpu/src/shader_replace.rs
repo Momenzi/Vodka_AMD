@@ -4,7 +4,7 @@
 //! The folder ([`folder`]) is `LARP_SHADER_REPLACE=<folder>` when that is
 //! set, else the first that exists of `shader-replace` in the executable's
 //! folder (a distribution's layout) and `..\..\shader-replace` from it (the
-//! build tree: the executable is `target\<target>\<profile>\vodka.exe`,
+//! build tree: the executable is `target\<target>\<profile>\vodka-continued.exe`,
 //! and the build compiles the replacements into `target\shader-replace`).
 //! `larp run` and `translate` stop at their start, with the folders
 //! they looked for, when none is found or it cannot be read ([`open`]):
@@ -42,7 +42,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
@@ -353,6 +353,75 @@ fn face_rig_supported(amd: bool, wine: bool, wave: u32, null: u32, heap_view: u3
     amd && wine && wave == 64 && null == 999_999 && heap_view == 606_783
 }
 
+/// The bundled pixel programs that read a road's normal maps without the
+/// title's upscaler bias (#4431, #5267), by the digest in their container.
+/// They hold the portable view heap's slots as constants (like most of the
+/// folder, see `view_heap_layout.hlsli`) and are right only where the material
+/// samplers carry that bias whole. A file of the player's own has another
+/// digest and is always used. `shipped_replacements` in
+/// `tests/v072_cache_compat.rs` fails when a built file has another digest than
+/// the one here.
+const ROADS: &[(ReplacementKey, [u8; 16])] = &[
+    ((ReplacementHash(0xd4f7_cbbb_f181_e452), "pixel"), [
+        0x36, 0xd5, 0xfa, 0x16, 0x4c, 0x68, 0xb0, 0x8f, 0x98, 0x6c, 0x51, 0xf0, 0x30, 0xb8, 0x62, 0x65,
+    ]),
+];
+
+fn packaged_road(key: ReplacementKey, bytes: &[u8]) -> bool {
+    ROADS.iter().any(|(road, digest)| *road == key && bytes.get(4..20) == Some(digest))
+}
+
+/// The slots are 0 and 1 in an offline translation told no layout: it keeps the
+/// translation. A lookup never asks the card (`larp translate` has none open).
+/// The game settles the slots before its first (`Shader::translated_slow`).
+fn road_supported(null: u32, heap_view: u32, whole_bias: bool) -> bool {
+    null == 999_999 && heap_view == 606_783 && whole_bias
+}
+
+/// The filter of the ray-traced shadows of lamps, with a softer form of our own
+/// ([`smooth_shadows`]), and the digest in the container of the bundled file it
+/// stands for. A file of the player's own has another one and is always used.
+const LAMP_SHADOWS: ReplacementKey = (ReplacementHash(0xb1eb_5db3_61c1_0621), "compute");
+const LAMP_SHADOWS_DIGEST: [u8; 16] = [
+    0x3e, 0x03, 0x40, 0x63, 0x87, 0x47, 0xa3, 0xb6, 0x96, 0x2e, 0x5f, 0xe1, 0x01, 0xd6, 0x91, 0x40,
+];
+/// Part of the program, so that the shader folder of a release stays as it is.
+/// `shaders/smooth/README.md` says how it is made.
+const SMOOTH_LAMP_SHADOWS: &[u8] = include_bytes!("../../../shaders/smooth/b1eb5db361c10621.compute.dxil");
+
+/// What [`ask_smooth_shadows`] was given last.
+static ASKED_SMOOTH: AtomicBool = AtomicBool::new(true);
+
+/// Chooses the softer filter for the ray-traced shadows of lamps (the default)
+/// or the console's (`shadow_smoothing`). Read once, at the first lookup.
+pub fn ask_smooth_shadows(on: bool) {
+    ASKED_SMOOTH.store(on, Relaxed);
+}
+
+/// Whether this run uses the softer filter, logged once.
+fn smooth_shadows() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = ASKED_SMOOTH.load(Relaxed);
+        tracing::info!(on, "shader replacements: smooth lamp shadows (shadow_smoothing, LARP_SHADOW_SMOOTHING)");
+        on
+    })
+}
+
+/// The softer filter in place of the bundled one, if `base` is that one.
+fn smooth_form(base: &File) -> Option<File> {
+    if base.bytes.get(4..20) != Some(&LAMP_SHADOWS_DIGEST[..]) {
+        return None;
+    }
+    match parse_file(&base.path, SMOOTH_LAMP_SHADOWS.to_vec(), true) {
+        Ok((_, file)) => Some(file),
+        Err(why) => {
+            tracing::warn!(%why, "shader replacements: the smooth lamp shadows are not usable");
+            None
+        }
+    }
+}
+
 // #939 (ly05010419, LarpCity #5603): only bypass the Blackwell workaround
 // for the known structured -O3 build (DXC 1.8.2502.11, cs_6_6, -Qstrip_reflect,
 // updated for #3916 wide lighting tiles). load() validates the container and
@@ -400,10 +469,37 @@ fn legacy_tile_dxil(bytes: &[u8]) -> bool {
 
 const SHADOW_OD_PATH: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
 
+/// Ray-query compute replacements with a second form in the program itself
+/// ([`set_op98`]), reading committed triangle object positions directly from hardware
+/// RT structures via NVAPI shader extension op98 (`u127, space99`).
+const NVAPI_OP98: [ReplacementKey; 6] = [
+    (ReplacementHash(0x08e5_0a38_1bf0_a55d), "compute"),
+    (ReplacementHash(0x0fa0_a1fc_b90a_8d21), "compute"),
+    (ReplacementHash(0x381e_f164_94cc_782d), "compute"),
+    (ReplacementHash(0x41d9_4341_5588_0e8a), "compute"),
+    (ReplacementHash(0x6d7f_e774_5ab9_c6d8), "compute"),
+    (ReplacementHash(0x8e5d_070d_8d47_93ea), "compute"),
+];
+
+static OP98_PROGRAMS: OnceLock<[&'static [u8]; 6]> = OnceLock::new();
+
+/// The op98 forms, in the order of [`NVAPI_OP98`]. The program calls this
+/// before [`open`]; without it the replacements copy the positions as before.
+pub fn set_op98(programs: [&'static [u8]; 6]) {
+    let _ = OP98_PROGRAMS.set(programs);
+}
+
+/// `CS_GenerateMaterialMasks`, one of the five programs with a raw form (`crate::rrraw`).
+const RAW_MATERIAL: ReplacementKey = (ReplacementHash(0xf0c9_1b4d_2578_f5bf), "compute");
+
 struct Replacements {
     files: HashMap<ReplacementKey, File>,
     // The folder opens before adapter selection. Only the affected host activates this file.
     shadow_od: OnceLock<Option<File>>,
+    // Native NVAPI op98 RT triangle-vertex fetch sidecars, loaded once qualified.
+    nvidia_op98: [OnceLock<Option<File>>; 6],
+    // Our softer filter for the shadows of lamps, once it is asked for.
+    smooth: OnceLock<Option<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -441,7 +537,11 @@ struct Interface {
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let key = (ReplacementHash::parse(hash)?, stage);
-    files().active(key, crate::host::shadow_od())
+    files().active_with(
+        key,
+        crate::host::shadow_od(),
+        crate::rt::nvapi::op98_qualified_on_selected_host(),
+    )
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -450,8 +550,46 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 pub fn open() -> Result<(), String> {
     FOLDER.get_or_init(|| {
         let dir = folder()?;
-        read(&dir, bundled_dir(&dir))
+        let own = std::env::current_exe().ok().map(|exe| exe.with_file_name("shader-replace"));
+        usable(&dir, bundled_dir(&dir), own.as_deref())
     }).as_ref().map(|_| ()).map_err(Clone::clone)
+}
+
+/// What is in `dir`; or in `own`, the folder beside the program, if the ray
+/// tracing programs are missing from `dir`. A chosen folder outlives every
+/// update: one of shader sources, or of another project, left rooms white and
+/// floors with the sky in them, and only the log said why.
+fn usable(dir: &Path, bundled: bool, own: Option<&Path>) -> Result<Replacements, String> {
+    let found = read(dir, bundled);
+    if bundled || found.as_ref().is_ok_and(Replacements::traces) || (found.is_err() && dir.is_dir()) {
+        return found;
+    }
+    let before = REFUSED.swap(0, Relaxed);
+    if let Some(own) = own.filter(|own| own.is_dir())
+        && let Ok(ours) = read(own, true)
+        && ours.traces()
+    {
+        tracing::warn!(
+            chosen = %dir.display(),
+            used = %own.display(),
+            "shader replacements: the chosen folder has no ray tracing programs; the one beside the program is used"
+        );
+        return Ok(ours);
+    }
+    REFUSED.store(before, Relaxed);
+    found
+}
+
+/// Whether the ray tracing programs are there. Without them the title's walk
+/// structures that nothing builds.
+pub(crate) fn traces() -> bool {
+    FOLDER.get().and_then(|f| f.as_ref().ok()).is_none_or(Replacements::traces)
+}
+
+impl Replacements {
+    fn traces(&self) -> bool {
+        self.files.values().any(|file| !file.views.is_empty())
+    }
 }
 
 // The launcher sets LARP_SHADER_REPLACE even for the default folder.
@@ -473,10 +611,44 @@ fn files() -> &'static Replacements {
 /// A deterministic digest of every active shader replacement (bytes, `.views`,
 /// and `.interface`), for the pipeline warm manifest (`pipeline::manifest`).
 pub(crate) fn identity() -> [u8; 32] {
-    match FOLDER.get() {
-        Some(Ok(files)) => files.identity(crate::host::shadow_od()),
+    let base = match FOLDER.get() {
+        Some(Ok(files)) => files.identity_with(
+            crate::host::shadow_od(),
+            crate::rt::nvapi::op98_qualified_on_selected_host(),
+        ),
         _ => *blake3::hash(b"no shader replacements").as_bytes(),
+    };
+    // The forms without screen effects are pipelines' code too. A folder without any keeps its digest.
+    let Some(forms) = stripped_forms().filter(|forms| !forms.is_empty()) else { return base };
+    let mut forms: Vec<_> = forms.iter().collect();
+    forms.sort_unstable_by(|a, b| (a.0.0.0.0, a.0.0.1, &a.0.1).cmp(&(b.0.0.0.0, b.0.0.1, &b.0.1)));
+    let mut hash = blake3::Hasher::new();
+    hash.update(&base);
+    hash.update(b"stripped");
+    for ((key, effects), form) in forms {
+        hash.update(&key.0.0.to_le_bytes());
+        hash.update(key.1.as_bytes());
+        hash.update(&(effects.len() as u64).to_le_bytes());
+        hash.update(effects.as_bytes());
+        hash.update(&(form.bytes.len() as u64).to_le_bytes());
+        hash.update(&form.bytes);
     }
+    *hash.finalize().as_bytes()
+}
+
+/// Whether any currently active shader replacement reads the BLAS triangle
+/// positions copy pool (`u254`) or declares `positions` in `.views`.
+pub(crate) fn active_replacements_read_positions() -> bool {
+    let Some(Ok(files)) = FOLDER.get() else {
+        return false;
+    };
+    let use_od = crate::host::shadow_od();
+    let use_op98 = crate::rt::nvapi::op98_qualified_on_selected_host();
+    files.files.keys().copied().any(|key| {
+        files
+            .active_with(key, use_od, use_op98)
+            .is_some_and(|f| reads_positions(f) || f.views.iter().any(|v| v.positions))
+    })
 }
 
 impl Replacements {
@@ -484,10 +656,22 @@ impl Replacements {
         key == SHADOW && guarded && self.files.get(&key).is_some_and(|base| !structured_shadow(&base.bytes))
     }
 
-    /// All lookups (including untranslated programs) and the warm manifest
-    /// must agree. A missing or refused sidecar never falls back to -O3.
+    #[cfg(test)]
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
+        self.active_with(key, use_od, false)
+    }
+
+    /// All lookups (including untranslated programs) and the warm manifest
+    /// must agree. A missing or refused `-Od` sidecar never falls back to `-O3`.
+    fn active_with(&self, key: ReplacementKey, use_od: bool, use_op98: bool) -> Option<&File> {
         let base = self.files.get(&key)?;
+        // rr-raw:begin
+        // The raw reflections run their own form of this program, made from the title's. Asked
+        // here: the folder is read before the settings are.
+        if key == RAW_MATERIAL && crate::rrraw::requested() {
+            return None;
+        }
+        // rr-raw:end
         if base.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
             return None;
         }
@@ -499,6 +683,83 @@ impl Replacements {
             larp_shader::emit::heap_view_slot(),
         ) {
             return None;
+        }
+        if packaged_road(key, &base.bytes) && !road_supported(
+            larp_shader::emit::view_heap_limit(),
+            larp_shader::emit::heap_view_slot(),
+            crate::sampler::upscaler_bias_is_whole(),
+        ) {
+            return None;
+        }
+        if key == LAMP_SHADOWS && smooth_shadows()
+            && let Some(smooth) = self.smooth.get_or_init(|| smooth_form(base))
+        {
+            return Some(smooth);
+        }
+        if use_op98
+            && (reads_positions(base) || base.views.iter().any(|v| v.positions))
+            && let Some(idx) = NVAPI_OP98.iter().position(|&k| k == key)
+        {
+            if let Some(op98) = self.nvidia_op98[idx]
+                .get_or_init(|| {
+                    // They are forms of this release's files. A folder of the
+                    // player's own keeps what is in it.
+                    let bytes = OP98_PROGRAMS.get()?[idx];
+                    let path = base.path.clone();
+                    if !(cfg!(test) || path.parent().is_some_and(bundled_dir)) {
+                        return None;
+                    }
+                    match parse_file(&path, bytes.to_vec(), true) {
+                        Ok((_, mut op98))
+                            if op98.bytes != base.bytes
+                                && !reads_positions(&op98)
+                                && crate::rt::nvapi::dxil_uses_nvapi_extn(&op98.bytes) =>
+                        {
+                            op98.views = base
+                                .views
+                                .iter()
+                                .map(|v| View { positions: false, ..*v })
+                                .collect();
+                            op98.heap = base.heap;
+                            op98.cbvs.clone_from(&base.cbvs);
+                            op98.srvs.clone_from(&base.srvs);
+                            op98.srv_shift_dword = base.srv_shift_dword;
+                            op98.tsrvs.clone_from(&base.tsrvs);
+                            op98.tsrv_shift_dword = base.tsrv_shift_dword;
+                            op98.tuavs.clone_from(&base.tuavs);
+                            op98.interface.clone_from(&base.interface);
+                            if let Err(why) = op98.validate_sidecars(false) {
+                                tracing::warn!(
+                                    file = %path.display(),
+                                    %why,
+                                    "NVAPI op98: sidecar failed validation, falling back to pool-copy replacement"
+                                );
+                                return None;
+                            }
+                            tracing::info!(
+                                file = %path.display(),
+                                "NVAPI op98: using direct RT triangle-position replacement"
+                            );
+                            Some(op98)
+                        }
+                        result => {
+                            let why = result.err().unwrap_or_else(|| {
+                                "missing u127/space99 binding or still binds positions pool".to_owned()
+                            });
+                            tracing::warn!(
+                                file = %path.display(),
+                                %why,
+                                "NVAPI op98: skipping sidecar, falling back to pool-copy replacement"
+                            );
+                            None
+                        }
+                    }
+                })
+                .as_ref()
+            {
+                return Some(op98);
+            }
+            return Some(base);
         }
         if !self.needs_sidecar(key, use_od) {
             return Some(base);
@@ -524,13 +785,18 @@ impl Replacements {
             .as_ref()
     }
 
+    #[cfg(test)]
     fn identity(&self, use_od: bool) -> [u8; 32] {
+        self.identity_with(use_od, false)
+    }
+
+    fn identity_with(&self, use_od: bool, use_op98: bool) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
         // A replacement for another adapter must not change even the file
         // count. A missing required sidecar still needs its refusal marker.
         let mut selected = Vec::with_capacity(self.files.len());
         for &key in self.files.keys() {
-            let file = self.active(key, use_od);
+            let file = self.active_with(key, use_od, use_op98);
             let guarded = self.needs_sidecar(key, use_od);
             if file.is_some() || guarded {
                 selected.push((key, file, guarded));
@@ -684,8 +950,8 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
     if !legacy.is_empty() {
         return Err(format!(
             "Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout. \
-             This v0.9.0+ vodka.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal \
-             shadow striping and broken lighting. Restore vodka.exe and shader-replace/ together \
+             This v0.9.0+ vodka-continued.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal \
+             shadow striping and broken lighting. Restore vodka-continued.exe and shader-replace/ together \
              from the same complete VODKA release. Folder {}. Affected files: {}",
             dir.display(), legacy.join(", ")
         ));
@@ -860,7 +1126,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         tracing::warn!(
             file = %file.path.display(),
             "shader replacement refused: {why}. \
-             Using the translation. Reinstall with VODKA-Setup.exe or extract the full vodka-win64.zip."
+             Using the translation. Reinstall with Vodka-Continued-Setup.exe or extract the full vodka-continued-win64.zip."
         );
         false
     });
@@ -873,7 +1139,12 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         refused,
         "shader replacements: folder read"
     );
-    Ok(Replacements { files, shadow_od: OnceLock::new() })
+    Ok(Replacements {
+        files,
+        shadow_od: OnceLock::new(),
+        nvidia_op98: Default::default(),
+        smooth: OnceLock::new(),
+    })
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -1221,7 +1492,20 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), Strin
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
     };
-    let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    let bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    checked((hash, stage), kind, path, bytes, bundled)
+}
+
+/// [`load_file`] of bytes that are here already, under the name of `path`.
+fn parse_file(path: &Path, bytes: Vec<u8>, bundled: bool) -> Result<(ReplacementKey, File), String> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let (hash, stage, kind) = key(name, ".dxil").ok_or("not a replacement's name")?;
+    checked((hash, stage), kind, path, bytes, bundled)
+}
+
+fn checked(
+    key: ReplacementKey, kind: ShaderKind, path: &Path, mut bytes: Vec<u8>, bundled: bool,
+) -> Result<(ReplacementKey, File), String> {
     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
     if c.size != bytes.len() {
         return Err(format!("{} bytes, its container {}", bytes.len(), c.size));
@@ -1229,7 +1513,7 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), Strin
     let part = c.part(FourCC::DXIL).ok_or("a container without a DXIL part")?;
     let program = DxilProgram::parse(part.data).map_err(|e| format!("its DXIL part does not parse: {e}"))?;
     if program.kind != kind {
-        return Err(format!("a {:?} program, named {stage}", program.kind));
+        return Err(format!("a {:?} program, named {}", program.kind, key.1));
     }
     if c.part(FourCC::RTS0).is_some() {
         return Err("it has a root signature of its own (RTS0); the host's is made from the translation".to_owned());
@@ -1258,7 +1542,7 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), Strin
         tuavs: Vec::new(),
         interface: None,
     };
-    Ok(((hash, stage), file))
+    Ok((key, file))
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -1322,6 +1606,12 @@ fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
         // A typed UAV: a promoted table UAV (`.tuavs`), at its register.
         6 => table(&host.promoted_table_uavs),
         7 => root(&host.root_uavs),
+        8 | 9 => {
+            host.stage == HwStage::Cs
+                && b.space == crate::rt::nvapi::NVAPI_EXTN_SPACE
+                && register == crate::rt::nvapi::NVAPI_EXTN_REGISTER
+                && crate::rt::nvapi::op98_qualified_on_selected_host()
+        }
         1 => b.space == SAMPLER_SPACE && (register as usize) < host.static_samplers.len(),
         _ => false,
     }
@@ -1423,7 +1713,18 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    let file = file(hash, stage)?;
+    apply_file(file(hash, stage)?, hash, stage, host)
+}
+
+/// [`apply`] with the replacement's form that leaves the screen effects `strips` out itself
+/// ([`stripped_forms`]), if the folder has one: `host` is the translation without them.
+pub fn apply_stripped(
+    hash: &str, stage: &str, strips: larp_shader::emit::Strips, host: &mut HostShader,
+) -> Option<&'static Path> {
+    apply_file(stripped_file(hash, stage, strips)?, hash, stage, host)
+}
+
+fn apply_file(file: &'static File, hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -1593,6 +1894,83 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
 /// Whether the folder has a usable replacement for program `hash` of `stage`.
 pub fn has(hash: &str, stage: &str) -> bool {
     file(hash, stage).is_some()
+}
+
+/// Whether the folder has a form of the replacement for program `hash` of `stage` that leaves
+/// the screen effects `strips` out itself ([`stripped_forms`]).
+pub fn has_stripped(hash: &str, stage: &str, strips: larp_shader::emit::Strips) -> bool {
+    stripped_file(hash, stage, strips).is_some()
+}
+
+/// The folder name of the screen effects `strips` leaves out of a program
+/// (`shader_cache::postfx_strips`): their names joined by `+`, in this order.
+pub fn strips_name(strips: larp_shader::emit::Strips) -> String {
+    [("vignette", strips.vignette), ("gradient", strips.gradient), ("dof", strips.dof), ("heat_haze", strips.heat_haze)]
+        .into_iter()
+        .filter_map(|(name, left_out)| left_out.then_some(name))
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// Forms of replacements that leave screen effects out themselves:
+/// `stripped\<effects>\<hash>.<stage>.dxil` in the replacements' folder, `<effects>` as
+/// [`strips_name`] gives it. A translation that leaves an effect out is used in place of the
+/// program's replacement, which has the effect (`pipeline::replace`), so whatever else the
+/// replacement changes is lost with the effect. A form with the effect taken out of the
+/// replacement's own code stands in for that translation. Only for a replacement the folder
+/// has and that declares nothing beside its container (no views, promoted bindings or
+/// interface), so the form binds what the replacement binds.
+static STRIPPED: OnceLock<HashMap<(ReplacementKey, String), File>> = OnceLock::new();
+
+/// The forms, read at the first lookup after the folder ([`open`]); none before it is read.
+fn stripped_forms() -> Option<&'static HashMap<(ReplacementKey, String), File>> {
+    let folder = FOLDER.get()?.as_ref().ok()?;
+    Some(STRIPPED.get_or_init(|| {
+        let mut forms = HashMap::new();
+        let Ok(dir) = self::folder() else { return forms };
+        let Ok(sets) = std::fs::read_dir(dir.join("stripped")) else { return forms };
+        for set in sets.flatten() {
+            let Some(effects) = set.file_name().to_str().map(str::to_owned) else { continue };
+            let Ok(entries) = std::fs::read_dir(set.path()) else { continue };
+            let mut paths: Vec<PathBuf> =
+                entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "dxil")).collect();
+            paths.sort();
+            for path in paths {
+                let form = load_file(&path, false).and_then(|(key, form)| {
+                    let base = folder.files.get(&key).ok_or("the folder has no usable replacement of that name")?;
+                    let plain = base.views.is_empty()
+                        && !base.heap
+                        && base.cbvs.is_empty()
+                        && base.srvs.is_empty()
+                        && base.tsrvs.is_empty()
+                        && base.tuavs.is_empty()
+                        && base.interface.is_none();
+                    if !plain {
+                        return Err("its replacement declares views, promoted bindings or an interface".to_owned());
+                    }
+                    Ok((key, form))
+                });
+                match form {
+                    Ok((key, form)) => {
+                        tracing::info!(file = %path.display(), effects, "shader replacements: a form without screen effects");
+                        forms.insert((key, effects.clone()), form);
+                    }
+                    Err(why) => {
+                        REFUSED.fetch_add(1, Relaxed);
+                        tracing::warn!(file = %path.display(), "shader replacement form refused: {why}");
+                    }
+                }
+            }
+        }
+        forms
+    }))
+}
+
+/// The form of the usable replacement for program `hash` of `stage` without the effects `strips`.
+fn stripped_file(hash: &str, stage: &str, strips: larp_shader::emit::Strips) -> Option<&'static File> {
+    file(hash, stage)?;
+    let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
+    stripped_forms()?.get(&((ReplacementHash::parse(hash)?, stage), strips_name(strips)))
 }
 
 /// Program `hash` of `stage` does not translate: said if the folder has a
@@ -1783,9 +2161,203 @@ mod tests {
         }
     }
 
+    #[test]
+    fn smooth_lamp_shadows_stand_for_the_bundled_filter_only() {
+        // The compiled file belongs to this source. Compile it again after a change (shaders/smooth/README.md).
+        let source = include_str!("../../../shaders/smooth/b1eb5db361c10621.compute.hlsl").replace("\r\n", "\n");
+        // VODKA Continued, 2026-12-28. The Native packed-atlas branch leaves Normal's DXIL unchanged.
+        // Vodka_AMD: the source is the form with the 3x3 cell cache plus that branch, the DXIL the cache form's.
+        assert_eq!(source.len(), 18552);
+        assert_eq!(super::SMOOTH_LAMP_SHADOWS.len(), 8196);
+
+        let bundled = |digest: [u8; 16]| {
+            let mut file = test_file(0);
+            file.path = "b1eb5db361c10621.compute.dxil".into();
+            file.bytes = vec![0; 32];
+            file.bytes[4..20].copy_from_slice(&digest);
+            file
+        };
+        let smooth = super::smooth_form(&bundled(super::LAMP_SHADOWS_DIGEST)).expect("the built-in form is usable");
+        assert!(!smooth.digest_set && smooth.bytes == super::SMOOTH_LAMP_SHADOWS);
+        assert!(smooth.views.is_empty() && smooth.interface.is_none());
+        assert!(super::smooth_form(&bundled([7; 16])).is_none(), "a player's own file stays");
+        assert_eq!(super::LAMP_SHADOWS, super::key("b1eb5db361c10621.compute.dxil", ".dxil").map(|k| (k.0, k.1)).unwrap());
+    }
+
+    #[test]
+    fn packaged_road_needs_the_portable_heap_layout_and_the_whole_bias() {
+        assert!(super::road_supported(999_999, 606_783, true));
+        for (null, heap_view, whole) in [
+            (999_999, 606_783, false),
+            (2_097_151, 1_703_935, true),
+            (999_999, 606_782, true),
+            // Half published, and not told at all.
+            (999_999, 1, true),
+            (0, 1, true),
+        ] {
+            assert!(!super::road_supported(null, heap_view, whole));
+        }
+        for (key, digest) in super::ROADS {
+            let mut bytes = vec![0; 32];
+            assert!(!super::packaged_road(*key, &bytes[..8]));
+            assert!(!super::packaged_road(*key, &bytes));
+            bytes[4..20].copy_from_slice(digest);
+            assert!(super::packaged_road(*key, &bytes));
+            assert!(!super::packaged_road((key.0, "compute"), &bytes));
+        }
+    }
+
+    /// The selection and the warm manifest agree in each configuration, and a
+    /// file of the player's own is always used. The layout and the sampler
+    /// options are the process's: each case in a child of its own.
+    #[test]
+    fn packaged_road_selection_and_identity_follow_the_host() {
+        const CHILD: &str = "LARP_TEST_PACKAGED_ROAD";
+        // The null slot, texture_sharpness, manual_mip_bias, LARP_MIP_BIAS, used.
+        let cases = [
+            (999_999, 0, None, None, true),
+            (2_097_151, 0, None, None, false),
+            (999_999, 1, None, None, false),
+            (999_999, 2, None, None, false),
+            (999_999, 0, Some(0.0), Some("auto"), true),
+            (999_999, 0, Some(-0.5), None, false),
+            (999_999, 0, None, Some("-0.5"), false),
+        ];
+        let Ok(case) = std::env::var(CHILD) else {
+            for (n, case) in cases.iter().enumerate() {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"]);
+                child.env(CHILD, n.to_string()).env_remove(crate::mip_bias::SWITCH);
+                if let Some(value) = case.3 {
+                    child.env(crate::mip_bias::SWITCH, value);
+                }
+                let output = child.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{case:?}: {stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        let (null, sharpness, manual, _, used) = cases[case.parse::<usize>().unwrap()];
+        crate::descriptor::translate_as_host(null);
+        crate::sampler::ask_texture_sharpness(sharpness);
+        crate::sampler::ask_manual_mip_bias(manual);
+        for (key, digest) in super::ROADS {
+            let folder = |packaged: Option<bool>| {
+                let mut files = std::collections::HashMap::from([((ReplacementHash(42), "pixel"), test_file(4))]);
+                if let Some(packaged) = packaged {
+                    let mut file = test_file(0);
+                    file.bytes = vec![7; 32];
+                    if packaged {
+                        file.bytes[4..20].copy_from_slice(digest);
+                    }
+                    files.insert(*key, file);
+                }
+                Replacements {
+                    files,
+                    shadow_od: OnceLock::new(),
+                    nvidia_op98: Default::default(),
+                    smooth: OnceLock::new(),
+                }
+            };
+            let without = folder(None).identity(false);
+            assert_eq!(folder(Some(true)).active(*key, false).is_some(), used);
+            assert_eq!(folder(Some(true)).identity(false) != without, used);
+            assert!(folder(Some(false)).active(*key, false).is_some());
+            assert_ne!(folder(Some(false)).identity(false), without);
+        }
+    }
+
+    /// `larp translate` without a device or a layout: looking a replacement up
+    /// opens no device and tells the translator nothing, whatever the folder
+    /// holds. The folder, the layout and the device are the process's: each
+    /// case in a child of its own.
+    #[test]
+    fn replacement_lookup_asks_no_device_and_changes_no_limit() {
+        const CHILD: &str = "LARP_TEST_REPLACEMENT_LOOKUP";
+        // The file for the road program (none, ours, the player's own), the layout told, used.
+        let cases = [
+            (None, None, false),
+            (Some(true), None, false),
+            (Some(false), None, true),
+            (Some(true), Some(999_999), true),
+            (Some(true), Some(2_097_151), false),
+        ];
+        let Ok(case) = std::env::var(CHILD) else {
+            for (n, case) in cases.iter().enumerate() {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, n.to_string())
+                    .env_remove(crate::mip_bias::SWITCH)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{case:?}: {stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        let (packaged, layout, used) = cases[case.parse::<usize>().unwrap()];
+        crate::sampler::ask_texture_sharpness(0);
+        if let Some(null) = layout {
+            crate::descriptor::translate_as_host(null);
+        }
+        let (key, digest) = super::ROADS[0];
+        let mut files = std::collections::HashMap::new();
+        if let Some(packaged) = packaged {
+            let mut file = test_file(0);
+            file.bytes = vec![7; 32];
+            if packaged {
+                file.bytes[4..20].copy_from_slice(&digest);
+            }
+            files.insert(key, file);
+        }
+        assert!(super::FOLDER.set(Ok(Replacements {
+            files,
+            shadow_od: OnceLock::new(),
+            nvidia_op98: Default::default(),
+            smooth: OnceLock::new(),
+        })).is_ok());
+        let told = || {
+            use larp_shader::emit;
+            (emit::view_heap_limit(), emit::view_title_limit(), emit::settings_generation())
+        };
+        let before = told();
+        assert_eq!((before.0, before.1 != 0), (layout.unwrap_or(0), layout.is_some()));
+        let hash = key.0.to_string();
+        assert_eq!(super::has(&hash, key.1), used);
+        let mut host = larp_shader::emit::host::stub_ps();
+        super::apply(&hash, key.1, &mut host);
+        super::untranslated(&hash, key.1);
+        super::identity();
+        assert_eq!(told(), before);
+        assert!(!crate::host::hardware_host_attempted());
+        assert!(!crate::vendor::selected());
+    }
+
+    /// The game's first lookup of any program waits for the probe, before the
+    /// bindings are chosen: with it after, a thread could see one limit of the
+    /// two, choose the translation's bindings and get the replacement's code.
+    #[test]
+    fn the_game_settles_the_view_heap_before_the_first_lookup() {
+        let source = include_str!("pipeline.rs");
+        let body = source.split_once("fn translated_slow(").unwrap().1.split_once("\n    }").unwrap().0;
+        let at = |call: &str| body.find(call).unwrap_or_else(|| panic!("missing {call}"));
+        let probe = at("crate::descriptor::host::probe_view_limit();");
+        for lookup in ["replacement_abi(", "untranslated(", "replace("] {
+            assert!(probe < at(lookup), "{lookup}");
+        }
+    }
+
     fn packaged_dir() -> std::path::PathBuf {
         std::env::var_os("LARP_SHADER_REPLACE").map(std::path::PathBuf::from).unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/vodka-win64/shader-replace")
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/vodka-continued-win64/shader-replace")
         })
     }
 
@@ -1806,7 +2378,7 @@ mod tests {
         for bundled in [true, false] {
             let error = super::read(&dir, bundled).err().expect("legacy pack accepted");
             assert!(error.contains(&dir.display().to_string()));
-            assert!(error.contains("8-bit") && error.contains("9-bit") && error.contains("vodka.exe"));
+            assert!(error.contains("8-bit") && error.contains("9-bit") && error.contains("vodka-continued.exe"));
             assert!(error.contains("b8f3f7979d6bbc50.compute.dxil"));
             assert!(error.contains(super::SHADOW_OD_PATH));
             assert_eq!(error.matches(".compute.dxil").count(), 17, "{error}");
@@ -2003,6 +2575,24 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_without_ray_tracing_programs_gives_way_to_the_one_beside_the_program() {
+        let Some(own) = std::env::var_os("VODKA_SHADER_REPLACE_DIR").map(std::path::PathBuf::from) else { return };
+        let dir = std::env::temp_dir().join(format!("larp-sources-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Sources and declarations, as in a checkout: nothing usable.
+        std::fs::write(dir.join("6d7fe7745ab9c6d8.compute.hlsl"), "").unwrap();
+        std::fs::write(dir.join("6d7fe7745ab9c6d8.compute.views"), "0 1 8\n").unwrap();
+        assert!(super::usable(&dir, false, Some(&own)).unwrap().traces());
+        assert!(super::usable(&dir.join("deleted"), false, Some(&own)).unwrap().traces());
+        // Nothing better is there: as before.
+        assert!(!super::usable(&dir, false, None).unwrap().traces());
+        assert!(super::usable(&dir.join("deleted"), false, None).is_err());
+        // A complete folder of the player's own stays.
+        assert!(super::usable(&own, false, Some(&dir)).unwrap().traces());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn bundled_sidecars_must_match_in_both_directions() {
         let mut file = test_file(1);
         file.cbvs.push((128, 0, 0));
@@ -2028,6 +2618,8 @@ mod tests {
         let folder = |base, od: Option<u8>| Replacements {
             files: [(SHADOW, file(base)), (pixel, file(3)), (other, file(4))].into(),
             shadow_od: od.map_or_else(OnceLock::new, |byte| OnceLock::from(Some(file(byte)))),
+            nvidia_op98: Default::default(),
+            smooth: OnceLock::new(),
         };
         let mut portable = folder(1, None);
         let without_face = portable.identity(false);
@@ -2066,6 +2658,63 @@ mod tests {
         assert_ne!(missing.identity(true), missing.identity(false));
         assert_eq!(ready.identity(true), folder(5, Some(2)).identity(true));
         assert_ne!(ready.identity(true), folder(1, Some(5)).identity(true));
+    }
+
+    #[test]
+    fn material_masks_are_left_out_only_where_raw_reflections_are_asked_for() {
+        const CASE: &str = "LARP_TEST_RAW_MATERIAL";
+        let Ok(case) = std::env::var(CASE) else {
+            // The switch, Ray Reconstruction, and whether the run has raw reflections.
+            for case in ["0 1 0", "1 0 0", "1 1 1", "1 1 ends 1"] {
+                let mut word = case.split(' ');
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CASE, case)
+                    .env("LARP_RR_RAW", word.next().unwrap())
+                    .env("LARP_RR", word.next().unwrap())
+                    .env_remove("LARP_UPSCALER")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success() && stdout.contains("1 passed;"), "{case}: {stdout}");
+            }
+            return;
+        };
+        let raw = case.ends_with('1');
+        let other = (ReplacementHash(42), "compute");
+        let with = Replacements {
+            files: [(super::RAW_MATERIAL, test_file(7)), (other, test_file(4))].into(),
+            shadow_od: OnceLock::new(),
+            nvidia_op98: Default::default(),
+            smooth: OnceLock::new(),
+        };
+        let without = Replacements {
+            files: [(other, test_file(4))].into(),
+            shadow_od: OnceLock::new(),
+            nvidia_op98: Default::default(),
+            smooth: OnceLock::new(),
+        };
+        assert_eq!(crate::rrraw::requested(), raw);
+        assert_eq!(with.active(super::RAW_MATERIAL, false).is_none(), raw);
+        assert_eq!(with.active(other, false).unwrap().bytes, [4]);
+        assert_eq!(with.identity(false) == without.identity(false), raw);
+        // One that was armed keeps its programs, and their keys, when raw reflections end in it:
+        // the title's own pipelines then run, made without the replacement from the start.
+        if raw && case.contains("ends") {
+            use crate::rrraw::{ArmReport, TitleMode, arm, armed, frame_reset};
+            assert!(arm(ArmReport { sites: ArmReport::ALL_SITES, hooks: 0, title: TitleMode::Beer, reason: "ok" }));
+            let before = with.identity(false);
+            crate::rrraw::state::stand_down("a test");
+            assert!(armed() && with.active(super::RAW_MATERIAL, false).is_none());
+            assert!(crate::rrraw::state::frame_begins(true) && frame_reset() && !armed());
+            assert!(crate::rrraw::requested() && with.active(super::RAW_MATERIAL, false).is_none());
+            assert_eq!(with.identity(false), before);
+            return;
+        }
+        // A run that could not be armed uses it again, and its key says so.
+        crate::rrraw::decline();
+        assert_eq!(with.active(super::RAW_MATERIAL, false).unwrap().bytes, [7]);
+        assert_ne!(with.identity(false), without.identity(false));
     }
 
     #[test]
@@ -2188,6 +2837,8 @@ mod tests {
         let folder = Replacements {
             files: std::collections::HashMap::from([(promoted_key, promoted_file), (plain_key, plain_file)]),
             shadow_od: OnceLock::new(),
+            nvidia_op98: Default::default(),
+            smooth: OnceLock::new(),
         };
         // With promotions disabled on this thread, the promoted replacement is cleanly
         // bypassed (`None`, zero refusals) while non-promoted replacements stay active.
@@ -2214,5 +2865,39 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{hash}.tuavs: {e}"));
             assert!(!cbvs.is_empty() && !srvs.is_empty() && !tsrvs.is_empty() && !tuavs.is_empty());
         }
+    }
+
+    #[test]
+    fn nvapi_op98_sidecar_selection_omits_positions_and_falls_back_when_missing() {
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let (dir, op98) = (target.join("shader-replace"), target.join("nvidia-op98"));
+        if !op98.is_dir() {
+            return;
+        }
+        super::set_op98(super::NVAPI_OP98.map(|(hash, stage)| {
+            &*std::fs::read(op98.join(format!("{hash}.{stage}.dxil"))).unwrap().leak()
+        }));
+        let pack = super::read(&dir, true).expect("read compiled shader-replace");
+        for &key in &super::NVAPI_OP98 {
+            let base = pack.active_with(key, false, false).expect("base replacement");
+            assert!(super::reads_positions(base));
+            assert!(base.views.iter().any(|v| v.positions));
+
+            let op98 = pack.active_with(key, false, true).expect("nvidia-op98 sidecar");
+            assert!(!super::reads_positions(op98));
+            assert!(op98.views.iter().all(|v| !v.positions));
+            assert_eq!(op98.views.len(), base.views.len());
+            assert!(crate::rt::nvapi::dxil_uses_nvapi_extn(&op98.bytes));
+            assert_ne!(op98.bytes, base.bytes);
+        }
+        let any_positions_with_op98 = pack.files.keys().copied().any(|k| {
+            pack.active_with(k, false, true)
+                .is_some_and(|f| super::reads_positions(f) || f.views.iter().any(|v| v.positions))
+        });
+        assert!(
+            !any_positions_with_op98,
+            "with nvidia-op98 active, zero active replacements should read the positions pool"
+        );
+        assert_ne!(pack.identity_with(false, false), pack.identity_with(false, true));
     }
 }

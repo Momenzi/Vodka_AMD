@@ -14,7 +14,9 @@
 use std::cell::RefCell;
 use std::sync::Mutex;
 
+use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::detour::{DetourError, call_site};
 
@@ -129,7 +131,11 @@ pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), 
         }
         std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, STUB);
         let mut was = 0u32;
-        VirtualProtect(stub as *const _, STUB, PAGE_EXECUTE_READ, &mut was);
+        if VirtualProtect(stub as *const _, STUB, PAGE_EXECUTE_READ, &mut was) == 0
+            || FlushInstructionCache(GetCurrentProcess(), stub as *const _, STUB) == 0
+        {
+            return Err(DetourError::Finish(target));
+        }
         call_site(target, old, stub)
     }
 }

@@ -260,12 +260,27 @@ impl<H> ReuseHeap<H> {
         self.free.iter().find_map(|(&at, &len)| (len >= bytes).then_some(at))
     }
 
+    // Called only when no heap has an ordinary fit. A returned range can
+    // reach into the unused tail if it ends at the high-water mark.
+    fn across_tail(heaps: &mut [Self], bytes: u64) -> Option<(&mut Self, u64)> {
+        heaps.iter_mut().filter_map(|h| {
+            if h.free_bytes < bytes || h.zeroed_hwm == h.size {
+                return None;
+            }
+            let (&at, &len) = h.free.last_key_value()?;
+            (at + len == h.zeroed_hwm && h.size - at >= bytes).then_some((h, at))
+        }).min_by_key(|(h, _)| h.free_bytes)
+    }
+
     fn take(&mut self, offset: u64, bytes: u64) -> bool {
         let needs_zero = offset < self.zeroed_hwm;
         if needs_zero {
             let len = self.free.remove(&offset).unwrap();
             if len > bytes {
                 self.free.insert(offset + bytes, len - bytes);
+            } else if len < bytes {
+                debug_assert_eq!(offset + len, self.zeroed_hwm);
+                self.zeroed_hwm = offset + bytes;
             }
         } else {
             self.zeroed_hwm += bytes;
@@ -351,10 +366,19 @@ impl<H: Clone> ReuseSlabs<H> {
         let place = |heaps: &mut Vec<ReuseHeap<H>>| {
             // Minimum free space among fitting heaps, without sorting or
             // making a temporary vector on every allocation.
-            let (h, offset) = heaps.iter_mut()
+            let fit = heaps.iter_mut()
                 .filter(|h| h.free_bytes >= bytes)
                 .filter_map(|h| h.candidate(bytes, can_zero).map(|at| (h, at)))
-                .min_by_key(|(h, _)| h.free_bytes)?;
+                .min_by_key(|(h, _)| h.free_bytes);
+            // Only cross into the fresh tail if no ordinary fit exists.
+            // The entire placed resource then needs a clear before use.
+            let (h, offset) = if let Some(hit) = fit {
+                hit
+            } else if can_zero {
+                ReuseHeap::across_tail(heaps, bytes)?
+            } else {
+                return None;
+            };
             let needs_zero = h.take(offset, bytes);
             counts.live.fetch_add(bytes, Relaxed);
             Some(Slot { slabs: self, pool, heap: h.heap.clone(), heap_id: h.id, offset, bytes, needs_zero })
@@ -788,6 +812,55 @@ mod tests {
         assert_eq!(*pending.lock().unwrap(), [(0, ALIGN)]);
         let split = slot(slabs, PoolKind::Owned, ALIGN);
         assert_eq!((split.heap_id, split.offset, split.needs_zero), (id, ALIGN, true));
+    }
+
+    #[test]
+    fn returned_range_can_extend_into_fresh_tail_only_with_a_clear() {
+        let slabs = reusable(|| false);
+        let pool = PoolKind::Owned;
+        let first = slot(slabs, pool, ALIGN);
+        let pin = slot(slabs, pool, ALIGN);
+        let end = slot(slabs, pool, ALIGN);
+        let take = |can_zero| slabs.allocate(pool, 2 * ALIGN, 4 * ALIGN, can_zero, |_| false, |_| unreachable!());
+        drop(first);
+        assert!(take(true).is_none(), "a live slot separates the hole from the tail");
+        drop(end);
+        assert!(take(false).is_none());
+        let joined = take(true).unwrap();
+        assert_eq!((joined.heap_id, joined.offset, joined.needs_zero), (pin.heap_id, 2 * ALIGN, true));
+        assert_eq!(slabs.counts.live.load(Relaxed), 3 * ALIGN);
+        let front = slot(slabs, pool, ALIGN);
+        assert_eq!((front.offset, front.needs_zero), (0, true));
+        assert_eq!(slabs.counts.kept.load(Relaxed), 4 * ALIGN);
+        drop((front, pin, joined));
+        let all = slot(slabs, pool, 4 * ALIGN);
+        assert_eq!((all.offset, all.needs_zero), (0, true));
+    }
+
+    #[test]
+    fn mixed_placement_leaves_the_remaining_tail_fresh() {
+        let slabs = reusable(|| false);
+        let pool = PoolKind::Owned;
+        let old = slot(slabs, pool, 2 * ALIGN);
+        let id = old.heap_id;
+        drop(old);
+        let joined = slot(slabs, pool, 3 * ALIGN);
+        assert_eq!((joined.heap_id, joined.offset, joined.needs_zero), (id, 0, true));
+        let tail = slabs.allocate(pool, ALIGN, 4 * ALIGN, false, |_| false, |_| unreachable!()).unwrap();
+        assert_eq!((tail.heap_id, tail.offset, tail.needs_zero), (id, 3 * ALIGN, false));
+    }
+
+    #[test]
+    fn fresh_fit_on_another_heap_precedes_a_mixed_placement() {
+        let slabs = reusable(|| false);
+        let pool = PoolKind::Uploaded;
+        let pin = slot(slabs, pool, 2 * ALIGN);
+        let end = slot(slabs, pool, ALIGN);
+        let other = slot(slabs, pool, 2 * ALIGN);
+        assert_ne!(pin.heap_id, other.heap_id);
+        drop(end);
+        let next = slot(slabs, pool, 2 * ALIGN);
+        assert_eq!((next.heap_id, next.needs_zero), (other.heap_id, false));
     }
 
     #[test]

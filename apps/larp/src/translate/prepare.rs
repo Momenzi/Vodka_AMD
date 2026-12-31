@@ -714,12 +714,39 @@ fn preparation_device<H>(
     open_host(pipelines, make_device)
 }
 
+/// The files of a complete game folder that hold shaders: the executable, the
+/// shader archive and the libraries beside them. The other archives, about
+/// 44 GB up to the size limit, hold none: all 25,985 containers of 1.0.2.1 are
+/// in these. Any other folder or file is read as asked.
+fn shader_files(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut inputs = Vec::new();
+    for path in paths {
+        let main = ["game_scarlett_master.exe", "shaders.rpf"].map(|name| path.join(name));
+        let Some(files) = main.iter().all(|p| p.is_file()).then(|| std::fs::read_dir(&path).ok()).flatten() else {
+            inputs.push(path);
+            continue;
+        };
+        inputs.extend(main);
+        let mut libraries: Vec<_> = files
+            .flatten()
+            .map(|file| file.path())
+            .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")))
+            .collect();
+        libraries.sort();
+        inputs.extend(libraries);
+    }
+    inputs
+}
+
 pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usize>) -> Result<()> {
     let failures_before = larp_gpu::shader_cache::store_failures();
     let pipelines = mode != PrepareMode::Fast;
     let paths = crate::default_paths(paths)?;
     let cfg = larp_core::Config::load()?;
     let settings = settings_path(&cfg, &paths);
+    let paths = shader_files(paths);
+    // As for a run: Windows may otherwise slow a preparation in the background.
+    larp_hle::runtime::disable_ecoqos();
     let evidence = if mode == PrepareMode::Full {
         crate::evidence::begin(&settings, true)?
     } else {
@@ -774,7 +801,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     println!("containers   scanning for shaders");
     let _ = std::io::stdout().flush();
 
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let logical = larp_core::processors().map_or(4, |n| n.get());
     // This pool starts before discovery, so unlike a batch it cannot cap
     // an excessive --jobs value by the number of containers in advance.
     let amd = emit::host_is_amd();
@@ -991,6 +1018,48 @@ fn check_cache_writes(failures: u64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_complete_game_folder_is_read_by_its_shader_files_only() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("shader-files-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let file = |name: &str| {
+            std::fs::write(dir.join(name), name).unwrap();
+            dir.join(name)
+        };
+        let exe = file("game_scarlett_master.exe");
+        let (b, a) = (file("b.DLL"), file("a.dll"));
+        file("levels.rpf");
+        file("data/deep.dll");
+        // Not complete yet: read whole, as any folder.
+        assert_eq!(shader_files(vec![dir.clone()]), [dir.clone()]);
+        let archive = file("shaders.rpf");
+        let other = dir.join("levels.rpf");
+        assert_eq!(shader_files(vec![dir.clone(), other.clone()]), [exe, archive, a, b, other]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Set `VODKA_TEST_GAME` to the game folder. Reads about 44 GB.
+    #[test]
+    #[ignore = "requires the game folder"]
+    fn the_shader_files_hold_every_container_of_the_game_folder() {
+        let root = PathBuf::from(std::env::var_os("VODKA_TEST_GAME").unwrap());
+        let containers = |paths: &[PathBuf]| {
+            let start = Instant::now();
+            let mut found = std::collections::BTreeSet::new();
+            let keep = |_, hash: blake3::Hash, _: &mut dyn FnMut()| {
+                found.insert(*hash.as_bytes());
+                Ok(())
+            };
+            scan(paths, None, keep, |_, _| {}).unwrap();
+            println!("{} containers in {:?}", found.len(), start.elapsed());
+            found
+        };
+        let files = shader_files(vec![root.clone()]);
+        assert!(files.len() > 2, "not a complete game folder");
+        assert_eq!(containers(&files), containers(&[root]));
+    }
 
     const GPU: AdapterIdentity = AdapterIdentity {
         vendor: 1,

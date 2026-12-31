@@ -1,5 +1,5 @@
 //! Native mods: every `.dll` and `.asi` in the `mods` folder beside
-//! `vodka.exe` (and in `LARP_MODS_DIR`, when set) is loaded before the title
+//! `vodka-continued.exe` (and in `LARP_MODS_DIR`, when set) is loaded before the title
 //! starts. Ported from LarpCity's `apps/larp/src/mods.rs` (the `mods\`
 //! loader; its MFG Unlocker, `winmm.dll` and host-name parts are not part of
 //! this port). `LARP_NO_MODS=1` turns it off, and `LARP_MODS_DIR_ONLY=1`
@@ -16,6 +16,14 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+/// Set by the launcher's Play online button, the only start that loads FasterMP.
+const PLAY_ONLINE: &str = "VODKA_PLAY_ONLINE";
+
+/// Whether `path` is FasterMP, a multiplayer mod.
+fn is_fastermp(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| ["sixm.dll", "sixm_host.dll"].iter().any(|own| name.eq_ignore_ascii_case(own)))
+}
 
 /// Plugin hosts that load the `.asi` files beside them themselves.
 const ASI_HOSTS: &[&str] = &["vicehook.dll"];
@@ -181,7 +189,8 @@ fn resolution_path(requested: Option<(u32, u32)>, toggled: bool) -> ResolutionPa
 }
 
 /// Start only the patches needed by the selected output. Hosted sizes leave
-/// heap, page pool and back-buffer sizing to the runtime.
+/// heap, page pool and back-buffer sizing to the runtime. An automatic size is
+/// that of the display the game opens on (`run::remember_window` before this).
 pub fn start_ultrawide(game_dir: Option<&Path>) {
     let toggled = std::env::var("LARP_ULTRAWIDE").is_ok_and(|v| v.trim() == "1");
     let custom = match resolution_path(requested_resolution(), toggled) {
@@ -192,7 +201,9 @@ pub fn start_ultrawide(game_dir: Option<&Path>) {
     let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("ultrawide"))) else {
         return;
     };
-    let started = larp_ultrawide::start_at(dir, game_dir.map(Path::to_path_buf), custom);
+    let started = larp_ultrawide::start_at(dir, game_dir.map(Path::to_path_buf), custom, || {
+        larp_gpu::windowplace::target().map(|t| t.size)
+    });
     if started.patching
         && let Some(output) = started.res
     {
@@ -227,6 +238,7 @@ pub fn load_mods() {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
         return;
     }
+    let online = std::env::var(PLAY_ONLINE).is_ok_and(|v| v == "1");
     let folders: Vec<Vec<PathBuf>> = mod_dirs()
         .iter()
         .filter_map(|dir| std::fs::read_dir(dir).ok())
@@ -235,6 +247,7 @@ pub fn load_mods() {
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
+                .filter(|p| online || !is_fastermp(p))
                 .collect()
         })
         .collect();
@@ -260,8 +273,14 @@ pub fn load_mods() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModEvent, load_folders, mod_dirs_from};
-    use std::path::PathBuf;
+    use super::{ModEvent, is_fastermp, load_folders, mod_dirs_from};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn fastermp_is_known_by_its_two_files() {
+        assert!(["mods/Sixm.dll", "sixm_host.DLL"].iter().all(|p| is_fastermp(Path::new(p))));
+        assert!(!["mods/sixm.dll.txt", "sixm/menu.dll", "sixm2.dll"].iter().any(|p| is_fastermp(Path::new(p))));
+    }
 
     #[test]
     fn explicit_resolution_takes_precedence_over_ultrawide_options() {

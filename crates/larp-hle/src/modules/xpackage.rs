@@ -4,14 +4,13 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
-use std::path::Path;
 use std::sync::OnceLock;
 
 use super::xasync::{self, AsyncBlock};
 use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, put_string, text, token,
 };
-use crate::runtime;
+use super::{package_folder, package_language, service_title, storage};
 
 pub const PROVIDER: Guid = Guid::new(
     0xaf40_6016,
@@ -39,7 +38,7 @@ pub const NO_PACKAGE: HRESULT = 0x8924_5208_u32 as i32;
 /// Our installation's identifier: the title id in hex (titles keep it in 33
 /// bytes and hand it back to us).
 pub fn identifier() -> String {
-    format!("{:08X}", runtime::title().id)
+    format!("{:08X}", service_title().id)
 }
 
 fn is_ours(id: *const c_char) -> bool {
@@ -48,33 +47,17 @@ fn is_ours(id: *const c_char) -> bool {
 
 /// Bytes in the package folder, counted once.
 fn package_bytes() -> u64 {
-    fn size(dir: &Path) -> u64 {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return 0;
-        };
-        entries
-            .flatten()
-            .map(|e| match e.metadata() {
-                Ok(m) if m.is_dir() => size(&e.path()),
-                Ok(m) => m.len(),
-                Err(_) => 0,
-            })
-            .sum()
-    }
     static BYTES: OnceLock<u64> = OnceLock::new();
-    *BYTES.get_or_init(|| {
-        let exe = runtime::main_image().and_then(runtime::image_path);
-        exe.as_deref().and_then(Path::parent).map_or(0, size)
-    })
+    *BYTES.get_or_init(|| package_folder().as_deref().map_or(0, storage::used_bytes))
 }
 
 type This = *const Object;
 
-extern "system" fn current_identifier(_: This, size: usize, buffer: *mut u8) -> HRESULT {
+pub(crate) extern "system" fn current_identifier(_: This, size: usize, buffer: *mut u8) -> HRESULT {
     put_string(&identifier(), size, buffer, std::ptr::null_mut())
 }
 
-extern "system" fn is_packaged(_: This) -> bool {
+pub(crate) extern "system" fn is_packaged(_: This) -> bool {
     true
 }
 
@@ -85,7 +68,7 @@ fn monitor() -> *const c_void {
     (&raw const MONITOR).cast()
 }
 
-extern "system" fn create_monitor(
+pub(crate) extern "system" fn create_monitor(
     _: This,
     id: *const c_char,
     _selector_count: u32,
@@ -111,7 +94,7 @@ pub struct Progress {
     pub completed: bool,
 }
 
-extern "system" fn progress(_: This, _: *const c_void, out: *mut Progress) {
+pub(crate) extern "system" fn progress(_: This, _: *const c_void, out: *mut Progress) {
     let bytes = package_bytes();
     put(
         out,
@@ -126,7 +109,7 @@ extern "system" fn progress(_: This, _: *const c_void, out: *mut Progress) {
 }
 
 /// The installation is complete, so progress never changes.
-extern "system" fn register_progress(
+pub(crate) extern "system" fn register_progress(
     _: This,
     _monitor: *const c_void,
     _context: *mut c_void,
@@ -141,7 +124,7 @@ extern "system" fn register_progress(
 // package's layout does not have (the console answers those with an
 // invalid-selector error); the title asks only about its own
 // chunks, which a full install has.
-extern "system" fn find_availability(
+pub(crate) extern "system" fn find_availability(
     _: This,
     id: *const c_char,
     _selector_count: u32,
@@ -176,7 +159,7 @@ extern "system" fn install_chunks_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let result = if is_ours(id) {
-        Ok(xasync::bytes(monitor()))
+        Ok((monitor() as usize).to_ne_bytes().to_vec())
     } else {
         Err(NO_PACKAGE)
     };
@@ -224,7 +207,7 @@ extern "system" fn uninstall_chunks(
 /// Mount handles only come from mounting another package, and there is
 /// none.
 extern "system" fn mount_path(_: This, _: *const c_void, _: usize, _: *mut u8) -> HRESULT {
-    xasync::E_INVALIDARG
+    super::xgameruntime::E_INVALIDARG
 }
 extern "system" fn close_mount(_: This, _: *const c_void) {}
 
@@ -257,7 +240,7 @@ extern "system" fn mount_result(
 /// Titles enumerate content packages (kind 1); there are none.
 // shortcut: the game kind (0) also lists nothing, not this installation;
 // The title enumerates only content (kind 1, title+0x2937bf0).
-extern "system" fn enumerate(
+pub(crate) extern "system" fn enumerate(
     _: This,
     kind: u32,
     _scope: u32,
@@ -271,16 +254,12 @@ extern "system" fn enumerate(
 /// `XPackageGetUserLocale(size_t localeSize, char* locale)`: returns the
 /// overridden game locale (`LARP_GAME_LANGUAGE`) or the host Windows user locale.
 extern "system" fn user_locale(_: This, size: usize, out: *mut c_char) -> HRESULT {
-    let locale = if let Some(override_locale) = super::kernel::game_language_override() {
-        override_locale.to_owned()
+    let mut buf = [0u16; 85];
+    let len = package_language(buf.as_mut_ptr(), buf.len() as i32);
+    let locale = if len > 1 {
+        String::from_utf16_lossy(&buf[..(len as usize - 1)])
     } else {
-        let mut buf = [0u16; 85];
-        let len = super::kernel::GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32);
-        if len > 1 {
-            String::from_utf16_lossy(&buf[..(len as usize - 1)])
-        } else {
-            "en-US".to_owned()
-        }
+        "en-US".to_owned()
     };
     put_string(&locale, size, out.cast::<u8>(), std::ptr::null_mut())
 }

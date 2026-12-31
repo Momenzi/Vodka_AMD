@@ -1,6 +1,7 @@
+// VODKA Continued, 2026-12-28. Check the Native footer against the Normal panel.
 use super::layout::*;
 use super::*;
-use crate::{text::measure, widgets, Rect};
+use crate::{text::{fit, measure}, widgets, Rect};
 
 fn setting(label: &str, control: Control) -> Row {
     Row::Setting(Setting { label: label.into(), control, changed: false, tag: None })
@@ -25,7 +26,7 @@ fn page() -> SettingsView {
     rows.extend(vec![setting("Sun shadows", Control::Switch(true)); 12]);
     SettingsView {
         version: "0.7.8".into(),
-        tabs: ["Graphics", "Display", "Controls", "Key bindings", "Advanced"].map(String::from).into(),
+        tabs: ["Graphics", "Display", "Controls", "Key bindings", "Controller", "DualSense", "Advanced", "Path tracing"].map(String::from).into(),
         tab: 0,
         limiter: None,
         fps: None,
@@ -53,13 +54,54 @@ fn control(view: &SettingsView, index: usize) -> Rect {
     control_rect(&setting.control, row.center().y)
 }
 
+/// The menu has no tab bar that scrolls: every tab, so also the open one, is
+/// whole in it, at every size of the menu, as the whole panel is scaled.
+#[test]
+fn every_tab_is_whole_beside_the_others() {
+    let mut view = page();
+    let all = view.tabs.clone();
+    // Seven is what VODKA has: its names keep their size.
+    for count in [5, 7, all.len()] {
+        view.tabs = all[..count].to_vec();
+        let style = tab_style(&view);
+        assert!(if count > 7 { (14.0..=TAB.size).contains(&style.size) } else { style == TAB }, "{count}: {}", style.size);
+        for (i, rect) in tabs(&view) {
+            let name = measure(&view.tabs[i], style);
+            assert!(rect.width >= name + 20.0, "{}: {} of {name}", view.tabs[i], rect.width);
+            assert!(rect.right() <= CLOSE.x);
+            // The name is not shortened, and the menu goes around every tab.
+            assert_eq!(fit(&view.tabs[i], style, rect.inset(5.0).width), view.tabs[i]);
+            let menu = menu(&view).unwrap();
+            assert!(menu.x < rect.x && menu.right() > rect.right() && menu.right() <= CLOSE.x + 4.0);
+        }
+        view = page();
+    }
+}
+
+/// A row of controller buttons is as wide as its pictures, says so when it has
+/// none or listens, and is pressed like a key.
+#[test]
+fn a_pad_row_shows_its_buttons_and_is_pressed_like_a_key() {
+    let row = |buttons: Vec<u8>, listening: bool| Control::Pad { buttons, look: PadLook::PlayStation, listening };
+    let one = control_rect(&row(vec![0], false), 100.0);
+    let three = control_rect(&row(vec![0, 1, 2], false), 100.0);
+    assert!(three.width >= one.width);
+    assert_eq!(pad_text(&[], false), "None");
+    assert_eq!(pad_text(&[3], true), "Press a button");
+    assert_eq!(pad_text(&[3], false), "");
+    let mut view = page();
+    view.rows[1] = setting("Jump", row(vec![2], false));
+    let rect = control(&view, 1);
+    assert!(matches!(target(&view, rect.center()), Some(Target::Press(1))));
+}
+
 #[test]
 fn pointer_hits_controls_before_their_rows() {
     let view = page();
     let mut right = LOGO.right();
     for (i, rect) in tabs(&view) {
         assert!(rect.x >= right && rect.right() <= CLOSE.x);
-        assert!(measure(&view.tabs[i], TAB) <= rect.inset(5.0).width);
+        assert!(measure(&view.tabs[i], tab_style(&view)) <= rect.inset(5.0).width);
         assert_eq!(view.target(rect.center()), Some(Target::Tab(i)));
         right = rect.right();
     }
@@ -243,5 +285,32 @@ fn menu_hud_and_notices_share_background_opacity() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn renderer_name_changes_only_the_space_below_the_version() {
+    let mut view = page();
+    view.status = Some(Status { text: "Settings saved".into(), problem: false });
+    for (scale, preset) in [
+        (0.5, "ink"), (0.55, "ink"), (0.75, "obsidian"), (0.8, "paper"), (0.9, "chalk"), (1.0, "ember"),
+        (1.1, "vice"), (1.2, "leonida"), (1.5, "ocean"), (2.0, "zinc"),
+    ] {
+        let theme = Theme::parse(preset);
+        let normal = view.draw_with_opacity(&theme, scale, 80);
+        let native = view.draw_native(&theme, scale, 80);
+        assert_eq!((normal.width, normal.height), (native.width, native.height));
+        let mut changed = 0;
+        for i in 0..normal.pixels.len() {
+            if normal.pixels[i] != native.pixels[i] || normal.alpha[i] != native.alpha[i] {
+                assert_eq!(normal.alpha[i], 204, "overlap at scale {scale}");
+                let x = (i % normal.width as usize) as f32 / scale;
+                let y = (i / normal.width as usize) as f32 / scale;
+                assert!(x >= EDGE - 2.0 / scale && x < EDGE + 56.0 && y >= FOOT.center().y + 4.0 && y < FOOT.bottom(),
+                    "renderer mark outside the footer at {x}, {y} ({scale})");
+                changed += 1;
+            }
+        }
+        assert!(changed > 40);
     }
 }

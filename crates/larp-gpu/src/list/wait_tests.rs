@@ -267,6 +267,41 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
 }
 
 #[test]
+#[ignore = "requires LARP_DEFER_LISTS=0 and D3D12 enhanced barriers"]
+fn null_wait_survives_rewind_on_guest_queue() {
+    let _guard = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let host = host().expect("a D3D12 device with enhanced barriers");
+    assert!(!super::thin::on(), "set LARP_DEFER_LISTS=0");
+    assert!(late(), "test requires deferred submissions");
+
+    static WORDS: GuestWords = GuestWords::new(0);
+    let producer = queue(DIRECT);
+    let commands = list(DIRECT, false);
+    WORDS.increment_after(&commands);
+    let completed = fence();
+    let before = queue_state(host, GRAPHICS).signalled;
+    let gate = QueueGate::new(host, GRAPHICS, TIMEOUT);
+    submit(&producer, &commands);
+    let state = queue_state(host, GRAPHICS);
+    assert!(state.signalled > before && state.completed < state.signalled);
+
+    let slot = if crate::device::newer() { 16 } else { 14 };
+    let signal: extern "system" fn(This, This, u64) -> crate::object::HRESULT =
+        unsafe { transmute(producer.slot(slot)) };
+    assert_eq!(signal(producer.0, completed.0, 7), S_OK);
+    assert_eq!(signal(producer.0, completed.0, 2), S_OK);
+    assert_eq!(crate::fence::value(completed.0), 0);
+    assert_eq!(WORDS.count(), 0);
+    crate::fence::check_null_wait_across_rewind(completed.0, move |_| {
+        assert!(gate.is_closed(), "the queue gate timed out");
+        drop(gate);
+        crate::submitahead::drain(crate::submitahead::Drain::Fence);
+        crate::host::settle_for_fence();
+        assert_eq!(WORDS.count(), 1);
+    });
+}
+
+#[test]
 #[ignore = "requires LARP_DEFER_LISTS=0 and D3D12 enhanced barriers with two host queues"]
 fn wait32_mask_on_guest_queues() {
     let _guard = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());

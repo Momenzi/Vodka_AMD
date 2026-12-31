@@ -128,55 +128,16 @@ impl Title {
     pub fn settings_file(&self) -> PathBuf {
         self.storage.with_file_name("settings.ini")
     }
+
+    /// Where the game window was last (`larp_gpu::windowplace`): beside
+    /// the settings.
+    pub fn window_file(&self) -> PathBuf {
+        self.storage.with_file_name("game-window.json")
+    }
 }
 
-/// Each element of an XML text as its path from the root (`Game/TitleId`)
-/// and its trimmed text up to the first child, the predefined entities
-/// decoded; comments, CDATA sections, declarations and attributes are
-/// skipped.
-fn elements(text: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut path: Vec<&str> = Vec::new();
-    let mut rest = text;
-    while let Some(open) = rest.find('<') {
-        rest = &rest[open..];
-        let end = if rest.starts_with("<!--") {
-            rest.find("-->").map(|e| e + 3)
-        } else if rest.starts_with("<![CDATA[") {
-            rest.find("]]>").map(|e| e + 3)
-        } else {
-            rest.find('>').map(|e| e + 1)
-        };
-        let Some(end) = end else { break };
-        let tag = &rest[1..end - 1];
-        rest = &rest[end..];
-        if tag.starts_with(['!', '?']) {
-            continue;
-        }
-        if let Some(name) = tag.strip_prefix('/') {
-            if let Some(at) = path.iter().rposition(|n| *n == name.trim()) {
-                path.truncate(at);
-            }
-            continue;
-        }
-        let closed = tag.ends_with('/');
-        let name = tag
-            .trim_end_matches('/')
-            .split_whitespace()
-            .next()
-            .unwrap_or("");
-        path.push(name);
-        let body = rest[..rest.find('<').unwrap_or(rest.len())].trim();
-        let body = [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")]
-            .iter()
-            .fold(body.to_owned(), |b, (entity, c)| b.replace(entity, c));
-        out.push((path.join("/"), body));
-        if closed {
-            path.pop();
-        }
-    }
-    out
-}
+mod manifest;
+use manifest::elements;
 
 static TITLE: Mutex<Option<Title>> = Mutex::new(None);
 
@@ -207,7 +168,7 @@ pub fn use_console_timers() {
 
 /// LARP_DISABLE_ECOQOS=0 leaves execution speed to Windows while retaining
 /// the timer request. Supply the entire control mask in one process update.
-fn disable_ecoqos() {
+pub fn disable_ecoqos() {
     let setting = std::env::var("LARP_DISABLE_ECOQOS").ok();
     configure_throttling(setting.as_deref(), set_power_throttling);
 }

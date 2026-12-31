@@ -36,4 +36,12 @@ jobs:
       - name: Install pnpm
         run: npm install --global pnpm@11.21.0
       - name: Check runtime and launcher
+        env:
+          # The runner's Windows SDK compiler is newer than the release DXC the
+          # shader digests were made with; the release gate compares those.
+          VODKA_SKIP_SHADER_HASHES: '1'
+          # The runner's own temporary folder is under a short (8.3) name of the
+          # user folder; the launcher's shortcut tests compare full paths.
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
         run: .\scripts\check.ps1

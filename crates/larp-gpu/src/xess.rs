@@ -7,8 +7,8 @@
 //! where the dispatch stands.
 //!
 //! The runtime is Intel's `libxess.dll` (XeSS SDK, `xess.h`,
-//! `xess_d3d12.h`), loaded by path from `xess\` beside `vodka.exe`,
-//! `vodka.exe`'s own folder, or the folder `LARP_XESS_PATH` names. It runs
+//! `xess_d3d12.h`), loaded by path from `xess\` beside `vodka-continued.exe`,
+//! `vodka-continued.exe`'s own folder, or the folder `LARP_XESS_PATH` names. It runs
 //! on any D3D12 card with shader model 6.4 (the DP4a path off Intel cards).
 //!
 //! What the SDK's guide (`xess_sr_developer_guide_english.md`) asks, and
@@ -171,7 +171,7 @@ static SKIPPED: AtomicU64 = AtomicU64::new(0);
 const LIBRARY: &str = "libxess.dll";
 
 /// The library to load: in the folder `LARP_XESS_PATH` names; without it,
-/// the first of `xess\` beside `vodka.exe` and `vodka.exe`'s own folder that
+/// the first of `xess\` beside `vodka-continued.exe` and `vodka-continued.exe`'s own folder that
 /// holds one.
 fn library_path() -> Result<String, String> {
     if let Some(folder) = std::env::var("LARP_XESS_PATH").ok().filter(|p| !p.trim().is_empty()) {
@@ -184,7 +184,7 @@ fn library_path() -> Result<String, String> {
         .map(|folder| folder.join(LIBRARY))
         .find(|file| file.is_file())
         .map(|file| file.display().to_string())
-        .ok_or_else(|| format!("Could not find {LIBRARY} beside vodka.exe or in its xess subfolder. Set LARP_XESS_PATH to the folder containing {LIBRARY}."))
+        .ok_or_else(|| format!("Could not find {LIBRARY} beside vodka-continued.exe or in its xess subfolder. Set LARP_XESS_PATH to the folder containing {LIBRARY}."))
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -324,6 +324,26 @@ fn preset(ratio: f32) -> (i32, &'static str) {
     }
 }
 
+/// Optional explicit XeSS quality preset override (`LARP_XESS_PRESET`) for
+/// tuning quality/cost on DP4a cards (e.g. `quality` at 1.5x instead of
+/// `ultra_quality`). Unset or unrecognized values fall back to [`preset`].
+fn preset_override(raw: Option<&str>) -> Option<(i32, &'static str)> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "106" | "native" | "aa" | "native_aa" => Some((106, "native anti-aliasing")),
+        "105" | "ultra_quality_plus" | "uqp" => Some((105, "ultra quality plus")),
+        "104" | "ultra_quality" | "uq" => Some((104, "ultra quality")),
+        "103" | "quality" | "q" => Some((103, "quality")),
+        "102" | "balanced" | "b" => Some((102, "balanced")),
+        "101" | "performance" | "p" => Some((101, "performance")),
+        "100" | "ultra_performance" | "up" => Some((100, "ultra performance")),
+        _ => None,
+    }
+}
+
+fn choose_preset(ratio: f32, override_raw: Option<&str>) -> (i32, &'static str) {
+    preset_override(override_raw).unwrap_or_else(|| preset(ratio))
+}
+
 /// A context of the runtime's, destroyed when the last list that recorded
 /// with it has run (each holds a share).
 struct Runtime {
@@ -414,6 +434,15 @@ fn set_changed<T: PartialEq>(cached: &mut T, value: T, set: impl FnOnce() -> i32
     Ok(())
 }
 
+// Resolving an input may record an alias copy. Only the create flags can
+// rule that out before the first dispatch discovers the exposure texture.
+fn exposure_input<T>(ffx_flags: u32, resolve: impl FnOnce() -> Option<T>) -> Option<T> {
+    if ffx_flags & FFX_AUTO_EXPOSURE != 0 {
+        return None;
+    }
+    resolve()
+}
+
 /// The init flags for the title's create flags, with or without the
 /// title's exposure texture.
 fn init_flags(ffx_flags: u32, exposure_texture: bool) -> u32 {
@@ -450,7 +479,8 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let max_render = [read(0x14), read(0x18)];
     let output = [read(0x1C), read(0x20)];
     let ratio = (output[0] as f32 / max_render[0].max(1) as f32).max(output[1] as f32 / max_render[1].max(1) as f32);
-    let (quality, quality_name) = preset(ratio);
+    let override_raw = std::env::var("LARP_XESS_PRESET").ok();
+    let (quality, quality_name) = choose_preset(ratio, override_raw.as_deref());
     let mut ctx = Context { runtime: None, flags, max_render, output, quality };
     let refused = |why: String| {
         REFUSED.fetch_add(1, Relaxed);
@@ -578,7 +608,7 @@ pub(crate) fn dispatch(
         }
         return Err(());
     };
-    let exposure = crate::dlss::input_resource(list, d.exposure);
+    let exposure = exposure_input(ctx.flags, || crate::dlss::input_resource(list, d.exposure));
     let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
     let reset = s.begin(d.reset);
     let flags = match s.initialised {
@@ -654,13 +684,19 @@ pub(crate) fn dispatch(
     } else {
         std::ptr::null_mut()
     };
+    let hdr = ctx.flags & FFX_HDR != 0;
+    let sharpen_src = crate::sharpen::prepare_dlss_target(output.as_raw(), hdr);
+    let xess_out = sharpen_src.as_ref().map_or(output.as_raw(), |(r, _, _)| {
+        list.keep(r);
+        r.as_raw()
+    });
     let params = ExecuteParams {
         color: color.as_raw(),
         velocity: vectors.as_raw(),
         depth: depth.as_raw(),
         exposure_scale: exposure_texture,
         responsive_mask: std::ptr::null_mut(),
-        output: output.as_raw(),
+        output: xess_out,
         jitter,
         exposure: 1.0,
         reset_history: u32::from(reset),
@@ -683,6 +719,9 @@ pub(crate) fn dispatch(
         state.after_foreign(list);
         list.hold(Box::new(runtime.clone()));
     }).map_err(|code| once_failed("executing", code))?;
+    if let Some((src, strength, mode)) = sharpen_src {
+        crate::sharpen::record_from(list, state, &src, output.as_raw(), hdr, strength, mode);
+    }
     EVALUATED.fetch_add(1, Relaxed);
     Ok(recorded)
 }
@@ -766,6 +805,38 @@ mod tests {
         assert_eq!(preset(1.0 / 0.58).0, 102); // balanced
         assert_eq!(preset(2.0).0, 102); // performance, 1/2
         assert_eq!(preset(3.0).0, 100); // ultra performance, 1/3
+    }
+
+    #[test]
+    fn only_forced_auto_exposure_skips_input_resolution() {
+        for (flags, texture, lookups, expected) in [
+            (FFX_AUTO_EXPOSURE, None, 0, LDR_INPUT_COLOR | ENABLE_AUTOEXPOSURE),
+            (0x29, Some(7), 0, INVERTED_DEPTH | ENABLE_AUTOEXPOSURE),
+            (FFX_HDR, None, 1, ENABLE_AUTOEXPOSURE),
+            (FFX_HDR, Some(7), 1, EXPOSURE_SCALE_TEXTURE),
+            (0, Some(7), 1, LDR_INPUT_COLOR | EXPOSURE_SCALE_TEXTURE),
+        ] {
+            let mut calls = 0;
+            let input = exposure_input(flags, || {
+                calls += 1;
+                texture
+            });
+            assert_eq!(calls, lookups);
+            assert_eq!(input, if lookups == 0 { None } else { texture });
+            assert_eq!(init_flags(flags, input.is_some()), expected);
+        }
+    }
+
+    #[test]
+    fn preset_override_selects_explicit_quality_and_falls_back_on_invalid() {
+        assert_eq!(choose_preset(1.5, None).0, 104);
+        assert_eq!(choose_preset(1.5, Some("")).0, 104);
+        assert_eq!(choose_preset(1.5, Some("bogus")).0, 104);
+        assert_eq!(choose_preset(1.5, Some("quality")).0, 103);
+        assert_eq!(choose_preset(1.5, Some(" Q ")).0, 103);
+        assert_eq!(choose_preset(1.5, Some("103")).0, 103);
+        assert_eq!(choose_preset(1.5, Some("balanced")).0, 102);
+        assert_eq!(choose_preset(1.5, Some("native")).0, 106);
     }
 
     #[test]

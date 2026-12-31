@@ -54,6 +54,34 @@ fn shader_label(blob: Option<&str>) -> String {
 pub(crate) unsafe fn offline(desc: PipelineDesc<'_>) -> Result<ID3D12PipelineState> {
     #[cfg(feature = "diagnostics")]
     tracing::trace!(shaders = %shader_label(None), "offline pipeline: entering driver");
+    if let PipelineDesc::Compute(device, d) = desc
+        && !d.CS.pShaderBytecode.is_null()
+        && d.CS.BytecodeLength > 0
+    {
+        // SAFETY: `d.CS` points to `BytecodeLength` live DXIL bytes for the call.
+        let cs_bytes =
+            unsafe { std::slice::from_raw_parts(d.CS.pShaderBytecode.cast::<u8>(), d.CS.BytecodeLength) };
+        if crate::rt::nvapi::dxil_uses_nvapi_extn(cs_bytes) {
+            let root = crate::rt::nvapi::offline_validation_root_signature(device, cs_bytes)?;
+            let mut patched = d.clone();
+            // SAFETY: borrowed pointer whose lifetime spans `create_inner` below.
+            patched.pRootSignature = unsafe { std::mem::transmute_copy(&root) };
+            let _slot = crate::rt::nvapi::enter_extn_slot_space(
+                device,
+                crate::rt::nvapi::NVAPI_EXTN_REGISTER,
+                crate::rt::nvapi::NVAPI_EXTN_SPACE,
+            )?;
+            // SAFETY: `patched` and `root` remain live through the synchronous call.
+            let result = unsafe { create_inner(PipelineDesc::Compute(device, &patched), None, "offline") };
+            #[cfg(feature = "diagnostics")]
+            tracing::trace!(
+                shaders = %shader_label(None),
+                success = result.is_ok(),
+                "offline pipeline: driver returned"
+            );
+            return result;
+        }
+    }
     // SAFETY: the offline host keeps the descriptor and its data live.
     let result = unsafe { create_inner(desc, None, "offline") };
     #[cfg(feature = "diagnostics")]

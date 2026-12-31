@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-28. Identify the Native renderer without moving overlay controls.
 //! The F10 settings: what they show, how they are drawn, and what lies
 //! under the pointer. What a setting means and does is the owner's.
 
@@ -5,6 +6,8 @@ use crate::canvas::Picture;
 use crate::geometry::{Point, Size};
 use crate::theme::Theme;
 use crate::{KeyHint, Limiter, Vram};
+
+pub use crate::pad::PadLook;
 
 mod draw;
 mod layout;
@@ -72,6 +75,9 @@ pub enum Control {
     Switch(bool),
     Slider { value: String, fraction: f32 },
     Key { text: String, listening: bool },
+    /// The controller buttons an action is on, as pictures (numbered as
+    /// [`crate::pad`] has them), pressed to bind another: like [`Control::Key`].
+    Pad { buttons: Vec<u8>, look: PadLook, listening: bool },
     Button(String),
     /// Shown, not changeable here.
     Fixed(String),
@@ -121,7 +127,12 @@ impl SettingsView {
     }
 
     pub fn draw_with_opacity(&self, theme: &Theme, scale: f32, opacity: u32) -> Picture {
-        draw::panel(self, theme, scale, opacity)
+        draw::panel(self, theme, scale, opacity, false)
+    }
+
+    /// Use the space below the version for the renderer. Geometry and hints stay put.
+    pub fn draw_native(&self, theme: &Theme, scale: f32, opacity: u32) -> Picture {
+        draw::panel(self, theme, scale, opacity, true)
     }
 
     /// What is at `at`, in design units from the panel's top left corner.

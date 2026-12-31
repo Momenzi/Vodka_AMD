@@ -66,7 +66,7 @@ fn exercise(
     if eligible(pending) {
         // This is the PSO's first bind, so it takes the same turn as a title
         // list's (`FirstBind`). The time is the call's own, without the wait.
-        *elapsed = Some(p.first_bind.run(p.pso.as_raw() as usize, || {
+        *elapsed = Some(p.first_bind.run(p.pso.as_raw() as usize, &p.name, || {
             let start = Instant::now();
             // SAFETY: an open direct list and a live PSO of its device.
             unsafe { scratch.list.SetPipelineState(&p.pso) };

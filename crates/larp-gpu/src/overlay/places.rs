@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 
 use larp_overlay::settings::{Row, Target};
-use larp_overlay::{CashView, Notice, PerfView, Point, SettingsView, Theme};
+use larp_overlay::{CashView, Notice, PathTracingView, PerfView, Point, SettingsView, Theme};
 use super::copy::{self, Output, Pool, Prepared};
 use super::fit::{self, Room};
 use crate::host::Host;
@@ -26,6 +26,7 @@ pub(super) const PLACES: [Place; 4] = [Place::Corner, Place::Top, Place::Alert, 
 
 enum Scene {
     Settings(SettingsView),
+    PathTracing(PathTracingView),
     Cash(CashView),
     Perf(PerfView),
     Notice(Notice),
@@ -69,7 +70,7 @@ impl Place {
             // notice was replaced.
             let follows = match (&*slot.scene, &*scene) {
                 (Scene::Settings(a), Scene::Settings(b)) => a.tab == b.tab,
-                (Scene::Perf(_), Scene::Perf(_)) => true,
+                (Scene::Perf(_), Scene::Perf(_)) | (Scene::PathTracing(_), Scene::PathTracing(_)) => true,
                 _ => false,
             };
             if !follows {
@@ -172,21 +173,32 @@ impl Job {
         }
     }
 
+    fn fit(&self) -> Option<fit::Fit> {
+        let size = self.output.size;
+        match &*self.scene {
+            // Both are of the same size, in the middle.
+            Scene::Settings(_) | Scene::PathTracing(_) => fit::settings(size, self.output.percent),
+            Scene::Cash(view) => fit::centered(size, view.size(), self.output.percent),
+            Scene::Perf(view) => {
+                static HUD_SAFE_TOP: OnceLock<bool> = OnceLock::new();
+                let safe_top = *HUD_SAFE_TOP.get_or_init(|| {
+                    std::env::var("LARP_OVERLAY_HUD_SAFE_TOP").as_deref() == Ok("1")
+                });
+                fit::perf(size, view.size(), self.output.percent, self.output.position, safe_top)
+            }
+            Scene::Notice(view) => fit::notice(size, self.room, view),
+        }
+    }
+
     /// A failure to fit or a caught panic is cached. Transient failures retry next present.
     fn draw(&self, host: &Host) -> Result<Option<Arc<Prepared>>, ()> {
-        let size = self.output.size;
-        let fit = match &*self.scene {
-            Scene::Settings(_) => fit::settings(size, self.output.percent),
-            Scene::Cash(view) => fit::centered(size, view.size(), self.output.percent),
-            Scene::Perf(view) => fit::corner(size, view.size(), self.output.percent, self.output.position),
-            Scene::Notice(view) => fit::notice(size, self.room, view),
-        };
-        let Some(fit) = fit else { return Ok(None) };
+        let Some(fit) = self.fit() else { return Ok(None) };
         static THEME: OnceLock<Theme> = OnceLock::new();
         let theme = THEME.get_or_init(|| Theme::parse(&std::env::var("LARP_OVERLAY_THEME").unwrap_or_default()));
         let theme = &theme.for_opacity(self.output.opacity);
         let picture = match &*self.scene {
             Scene::Settings(view) => view.draw_with_opacity(theme, fit.scale, self.output.opacity),
+            Scene::PathTracing(view) => view.draw(fit.scale, self.output.opacity),
             Scene::Cash(view) => view.draw_with_opacity(theme, fit.scale, self.output.opacity),
             Scene::Perf(view) => view.draw_with_opacity(theme, fit.scale, self.output.opacity),
             Scene::Notice(view) => view.draw_with_opacity(theme, fit.scale, fit.most, self.output.opacity),
@@ -231,6 +243,10 @@ pub fn show_settings(view: SettingsView) {
     Place::Middle.show(Scene::Settings(view));
 }
 
+pub fn show_path_tracing(view: PathTracingView) {
+    Place::Middle.show(Scene::PathTracing(view));
+}
+
 pub fn show_cash(view: CashView) {
     Place::Middle.show(Scene::Cash(view));
 }
@@ -249,11 +265,7 @@ impl SettingsTransform {
 }
 
 pub fn settings_transform() -> Option<SettingsTransform> {
-    let presented = Place::Middle.slot().as_ref()?.presented.clone()?;
-    if !matches!(&*presented.scene, Scene::Settings(_)) {
-        return None;
-    }
-    let output = presented.output;
+    let output = Place::Middle.slot().as_ref()?.presented.as_ref()?.output;
     Some(SettingsTransform { size: output.size, fit: fit::settings(output.size, output.percent)? })
 }
 
@@ -343,6 +355,20 @@ pub(crate) fn shown() -> bool {
 mod tests {
     use super::*;
     use crate::overlay::PanelPosition;
+
+    #[test]
+    fn perf_job_respects_the_process_hud_setting() {
+        let mut job = Job {
+            scene: Arc::new(Scene::Perf(PerfView::default())),
+            output: Output { size: (1280, 720), percent: 100, opacity: 80, position: PanelPosition::TopLeft },
+            room: Room::default(),
+            pool: Arc::default(),
+        };
+        let enabled = std::env::var("LARP_OVERLAY_HUD_SAFE_TOP").as_deref() == Ok("1");
+        assert_eq!(job.fit().unwrap().y, if enabled { 69 } else { 11 });
+        job.output.position = PanelPosition::BottomLeft;
+        assert_eq!(job.fit(), fit::corner(job.output.size, PerfView::default().size(), 100, job.output.position));
+    }
 
     #[test]
     fn points_follow_the_last_recorded_picture_and_notice_replaced_controls() {

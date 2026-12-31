@@ -53,6 +53,15 @@ use windows::core::PCSTR;
 use super::Shader;
 use super::host::GraphicsState;
 
+impl Shader {
+    /// The title's name of the program, as its container holds it. Here and not
+    /// in `pipeline.rs`: that file's text keys the kept inline variants
+    /// (`inline_v2::legacy_pass`).
+    pub(crate) fn title_name(&self) -> Option<&str> {
+        crate::cullfirst::program_name(&self.container)
+    }
+}
+
 const FILE: &str = "created-pipelines.bin";
 const TAG: &[u8; 8] = b"VICPSOS1";
 /// The containers of the listed creations' shaders, each behind its length.
@@ -205,6 +214,7 @@ pub(crate) fn note_drawn(key: &str) {
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(Noted::default);
     if noted.drawn.insert(key.to_owned()) {
+        super::entry::drew(key);
         noted.fresh_drawn.push(key.to_owned());
     }
 }
@@ -516,7 +526,7 @@ fn parse_shaders(
     let mut stored = HashMap::new();
     let mut batch = Vec::new();
     let mut bytes = 0;
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let threads = larp_core::processors().map_or(1, |n| n.get()).min(8);
     let whole = read_records(input, SHADERS_TAG, |body| {
         // Do not pin spare capacity from incremental growth in a shared shader.
         body.shrink_to_fit();

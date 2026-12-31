@@ -152,13 +152,16 @@ fn output_buffer_in<T: Clone>(
     // 2. Prefer a retired idle arena over re-pinning an older in-flight arena.
     //    The pool is the only owner once all submitted work has retired; only
     //    this lock can hand out a new reservation on an idle arena.
-    for arena in &pool.arenas {
-        if Arc::strong_count(arena) == 1 {
-            arena.used.store(len, Ordering::Relaxed);
-            arena.frame.store(frame, Ordering::Relaxed);
-            arena.idle_since.store(0, Ordering::Relaxed);
-            return Some((arena.buffer.clone(), 0, arena.clone()));
-        }
+    // A lower budget can take effect before the next trim. Leave excess
+    // arenas idle, counting the reservation being created outside the lock.
+    let creating = usize::from(pool.creating);
+    let can_reactivate = pool.arenas.len() + creating <= limit
+        || pool.arenas.iter().filter(|a| Arc::strong_count(a) > 1).count() + creating < limit;
+    if can_reactivate && let Some(arena) = pool.arenas.iter().find(|a| Arc::strong_count(a) == 1) {
+        arena.used.store(len, Ordering::Relaxed);
+        arena.frame.store(frame, Ordering::Relaxed);
+        arena.idle_since.store(0, Ordering::Relaxed);
+        return Some((arena.buffer.clone(), 0, arena.clone()));
     }
     // 3. Grow up to the current VRAM-aware burst limit without holding the lock.
     if !pool.creating && pool.arenas.len() < limit {
@@ -182,6 +185,9 @@ fn output_buffer_in<T: Clone>(
     //    re-pinned by small mips.
     for arena in &pool.arenas {
         let at = if Arc::strong_count(arena) == 1 {
+            if !can_reactivate {
+                continue;
+            }
             0
         } else {
             arena.used.load(Ordering::Relaxed)
@@ -703,6 +709,76 @@ mod tests {
             [Event::Copy(Upload), Event::Copy(CardCopy)]
         );
         assert!(trace(&[], true).is_empty());
+    }
+
+    fn check_lower_limit<T: Clone>(make: impl Fn(u64) -> Option<T>) {
+        let pool = Mutex::new(ScratchPool::new());
+        let live = output_buffer_in(&pool, 512, 1, 2, &make).unwrap();
+        let spare = output_buffer_in(&pool, SCRATCH_BYTES, 1, 2, &make).unwrap();
+        let retired = Arc::downgrade(&spare.2);
+        drop(spare);
+
+        let reserve = |bytes, frame, limit| output_buffer_in(&pool, bytes, frame, limit, |_| panic!("no growth"));
+        assert!(reserve(SCRATCH_BYTES, 2, 1).is_none(), "leave the spare idle for trimming");
+        let tail = reserve(512, 2, 1).unwrap();
+        assert!(Arc::ptr_eq(&live.2, &tail.2));
+        assert_eq!(tail.1, 512);
+        let same = reserve(512, 2, 1).unwrap();
+        assert_eq!(same.1, 1024);
+        // Recovery before the sweep allows the spare to be used again.
+        let again = reserve(SCRATCH_BYTES, 3, 2).unwrap();
+        assert!(Arc::ptr_eq(&again.2, &retired.upgrade().unwrap()));
+        drop(again);
+        assert!(reserve(SCRATCH_BYTES, 3, 1).is_none());
+        drop(trim_idle_in(&pool, 1000, 1, 0, SCRATCH_IDLE_MS));
+        assert!(retired.upgrade().is_none());
+        drop((same, tail, live));
+        assert_eq!(reserve(SCRATCH_BYTES, 4, 1).unwrap().1, 0);
+    }
+
+    #[test]
+    fn scratch_lower_limit_leaves_retired_space_for_trimming() {
+        check_lower_limit(Some);
+    }
+
+    #[test]
+    fn scratch_lower_limit_counts_an_allocation_in_progress() {
+        let pool = Mutex::new(ScratchPool::new());
+        let first = output_buffer_in(&pool, SCRATCH_BYTES, 1, 2, Some).unwrap();
+        let second = output_buffer_in(&pool, SCRATCH_BYTES, 1, 2, |size| {
+            drop(first);
+            assert!(output_buffer_in(&pool, 512, 2, 1, |_| panic!("already growing")).is_none());
+            Some(size)
+        });
+        assert!(second.is_some());
+    }
+
+    #[test]
+    #[ignore = "requires hardware D3D12 and a fresh process for the placed heaps"]
+    fn scratch_lower_limit_releases_d3d12_buffers() -> windows::core::Result<()> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        // SAFETY: the adapter and output slot live through device creation.
+        let device = unsafe {
+            let factory = CreateDXGIFactory1::<IDXGIFactory6>()?;
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)?;
+            assert_eq!(adapter.GetDesc1()?.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            device.unwrap()
+        };
+        let returned = crate::heaps::counts()[1];
+        check_lower_limit(|size| crate::heaps::buffer(
+            &device,
+            crate::heaps::Kind::Card,
+            Pool::Streamed,
+            size,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ));
+        assert_eq!(crate::heaps::counts()[1], returned + 2);
+        // SAFETY: the device is still live.
+        unsafe { device.GetDeviceRemovedReason() }
     }
 
     #[test]
