@@ -459,6 +459,30 @@ mod tests {
     }
 
     #[test]
+    fn next_carrier_reuses_a_landed_allocator_before_growing_the_pool() {
+        use windows::core::Interface;
+        let b = bench!();
+        let list = b.list();
+        let first = b.claim(1);
+        let previous = Arc::downgrade(&first);
+        let lease = open_carried_on(first, &list).unwrap();
+        // SAFETY: the open list has a single writer.
+        unsafe { list.Close() }.unwrap();
+        lease.closed();
+        b.execute(&[Some(list.cast().unwrap())], 1).unwrap();
+        b.wait(1);
+        drop(lease);
+        assert_eq!(b.kept(), 0, "still owned by the first frame");
+
+        let next = carriers_claim(b.home, 2, DIRECT, || panic!("unnecessary allocation")).unwrap();
+        assert!(std::ptr::eq(previous.as_ptr(), Arc::as_ptr(&next)));
+        let lease = open_carried_on(next, &list).unwrap();
+        // SAFETY: the first submission landed before the list was reopened.
+        unsafe { list.Close() }.unwrap();
+        lease.closed();
+    }
+
+    #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
         let mut allocators = Vec::with_capacity(8);
         allocators.extend([1, 2, 3]);
@@ -620,14 +644,16 @@ fn carriers_claim(
     make: impl FnOnce() -> windows::core::Result<ID3D12CommandAllocator>,
 ) -> windows::core::Result<Arc<Pooled>> {
     let carriers = || home.carriers.lock().unwrap_or_else(|e| e.into_inner());
-    let (found, _past) = {
+    let (found, past) = {
         let mut now = carriers();
         // A thread that read the frame before another moved it on does not
         // move it back.
         let past = (frame > now.frame).then(|| std::mem::replace(&mut *now, Taken::at(frame)));
         (now.claimed(kind, now.frame), past)
     };
-    // (`_past` lets the earlier frame's go here, with the lock given up.)
+    // Return idle allocators before looking in the free pool. Reset runs
+    // outside the carriers lock, and outstanding leases still defer it.
+    drop(past);
     if let Some(found) = found {
         return Ok(found);
     }

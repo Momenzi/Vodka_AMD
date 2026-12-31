@@ -43,6 +43,7 @@
 //! - A long report continues on lines indented two spaces; no line much
 //!   past 200 characters.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
@@ -295,7 +296,7 @@ impl AsyncMakeWriter {
 
     fn write_file(&self, buf: &[u8]) {
         if let Some(mut file) = self.file.as_deref() {
-            let _ = file.write_all(plain_text(buf, &mut Vec::new()));
+            let _ = file.write_all(&without_user(plain_text(buf, &mut Vec::new())));
         }
     }
 
@@ -401,6 +402,60 @@ fn plain_text<'a>(mut line: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
     scratch
 }
 
+/// The file is made to be passed on, so the name in `C:\Users\<name>\...` and
+/// `/home/<name>/...` stays out of it. The launcher does the same for its log.
+fn without_user(line: &[u8]) -> Cow<'_, [u8]> {
+    let separator = |b: &u8| matches!(b, b'/' | b'\\');
+    let mut out = Vec::new();
+    let mut done = 0;
+    let mut at = 0;
+    while let Some(slash) = line[at..].iter().position(|b| separator(b)).map(|i| at + i) {
+        let folder = slash + line[slash..].iter().take_while(|b| separator(b)).count();
+        at = folder;
+        // Only at the start of a path: after a drive, a space or a quote.
+        if slash > 0 && (line[slash - 1].is_ascii_alphanumeric() || matches!(line[slash - 1], b'.' | b'_' | b'-' | b')' | b'>')) {
+            continue;
+        }
+        let Some(length) = ["users", "home"].iter().map(|f| f.as_bytes())
+            .find(|f| line[folder..].get(..f.len()).is_some_and(|part| part.eq_ignore_ascii_case(f)))
+            .map(<[u8]>::len)
+        else {
+            continue;
+        };
+        let between = line[folder + length..].iter().take_while(|b| separator(b)).count();
+        if between == 0 {
+            continue;
+        }
+        let start = folder + length + between;
+        let rest = &line[start..];
+        // Apostrophes are valid inside a folder name. A closing quote also
+        // delimits a multiword name when the path ends at the profile root.
+        let path = if slash >= 2 && line[slash - 1] == b':' { slash - 2 } else { slash };
+        let quote = line[..path].last().copied();
+        let end = rest.iter().position(|b| separator(b) || matches!(b, b'"' | b'<' | b'>' | b'|' | b':' | b'*' | b'?' | b'\r' | b'\n'))
+            .unwrap_or(rest.len());
+        let end = if rest.get(end).is_some_and(separator) || (quote == Some(b'"') && rest.get(end) == Some(&b'"')) {
+            end
+        } else if quote == Some(b'\'') && let Some(close) = rest[..end].iter().rposition(|&b| b == b'\'') {
+            close
+        } else {
+            rest[..end].iter().position(|b| matches!(b, b' ' | b',' | b';' | b')')).unwrap_or(end)
+        };
+        at = start + end;
+        if end == 0 || rest[..end].eq_ignore_ascii_case(b"public") {
+            continue;
+        }
+        out.extend_from_slice(&line[done..start]);
+        out.extend_from_slice(b"<user>");
+        done = at;
+    }
+    if done == 0 {
+        return Cow::Borrowed(line);
+    }
+    out.extend_from_slice(&line[done..]);
+    Cow::Owned(out)
+}
+
 fn drain(
     rx: Receiver<LogMsg>,
     dropped: &AtomicU64,
@@ -429,7 +484,7 @@ fn drain(
                     events += 1;
                     // Persist the error before a potentially blocked stderr write.
                     if let Some(file) = &mut file {
-                        let _ = file.write_all(plain_text(&buf, &mut scratch));
+                        let _ = file.write_all(&without_user(plain_text(&buf, &mut scratch)));
                         let _ = file.flush();
                     }
                     let _ = stderr.write_all(&buf);
@@ -444,7 +499,7 @@ fn drain(
                 }
             };
             if let Some(file) = &mut file {
-                let _ = file.write_all(plain_text(&line, &mut scratch));
+                let _ = file.write_all(&without_user(plain_text(&line, &mut scratch)));
             }
             let _ = stderr.write_all(&line);
         }
@@ -491,6 +546,58 @@ mod tests {
     use super::*;
     use crate::Scratch;
     use std::fs;
+
+    #[test]
+    fn private_folder_names_can_contain_apostrophes_and_spaces() {
+        for (line, expected) in [
+            (r"dir=Z:\Users\A'B\logs", r"dir=Z:\Users\<user>\logs"),
+            (r#"root="Z:\\Users\\Two Words" ok"#, r#"root="Z:\\Users\\<user>" ok"#),
+            (r#"root="/home/Two Words" ok"#, r#"root="/home/<user>" ok"#),
+            (r"dir='/home/A'B/files' ok", r"dir='/home/<user>/files' ok"),
+            (r"dir='/home/Two Words' ok", r"dir='/home/<user>' ok"),
+            (r"dir='/home/Public' ok", r"dir='/home/Public' ok"),
+            (r"Z:\Users\Public's\logs", r"Z:\Users\<user>\logs"),
+            (r"Z:\Users\token missing", r"Z:\Users\<user> missing"),
+        ] {
+            assert_eq!(without_user(line.as_bytes()).as_ref(), expected.as_bytes());
+        }
+        let dir = Scratch::new("log-profile");
+        let path = dir.0.join("last-run.log");
+        let sub = subscriber(EnvFilter::new("info"), Some(&path));
+        tracing::subscriber::with_default(sub, || {
+            tracing::info!(folder = r"Z:\Users\Two Words", "read");
+            tracing::error!(folder = %r"Z:\Users\A'B\logs", "read");
+        });
+        let log = fs::read_to_string(path).unwrap();
+        assert_eq!(log.matches("<user>").count(), 2);
+        assert!(!log.contains("Words") && !log.contains("'B"));
+    }
+
+    #[test]
+    fn the_file_keeps_the_folders_of_a_path_and_not_the_users_name() {
+        for (line, expected) in [
+            (r"folder=Z:\home\jane\Games\shader-replace usable=97", r"folder=Z:\home\<user>\Games\shader-replace usable=97"),
+            (r#"at "C:\\Users\\Jane Doe\\AppData" and C:/users/jane/x"#, r#"at "C:\\Users\\<user>\\AppData" and C:/users/<user>/x"#),
+            ("log: /home/jane/.cache/vodka", "log: /home/<user>/.cache/vodka"),
+            (r"C:\Users\jane not found, D:\a", r"C:\Users\<user> not found, D:\a"),
+            ("dir=/home/jänë/x\n", "dir=/home/<user>/x\n"),
+            // No user's folder.
+            (r"C:\Users\Public\x D:\Games\Users\save assets/home/menu 24 users/home", r"C:\Users\Public\x D:\Games\Users\save assets/home/menu 24 users/home"),
+            (r"C:\Users\", r"C:\Users\"),
+            ("", ""),
+        ] {
+            assert_eq!(String::from_utf8(without_user(line.as_bytes()).into_owned()).unwrap(), expected);
+        }
+        let dir = Scratch::new("log-user");
+        let path = dir.0.join("last-run.log");
+        let sub = subscriber(EnvFilter::new("info"), Some(&path));
+        tracing::subscriber::with_default(sub, || {
+            tracing::info!(folder = r"C:\Users\jane\x", "read");
+            tracing::error!(folder = %r"C:\Users\jane\x", "read");
+        });
+        let log = fs::read_to_string(&path).unwrap();
+        assert_eq!((log.matches("<user>").count(), log.contains("jane")), (2, false));
+    }
 
     #[test]
     fn log_mirrors_filtered_events_as_plain_text_for_the_current_run() {

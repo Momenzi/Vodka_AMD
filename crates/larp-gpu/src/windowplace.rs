@@ -29,7 +29,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::gamedisplay::{self, Attached, Choice, Geometry, State, VERSION};
-use crate::host::MIN_FOREIGN_WINDOW as MIN_SIZE;
+
+/// Minimum size for accepting a foreign window and restoring a saved frame.
+pub(crate) const MIN_SIZE: (i32, i32) = (320, 200);
 
 /// How long the end of the run waits for the last write.
 const FLUSH_LIMIT: Duration = Duration::from_millis(500);
@@ -147,12 +149,22 @@ pub fn fit_into((aw, ah): (i32, i32), width: i32, height: i32) -> (i32, i32) {
 
 /// Where a new window of `width` x `height` goes on `display` (position and size):
 /// to its remembered place if that is there, else centred.
-fn place(display: &Display, saved: Option<&State>, (width, height): (i32, i32)) -> Option<(i32, i32, i32, i32)> {
+fn place(
+    display: &Display,
+    saved: Option<&State>,
+    (width, height): (i32, i32),
+    (fw, fh): (i32, i32),
+) -> Option<(i32, i32, i32, i32)> {
     let area = display.work;
     let (aw, ah) = (area.right - area.left, area.bottom - area.top);
-    if aw <= 0 || ah <= 0 {
+    if aw <= fw || ah <= fh {
         return None;
     }
+    // Saved frames are outer rectangles. Only the requested client scales.
+    let fit = |w, h| {
+        let (w, h) = fit_into((aw - fw, ah - fh), w, h);
+        (w + fw, h + fh)
+    };
     let (x, y, w, h) = match saved.filter(|s| display.is(&s.display)).and_then(|s| s.windowed) {
         Some(g) => {
             // Compare the requested aspect, not the user's resized rectangle.
@@ -163,14 +175,13 @@ fn place(display: &Display, saved: Option<&State>, (width, height): (i32, i32)) 
             let (w, h) = if same_aspect || width <= 0 || height <= 0 {
                 (g.width.max(MIN_SIZE.0).min(aw), g.height.max(MIN_SIZE.1).min(ah))
             } else {
-                fit_into((aw, ah), width, height)
+                fit(width, height)
             };
             (g.x.clamp(0, aw - w), g.y.clamp(0, ah - h), w, h)
         }
         None => {
             // A window that leaves its size to the system gets about what that gives.
-            let asked = if width <= 0 || height <= 0 { (aw / 4 * 3, ah / 4 * 3) } else { (width, height) };
-            let (w, h) = fit_into((aw, ah), asked.0, asked.1);
+            let (w, h) = if width <= 0 || height <= 0 { (aw / 4 * 3, ah / 4 * 3) } else { fit(width, height) };
             ((aw - w) / 2, (ah - h) / 2, w, h)
         }
     };
@@ -266,7 +277,9 @@ impl Tracker {
             } else if by_user || returned {
                 self.away = None;
             }
-            self.held = !by_user && !remembered && (self.held || evicted);
+            // Windows may temporarily put the window on the remembered display.
+            // Keep the hold through that refit and the chosen display's return.
+            self.held = !by_user && (self.held || evicted) && (!remembered || self.away.is_some());
         } else {
             self.held = !remembered && self.state.is_some();
         }
@@ -372,7 +385,7 @@ impl Memory {
         self.watch.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn restore(&self, size: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
+    fn restore(&self, size: (i32, i32), frame: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
         self.watch().requested = (size.0 > 0 && size.1 > 0).then_some(size);
         let all = displays();
         let saved = self.saved.as_ref();
@@ -382,7 +395,7 @@ impl Memory {
             }
             return None;
         };
-        let (x, y, width, height) = place(display, saved, size)?;
+        let (x, y, width, height) = place(display, saved, size, frame)?;
         let on = match &self.choice {
             Choice::Last => "its last display",
             Choice::Primary => "the primary display",
@@ -563,15 +576,15 @@ pub fn restore(
     {
         return None;
     }
-    memory.restore((width, height))
+    memory.restore((width, height), (0, 0))
 }
 
 /// [`restore`] for the layer's own window, which is only made to be presented
 /// to: a window of the title's that was never shown does not count.
-pub(crate) fn restore_own(width: i32, height: i32) -> Option<(i32, i32, i32, i32)> {
+pub(crate) fn restore_own(width: i32, height: i32, frame: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
     let memory = MEMORY.get()?;
     memory.opened.store(true, Ordering::Relaxed);
-    memory.restore((width, height))
+    memory.restore((width, height), frame)
 }
 
 /// `hwnd` is about to become the presentation window: where it is now is
@@ -646,7 +659,7 @@ mod tests {
     /// `super::place` on the display `saved` names.
     fn place(saved: &State, all: &[Display], size: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
         let display = gamedisplay::pick(&Choice::Last, Some(&saved.display), all)?;
-        super::place(display, Some(saved), size)
+        super::place(display, Some(saved), size, (0, 0))
     }
 
     #[test]
@@ -662,6 +675,22 @@ mod tests {
         assert_eq!(place(&saved, &moved, (3840, 2160)), Some((2660, 50, 1280, 720)));
         // It is gone.
         assert_eq!(place(&saved, &all[..1], (3840, 2160)), None);
+    }
+
+    #[test]
+    fn fit_the_client_before_adding_fixed_window_borders() {
+        let all = three();
+        let left = &all[1];
+        let requested = (3840, 2160);
+        let frame = (16, 39);
+        let restored = |saved: Option<&State>| super::place(left, saved, requested, frame);
+        for saved in [None, Some(&state(LEFT, None))] {
+            let (x, y, w, h) = restored(saved).unwrap();
+            assert_eq!((w - frame.0, h - frame.1), (1779, 1001));
+            assert_eq!((x, y), (-1858, 0));
+        }
+        let sized = state(LEFT, Some([100, 50, 1270, 730]));
+        assert_eq!(restored(Some(&sized)), Some((-1820, 50, 1270, 730)));
     }
 
     #[test]
@@ -699,10 +728,10 @@ mod tests {
         let all = three();
         let [main, left, right] = &all[..] else { unreachable!() };
         let saved = state(LEFT, Some([100, 50, 1280, 720]));
-        assert_eq!(super::place(left, Some(&saved), (1600, 900)), Some((-1820, 50, 1280, 720)));
+        assert_eq!(super::place(left, Some(&saved), (1600, 900), (0, 0)), Some((-1820, 50, 1280, 720)));
         for saved in [Some(&saved), None] {
-            assert_eq!(super::place(main, saved, (1600, 900)), Some((480, 250, 1600, 900)));
-            assert_eq!(super::place(right, saved, (3840, 2160)), Some((2596, 0, 1848, 1040)));
+            assert_eq!(super::place(main, saved, (1600, 900), (0, 0)), Some((480, 250, 1600, 900)));
+            assert_eq!(super::place(right, saved, (3840, 2160), (0, 0)), Some((2596, 0, 1848, 1040)));
         }
     }
 
@@ -810,6 +839,25 @@ mod tests {
     }
 
     #[test]
+    fn a_chosen_display_can_sleep_while_the_saved_one_is_the_fallback() {
+        let all = three();
+        let [main, _, right] = &all[..] else { unreachable!() };
+        let saved = state(MAIN, Some([30, 40, 800, 600]));
+        let mut t = Tracker::new(Some(saved.clone()), true);
+        t.see(&sight(right, right.work, Shape::Covering, Cause::Placed), &all);
+        for cause in [Cause::Moved, Cause::Placed] {
+            t.see(&sight(main, main.work, Shape::Covering, cause), &all[..2]);
+        }
+        t.see(&sight(right, right.work, Shape::Covering, Cause::Moved), &all);
+        assert_eq!(t.state, Some(saved));
+
+        // A later move by the player still changes the remembered display.
+        let left = &all[1];
+        t.see(&sight(left, left.work, Shape::Covering, Cause::Moved), &all);
+        assert_eq!(t.state, Some(state(LEFT, Some([30, 40, 800, 600]))));
+    }
+
+    #[test]
     fn opening_on_a_chosen_display_keeps_the_remembered_one() {
         let all = three();
         let [main, _, right] = &all[..] else { unreachable!() };
@@ -847,10 +895,10 @@ mod tests {
         let gone = Choice::Display(r"\\?\DISPLAY#GONE#uid9".into());
         for choice in [Choice::Primary, Choice::Display(primary.id.clone()), gone] {
             let memory = Memory::open(Some(folder.file()), choice, true);
-            assert_eq!(memory.restore((640, 480)), super::place(primary, None, (640, 480)));
+            assert_eq!(memory.restore((640, 480), (0, 0)), super::place(primary, None, (640, 480), (0, 0)));
         }
         let memory = Memory::open(Some(folder.file()), Choice::Last, true);
-        assert_eq!(memory.restore((640, 480)), None);
+        assert_eq!(memory.restore((640, 480), (0, 0)), None);
         assert!(!folder.file().exists());
     }
 

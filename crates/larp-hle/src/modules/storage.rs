@@ -11,7 +11,7 @@ use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, S_OK, add_ref, missing, put,
     put_string,
 };
-use crate::runtime;
+use super::service_title;
 
 pub const PROVIDER: Guid = Guid::new(
     0xf4fa_f4d4,
@@ -48,11 +48,11 @@ type This = *const Object;
 /// drive, so a host folder such as `C:\Users\..` would make it write to the
 /// root of `C:`. None (the path calls fail) before the title is set.
 fn folder() -> Option<String> {
-    let storage = runtime::title().storage;
+    let storage = &service_title().storage;
     if storage.as_os_str().is_empty() {
         return None;
     }
-    super::files::mount(&storage).map(|letter| format!("{letter}:\\"))
+    super::files::mount(storage).map(|letter| format!("{letter}:\\"))
 }
 
 extern "system" fn path_size(_: This, out: *mut usize) -> HRESULT {
@@ -64,7 +64,7 @@ extern "system" fn path_size(_: This, out: *mut usize) -> HRESULT {
 
 /// A buffer too small for the path fails with `E_FAIL`, the documented
 /// Xbox result (a PC gets `ERROR_INSUFFICIENT_BUFFER`).
-extern "system" fn path(_: This, size: usize, buffer: *mut u8, used: *mut usize) -> HRESULT {
+pub(crate) extern "system" fn path(_: This, size: usize, buffer: *mut u8, used: *mut usize) -> HRESULT {
     match folder() {
         Some(path) if size <= path.len() => E_FAIL,
         Some(path) => put_string(&path, size, buffer, used),
@@ -84,7 +84,7 @@ pub struct SpaceInfo {
     pub total: u64,
 }
 
-fn used_bytes(dir: &Path) -> u64 {
+pub(crate) fn used_bytes(dir: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
@@ -120,7 +120,7 @@ pub(crate) fn disk_free(dir: &Path) -> u64 {
 }
 
 fn space() -> SpaceInfo {
-    let title = runtime::title();
+    let title = service_title();
     let used = used_bytes(&title.storage);
     let free = title.storage_bytes.saturating_sub(used);
     SpaceInfo {
@@ -132,7 +132,7 @@ fn space() -> SpaceInfo {
     }
 }
 
-extern "system" fn space_info(_: This, out: *mut SpaceInfo) -> HRESULT {
+pub(crate) extern "system" fn space_info(_: This, out: *mut SpaceInfo) -> HRESULT {
     put(out, space())
 }
 

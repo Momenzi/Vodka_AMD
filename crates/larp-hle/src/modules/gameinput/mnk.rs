@@ -2688,6 +2688,8 @@ struct Mouse {
     pos_stick: [f32; 2],
     /// 0 = inactive, 1 = radial wheel, 2 = Alt right-stick, 3 = locked-camera minigame.
     pos_mode: u8,
+    /// The arrow over the weapon wheel, which picks in mode 1.
+    wheel_pointer: super::wheelpointer::WheelPointer,
     last: Option<Instant>,
     last_motion: Option<Instant>,
     centered: bool,
@@ -3221,6 +3223,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps, right_stick_active: boo
         if m.window != 0 {
             super::menumouse::cancel();
         }
+        m.wheel_pointer.close(std::ptr::null_mut());
         *m = Mouse::default();
         clear_wheel_inputs();
         forget_buttons();
@@ -3272,8 +3275,9 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps, right_stick_active: boo
     let rs_mouse_held = ui == UiMode::None && manual_stick_held(b, unlocked, held);
 
     // The title's look takes the mouse 1:1 in the world; on its menus (or when
-    // unlocked with F6) the cursor is free. On the weapon wheel (`Tab`), while
-    // holding `RightStickMouse` (`Alt`), or during a locked-camera minigame
+    // unlocked with F6) the cursor is free. On the weapon wheel (`Tab`) the arrow
+    // shows and picks (`wheelpointer`). While holding `RightStickMouse` (`Alt`),
+    // or during a locked-camera minigame
     // (hotwiring / lockpicking / fishing), the mouse drives a positional 360°
     // virtual right stick that holds its exact angle steady when you stop moving.
     let in_world = ui == UiMode::None && crate::mouselook::menu_or_paused().is_none();
@@ -3309,11 +3313,23 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps, right_stick_active: boo
     crate::mouselook::set_stick_routed(native_eligible && positional_stick);
     let native = native_eligible && !positional_stick;
     let elapsed = m.last.map_or(Duration::from_millis(8), |last| now.duration_since(last));
+    if pos_mode != 1 {
+        m.wheel_pointer.close(hwnd);
+    }
     if native {
         m.velocity = [0.0; 2];
         m.stick = [0.0; 2];
         m.pos_stick = [0.0; 2];
         m.pos_mode = 0;
+        m.centered = false;
+        m.last = Some(now);
+    } else if pos_mode == 1 {
+        // The arrow shows over the wheel and picks the box it is at.
+        let _ = crate::mouselook::take_stick_delta();
+        let keys = super::last_input() == Some(super::LastInput::KeyboardMouse);
+        m.pos_mode = pos_mode;
+        m.pos_stick = m.wheel_pointer.poll(hwnd, keys, right_stick_active);
+        m.stick = m.pos_stick;
         m.centered = false;
         m.last = Some(now);
     } else if positional_stick {
@@ -4031,7 +4047,7 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
                         }
                         tracing::info!(unlocked, "mouse and keyboard: cursor lock toggled (F6)");
                     }
-                    0x77 /* VK_F8 */ if crate::vehicle::auto_center_hook_active() => {
+                    0x77 /* VK_F8 */ if crate::vehicle::auto_center_hook_active() && !crate::vehicle::fastermp_takes_f8() => {
                         match edit_vehicle_auto_center(AutoCenterMode::cycled) {
                             Ok(_) => tracing::info!(
                                 mode = vehicle_auto_center_mode().as_str(),
@@ -4056,6 +4072,10 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
         }
         wm::WM_MOUSEWHEEL if !larp_gpu::pipeline::holding_input() => {
             wheel_scroll(hwnd, i32::from((wparam >> 16) as u16 as i16));
+        }
+        wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT && super::wheelpointer::shown() => {
+            show_arrow();
+            return Some(1);
         }
         wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT && hides_cursor() => {
             // SAFETY: a plain Win32 call on the window's thread.

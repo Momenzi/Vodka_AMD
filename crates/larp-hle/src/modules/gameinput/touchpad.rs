@@ -52,6 +52,21 @@ pub(super) const DS_WIDTH: u16 = 1920;
 pub(super) const DS_HEIGHT: u16 = 1080;
 pub(super) const DS4_WIDTH: u16 = 1920;
 pub(super) const DS4_HEIGHT: u16 = 943;
+/// Lower fifth of the DualShock 4 touchpad (`y >= 754` of `943`), directly
+/// above the symmetrical L3 and R3 sticks: while sticks or triggers are in
+/// use, gameplay contacts starting in this band are rejected as thumb brushes.
+const DS4_STICK_GUARD_Y: u16 = (DS4_HEIGHT * 4) / 5;
+
+/// Live physical controller state that guards gameplay touchpad gestures
+/// against accidental thumb brushes around the thumbsticks (#501).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PadActivity {
+    /// Either thumbstick click (`L3` or `R3`) is currently held.
+    pub stick_clicked: bool,
+    /// On DualShock 4, a trigger or stick is active off rest (`L2` aim, `R2`,
+    /// or stick deflection), arming the lower stick-rim swipe guard.
+    pub ds4_controls_active: bool,
+}
 
 /// Virtual D-pad pulse length emitted for a gameplay swipe: long enough to
 /// register at 30 fps (33 ms) across 8 ms polls, short enough to stay a tap.
@@ -427,10 +442,20 @@ impl TouchpadTracker {
         touchpad_clicked: bool,
         map_open: bool,
         settings_open: bool,
+        activity: PadActivity,
         now: Instant,
         gameplay: impl Fn() -> bool,
     ) -> TouchOutput {
-        let mut out = self.gestures(mode, packets, touchpad_clicked, map_open, settings_open, now, &gameplay);
+        let mut out = self.gestures(
+            mode,
+            packets,
+            touchpad_clicked,
+            map_open,
+            settings_open,
+            activity,
+            now,
+            &gameplay,
+        );
         if std::mem::take(&mut self.let_go) {
             out.clear_pulse = true;
         }
@@ -447,7 +472,16 @@ impl TouchpadTracker {
         settings_open: bool,
         now: Instant,
     ) -> TouchOutput {
-        self.update_with(mode, packets, touchpad_clicked, map_open, settings_open, now, || true)
+        self.update_with(
+            mode,
+            packets,
+            touchpad_clicked,
+            map_open,
+            settings_open,
+            PadActivity::default(),
+            now,
+            || true,
+        )
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -458,6 +492,7 @@ impl TouchpadTracker {
         touchpad_clicked: bool,
         map_open: bool,
         settings_open: bool,
+        activity: PadActivity,
         now: Instant,
         gameplay: &dyn Fn() -> bool,
     ) -> TouchOutput {
@@ -515,6 +550,13 @@ impl TouchpadTracker {
             return out;
         }
 
+        if !map_open && activity.stick_clicked {
+            self.pan = None;
+            self.pinch = None;
+            self.end_swipe();
+            out.clear_pulse = true;
+        }
+
         for &frame in packets.as_slice() {
             let (first, second) = frame.active_pair();
             let Some(p0) = first else {
@@ -546,11 +588,24 @@ impl TouchpadTracker {
             } else if !map_open && mode.swipes_enabled() {
                 self.pan = None;
                 self.pinch = None;
-                if second.is_some() {
+                if activity.stick_clicked {
+                    self.end_swipe();
+                    self.suppress_until_lift = true;
+                } else if second.is_some() {
                     self.was_multitouch = true;
                     self.end_swipe();
                 } else if !self.was_multitouch {
-                    self.handle_gameplay_swipe(frame, p0, now, gameplay, &mut out);
+                    let new_contact = !self.swipe.is_some_and(|s| s.id == p0.id);
+                    if new_contact
+                        && activity.ds4_controls_active
+                        && frame.height == DS4_HEIGHT
+                        && p0.y >= DS4_STICK_GUARD_Y
+                    {
+                        self.end_swipe();
+                        self.suppress_until_lift = true;
+                    } else {
+                        self.handle_gameplay_swipe(frame, p0, now, gameplay, &mut out);
+                    }
                 }
             }
         }
@@ -1018,7 +1073,16 @@ mod tests {
             .map(|&(at, finger)| {
                 let packets = parse_report(Sony::DualSense, &ds_usb_report(finger, None), false);
                 let now = from + Duration::from_millis(at);
-                let out = tracker.update_with(TouchpadMode::Full, &packets, false, false, false, now, || gameplay);
+                let out = tracker.update_with(
+                    TouchpadMode::Full,
+                    &packets,
+                    false,
+                    false,
+                    false,
+                    PadActivity::default(),
+                    now,
+                    || gameplay,
+                );
                 (if out.held_buttons != 0 { out.held_buttons } else { out.pulse_buttons }, out.clear_pulse)
             })
             .collect()
@@ -1256,5 +1320,175 @@ mod tests {
         assert_eq!(out_menu.pulse_buttons, 0);
         assert_eq!(out_menu.map_pan, [0.0, 0.0]);
         assert_eq!(out_menu.map_zoom, 0);
+    }
+
+    #[test]
+    fn ds4_combat_focus_stick_clicks_and_bottom_rim_brushes_do_not_fire_swipes() {
+        let _swipes = swipes();
+        let ds4_touch = |p0: Option<(u8, u16, u16)>| {
+            let mut usb = [0u8; 64];
+            usb[0] = 0x01;
+            usb[33] = 1;
+            usb[35..39].copy_from_slice(&match p0 {
+                Some((id, x, y)) => encode_point(true, id, x, y),
+                None => encode_point(false, 0, 0, 0),
+            });
+            usb[39..43].copy_from_slice(&encode_point(false, 0, 0, 0));
+            parse_report(Sony::DualShock4, &usb, false)
+        };
+        let t0 = Instant::now();
+        let mut tracker = TouchpadTracker::new();
+
+        // 1. Holding L2 to aim on DualShock 4 while a thumb grazes the lower
+        //    stick-rim band (y >= 754) on the way to L3+R3 must not emit a swipe.
+        let aiming = PadActivity {
+            stick_clicked: false,
+            ds4_controls_active: true,
+        };
+        assert_eq!(
+            tracker
+                .update_with(TouchpadMode::Full, &ds4_touch(Some((1, 450, 860))), false, false, false, aiming, t0, || true)
+                .pulse_buttons,
+            0
+        );
+        let slid = tracker.update_with(
+            TouchpadMode::Full,
+            &ds4_touch(Some((1, 1300, 420))),
+            false,
+            false,
+            false,
+            aiming,
+            t0 + Duration::from_millis(25),
+            || true,
+        );
+        assert_eq!(slid.pulse_buttons, 0);
+
+        // Full lift re-arms normal upper-pad swipes even while still aiming.
+        tracker.update_with(
+            TouchpadMode::Full,
+            &ds4_touch(None),
+            false,
+            false,
+            false,
+            aiming,
+            t0 + Duration::from_millis(40),
+            || true,
+        );
+        tracker.update_with(
+            TouchpadMode::Full,
+            &ds4_touch(Some((2, 400, 450))),
+            false,
+            false,
+            false,
+            aiming,
+            t0 + Duration::from_millis(50),
+            || true,
+        );
+        let intentional = tracker.update_with(
+            TouchpadMode::Full,
+            &ds4_touch(Some((2, 1350, 450))),
+            false,
+            false,
+            false,
+            aiming,
+            t0 + Duration::from_millis(80),
+            || true,
+        );
+        assert_eq!(intentional.pulse_buttons, RIGHT);
+
+        // 2. Clicking L3 or R3 without touching the pad clears any active pulse
+        //    and leaves the next intentional swipe armed once the click releases.
+        tracker.update_with(
+            TouchpadMode::Full,
+            &ds4_touch(None),
+            false,
+            false,
+            false,
+            PadActivity::default(),
+            t0 + Duration::from_millis(260),
+            || true,
+        );
+        let stick_only = PadActivity {
+            stick_clicked: true,
+            ds4_controls_active: true,
+        };
+        let cleared = tracker.update_with(
+            TouchpadMode::Full,
+            &ds4_touch(None),
+            false,
+            false,
+            false,
+            stick_only,
+            t0 + Duration::from_millis(270),
+            || true,
+        );
+        assert!(cleared.clear_pulse);
+        tracker.update_with(
+            TouchpadMode::Full,
+            &ds4_touch(Some((3, 400, 450))),
+            false,
+            false,
+            false,
+            PadActivity::default(),
+            t0 + Duration::from_millis(300),
+            || true,
+        );
+        let after_sprint = tracker.update_with(
+            TouchpadMode::Full,
+            &ds4_touch(Some((3, 1350, 450))),
+            false,
+            false,
+            false,
+            PadActivity::default(),
+            t0 + Duration::from_millis(340),
+            || true,
+        );
+        assert_eq!(after_sprint.pulse_buttons, RIGHT);
+
+        // 3. Clicking L3+R3 mid-swipe cancels the swipe, clears pulses, and
+        //    suppresses further movement until the finger lifts.
+        tracker.update_with(
+            TouchpadMode::Full,
+            &ds4_touch(None),
+            false,
+            false,
+            false,
+            PadActivity::default(),
+            t0 + Duration::from_millis(520),
+            || true,
+        );
+        tracker.update_with(
+            TouchpadMode::Full,
+            &ds4_touch(Some((4, 400, 450))),
+            false,
+            false,
+            false,
+            aiming,
+            t0 + Duration::from_millis(530),
+            || true,
+        );
+        let during_click = tracker.update_with(
+            TouchpadMode::Full,
+            &ds4_touch(Some((4, 1350, 450))),
+            false,
+            false,
+            false,
+            stick_only,
+            t0 + Duration::from_millis(550),
+            || true,
+        );
+        assert!(during_click.clear_pulse);
+        assert_eq!(during_click.pulse_buttons, 0);
+        let still_touching = tracker.update_with(
+            TouchpadMode::Full,
+            &ds4_touch(Some((4, 400, 100))),
+            false,
+            false,
+            false,
+            aiming,
+            t0 + Duration::from_millis(580),
+            || true,
+        );
+        assert_eq!(still_touching.pulse_buttons, 0);
     }
 }

@@ -99,22 +99,59 @@ impl FreeRuns {
 static BACKING_BYTES: AtomicU64 = AtomicU64::new(0);
 static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 
-// Bound total direct-slab backing directly instead of refusing on DXGI
-// target pressure: falling back to 64 KiB-aligned owned slabs costs more VRAM
-// once ~65 small buffers miss, which hits 8 GB cards and the 12 GB FG reserve.
-fn may_grow_slab(live: u64, backing: u64, budget: u64) -> bool {
-    let cap = (budget / 16).clamp(64 << 20, 256 << 20);
+const CALM_CAP_MIN: u64 = 64 << 20;
+const CALM_CAP_MAX: u64 = 256 << 20;
+const CALM_SLACK: u64 = 32 << 20;
+
+const PRESSURE_CAP_MIN: u64 = 48 << 20;
+const PRESSURE_CAP_MAX: u64 = 96 << 20;
+const PRESSURE_SLACK: u64 = 8 << 20;
+
+// Keep calm-headroom ReBAR slab limits when VRAM is below target, tighten the
+// ceiling and slack once VRAM reaches target (or exceeds 85% of target on a
+// tight budget), and block new slab growth past budget so overflow small
+// copies fall back without pushing render targets over PCIe.
+fn may_grow_slab(
+    live: u64,
+    backing: u64,
+    figures: Option<crate::cardmem::Figures>,
+    tight: bool,
+) -> bool {
     let next = backing.saturating_add(SLAB_SIZE);
-    next <= cap && next <= live.saturating_mul(2).saturating_add(32 << 20)
+    if let Some(f) = crate::cardmem::pressure_figures(figures) {
+        if f.over_budget() {
+            return false;
+        }
+        let target = f.target();
+        let tight_past_85_pct =
+            tight && u128::from(f.used) * 100 > u128::from(target) * 85;
+        if f.used >= target || tight_past_85_pct {
+            let cap = (f.budget / 64).clamp(PRESSURE_CAP_MIN, PRESSURE_CAP_MAX);
+            let slack_cap = live
+                .saturating_add(live / 2)
+                .saturating_add(PRESSURE_SLACK);
+            return next <= cap && next <= slack_cap;
+        }
+    }
+    let budget = figures.map_or(0, |f| f.budget);
+    let cap = (budget / 16).clamp(CALM_CAP_MIN, CALM_CAP_MAX);
+    next <= cap && next <= live.saturating_mul(2).saturating_add(CALM_SLACK)
 }
 
 struct SlabCharge<'a>(&'a AtomicU64);
 
 impl<'a> SlabCharge<'a> {
-    fn reserve(bytes: &'a AtomicU64, live: u64, budget: u64) -> Option<Self> {
-        bytes.fetch_update(Relaxed, Relaxed, |current| {
-            may_grow_slab(live, current, budget).then(|| current + SLAB_SIZE)
-        }).ok()?;
+    fn reserve(
+        bytes: &'a AtomicU64,
+        live: u64,
+        figures: Option<crate::cardmem::Figures>,
+        tight: bool,
+    ) -> Option<Self> {
+        bytes
+            .fetch_update(Relaxed, Relaxed, |current| {
+                may_grow_slab(live, current, figures, tight).then(|| current + SLAB_SIZE)
+            })
+            .ok()?;
         Some(Self(bytes))
     }
 }
@@ -381,8 +418,10 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
     let (slab_id, offset, buffer, slab_data, gpu, needs_zero) = match hit {
         Some(h) => h,
         None => {
-            let budget = crate::cardmem::figures().map_or(0, |f| f.budget);
-            let charge = SlabCharge::reserve(&BACKING_BYTES, LIVE_BYTES.load(Relaxed), budget)?;
+            let figures = crate::cardmem::figures();
+            let tight = crate::cardmem::tight_budget();
+            let charge =
+                SlabCharge::reserve(&BACKING_BYTES, LIVE_BYTES.load(Relaxed), figures, tight)?;
             // Allocate a fresh 4 MiB GPU_UPLOAD buffer outside the pool lock.
             let (buf, data) = host
                 .direct_slab_buffer(SLAB_SIZE)
@@ -614,22 +653,142 @@ pub(crate) mod tests {
         assert_eq!(pick(&full), Some(2));
     }
 
+    fn card_figures(budget: u64, used: u64) -> crate::cardmem::Figures {
+        crate::cardmem::Figures {
+            budget,
+            system: budget,
+            used,
+        }
+    }
+
     #[test]
-    fn may_grow_slab_enforces_backing_cap_and_live_limits() {
+    fn may_grow_slab_enforces_backing_cap_and_live_limits_in_calm_headroom() {
         let mib = 1 << 20;
         for (budget, cap) in [(512, 64), (2048, 128), (8192, 256)] {
-            assert!(may_grow_slab(cap * mib, cap * mib - SLAB_SIZE, budget * mib));
-            assert!(!may_grow_slab(cap * mib, cap * mib, budget * mib));
+            let calm = Some(card_figures(budget * mib, 0));
+            assert!(may_grow_slab(cap * mib, cap * mib - SLAB_SIZE, calm, false));
+            assert!(!may_grow_slab(cap * mib, cap * mib, calm, false));
         }
-        assert!(may_grow_slab(0, 0, 8 << 30));
-        assert!(may_grow_slab(2 * mib, 32 * mib, 8 << 30));
-        assert!(!may_grow_slab(2 * mib - 1, 32 * mib, 8 << 30));
+        let eight_gib = Some(card_figures(8 << 30, 2 << 30));
+        assert!(may_grow_slab(0, 0, eight_gib, false));
+        assert!(may_grow_slab(2 * mib, 32 * mib, eight_gib, false));
+        assert!(!may_grow_slab(2 * mib - 1, 32 * mib, eight_gib, false));
+
+        // Unknown or zero-budget DXGI samples keep the calm 64 MiB default cap.
+        for unknown in [None, Some(card_figures(0, 8 << 30))] {
+            assert!(may_grow_slab(64 * mib, 64 * mib - SLAB_SIZE, unknown, true));
+            assert!(!may_grow_slab(64 * mib, 64 * mib, unknown, false));
+            assert!(may_grow_slab(2 * mib, 32 * mib, unknown, true));
+            assert!(!may_grow_slab(2 * mib - 1, 32 * mib, unknown, true));
+        }
+
+        // Non-tight cards preserve 100% of calm-headroom behavior right up to target() - 1.
+        let twelve_gib = card_figures(12 << 30, 0);
+        let just_below_target = Some(card_figures(12 << 30, twelve_gib.target() - 1));
+        assert!(may_grow_slab(256 * mib, 256 * mib - SLAB_SIZE, just_below_target, false));
+        assert!(may_grow_slab(2 * mib, 32 * mib, just_below_target, false));
+    }
+
+    #[test]
+    fn may_grow_slab_caps_ceiling_and_tightens_slack_at_target_or_tight_85_percent() {
+        let mib = 1 << 20;
+
+        // Verify (budget / 64).clamp(48 MiB, 96 MiB) ceiling at used >= target().
+        for (budget_mib, expected_cap_mib) in [(2048, 48), (5226, 81), (8192, 96), (12288, 96)] {
+            let budget = budget_mib * mib;
+            let base = card_figures(budget, 0);
+            let target = base.target();
+            let cap = expected_cap_mib * mib;
+            for used in [target, target + 1, budget] {
+                let at_target = Some(card_figures(budget, used));
+                assert!(
+                    may_grow_slab(cap, cap - SLAB_SIZE, at_target, false),
+                    "budget={budget_mib} MiB used={used}"
+                );
+                assert!(
+                    !may_grow_slab(cap, cap - (3 * mib), at_target, false),
+                    "budget={budget_mib} MiB must cap at {expected_cap_mib} MiB"
+                );
+            }
+        }
+
+        // Verify tightened slack limit: next <= live * 3 / 2 + 8 MiB.
+        let budget = 8 << 30;
+        let target = card_figures(budget, 0).target();
+        let pressured = Some(card_figures(budget, target));
+        assert!(may_grow_slab(0, 4 * mib, pressured, false));
+        assert!(!may_grow_slab(0, 8 * mib, pressured, false));
+        // At live = 16 MiB, slack ceiling is 24 + 8 = 32 MiB (next = 32 MiB fits, 36 MiB refuses).
+        assert!(may_grow_slab(16 * mib, 28 * mib, pressured, false));
+        assert!(!may_grow_slab(16 * mib, 32 * mib, pressured, false));
+        assert!(!may_grow_slab(16 * mib - 2, 28 * mib, pressured, false));
+
+        // Tight budgets engage the same cap once past 85% of target(), while calm below/at 85%.
+        let exact_85_pct = (u128::from(target) * 85 / 100) as u64;
+        let at_85 = Some(card_figures(budget, exact_85_pct));
+        let past_85 = Some(card_figures(budget, exact_85_pct + 1));
+        assert!(may_grow_slab(256 * mib, 256 * mib - SLAB_SIZE, at_85, true));
+        assert!(may_grow_slab(256 * mib, 256 * mib - SLAB_SIZE, past_85, false));
+        assert!(!may_grow_slab(256 * mib, 96 * mib, past_85, true));
+        assert!(may_grow_slab(96 * mib, 96 * mib - SLAB_SIZE, past_85, true));
+        assert!(!may_grow_slab(0, 8 * mib, past_85, true));
+    }
+
+    #[test]
+    fn may_grow_slab_blocks_growth_over_budget_while_preserving_existing_slab_fallback_invariants() {
+        let mib = 1 << 20;
+        let budget = 8 << 30;
+        let over_budget = Some(card_figures(budget, budget + 1));
+
+        // Block all new ReBAR slab growth when over budget, even from zero or high live counts.
+        for (live, backing) in [(0, 0), (4 * mib, 4 * mib), (32 * mib, 32 * mib)] {
+            for tight in [false, true] {
+                assert!(!may_grow_slab(live, backing, over_budget, tight));
+            }
+        }
+
+        // Existing calm-allocated slabs continue serving slices and draining cleanly while
+        // SlabCharge::reserve refuses new slabs without leaking BACKING_BYTES.
+        let backing = AtomicU64::new(0);
+        let calm = Some(card_figures(budget, 2 << 30));
+        let first_charge = SlabCharge::reserve(&backing, 0, calm, true).expect("calm slab");
+        let second_charge =
+            SlabCharge::reserve(&backing, 2 * mib, calm, true).expect("second calm slab");
+        assert_eq!(backing.load(Relaxed), 8 * mib);
+
+        let mut existing = SlabRanges::default();
+        assert_eq!(existing.take(ALIGN), Some((0, false)));
+        assert!(
+            SlabCharge::reserve(&backing, ALIGN, over_budget, true).is_none(),
+            "overflow past existing slabs falls back instead of growing ReBAR over budget"
+        );
+        assert_eq!(backing.load(Relaxed), 8 * mib);
+
+        // Existing slab still satisfies in-slab takes and fence retirement while over budget.
+        assert_eq!(existing.take(ALIGN), Some((ALIGN, false)));
+        existing.retire();
+        existing.retire();
+        assert!(!existing.reclaim(0, ALIGN));
+        assert!(existing.reclaim(ALIGN, ALIGN));
+
+        // Releasing empty slabs shrinks BACKING_BYTES; once back under target/pressure limits,
+        // reservation succeeds again.
+        drop(second_charge);
+        assert_eq!(backing.load(Relaxed), 4 * mib);
+        let at_target = Some(card_figures(budget, card_figures(budget, 0).target()));
+        let resumed =
+            SlabCharge::reserve(&backing, 0, at_target, true).expect("within 8 MiB pressure slack");
+        assert_eq!(backing.load(Relaxed), 8 * mib);
+        assert!(SlabCharge::reserve(&backing, 0, at_target, true).is_none());
+        drop((first_charge, resumed));
+        assert_eq!(backing.load(Relaxed), 0);
     }
 
     #[test]
     fn concurrent_growth_reserves_the_last_slot_only_once_and_returns_it_on_drop() {
         let bytes = AtomicU64::new(28 << 20);
-        let reserve = || SlabCharge::reserve(&bytes, 0, 8 << 30);
+        let calm = Some(card_figures(8 << 30, 2 << 30));
+        let reserve = || SlabCharge::reserve(&bytes, 0, calm, false);
         std::thread::scope(|scope| {
             let other = scope.spawn(reserve);
             let ours = reserve();

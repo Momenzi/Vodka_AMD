@@ -151,11 +151,110 @@ fn outstanding_guards_block_descriptor_rewrites_and_target_eviction() {
     assert_eq!(free_slot(&slots), None);
     held.remove(3);
     assert_eq!(free_slot(&slots), Some(3));
-    let sets = [Some(Arc::new(1)), Some(Arc::new(2))];
+    let mut sets = [Some(Arc::new(1)), Some(Arc::new(2))];
     let mut guards = sets.clone();
-    assert_eq!(target_slot(&sets, |n| *n == 2), Some(1));
-    assert_eq!(target_slot(&sets, |n| *n == 3), None);
+    assert_eq!(target_slot(&mut sets, |n| *n == 2), Some(1));
+    assert_eq!(target_slot(&mut sets, |n| *n == 3), None);
     drop(guards[0].take());
-    assert_eq!(target_slot(&sets, |n| *n == 3), Some(0));
-    assert_eq!(target_slot(&sets, |n| *n == 2), Some(1));
+    assert_eq!(target_slot(&mut sets, |n| *n == 3), Some(0));
+    assert_eq!(target_slot(&mut sets, |n| *n == 2), Some(1));
+}
+
+fn resize_while_held<T>(
+    old: T,
+    current: T,
+    is_current: impl Fn(&T) -> bool,
+    retire: impl FnOnce(),
+) {
+    let hold = Arc::new(old);
+    let stale = Arc::downgrade(&hold);
+    let mut targets = [Some(hold.clone()), None];
+    assert!(trim_idle(&mut targets));
+    let index = target_slot(&mut targets, &is_current).unwrap();
+    assert_eq!(index, 1);
+    targets[index] = Some(Arc::new(current));
+    let selected = Arc::downgrade(targets[index].as_ref().unwrap());
+    assert_eq!(target_slot(&mut targets, &is_current), Some(index));
+    assert!(targets[0].is_some());
+    retire();
+    drop(hold);
+    assert_eq!(target_slot(&mut targets, &is_current), Some(index));
+    assert!(selected.upgrade().is_some());
+    assert!(
+        stale.upgrade().is_none(),
+        "retired layout still owns its textures"
+    );
+}
+
+#[test]
+fn resize_reclaims_old_layout_on_a_cache_hit() {
+    resize_while_held(1, 2, |&id| id == 2, || {});
+}
+
+#[test]
+#[ignore = "requires a hardware D3D12 adapter"]
+fn resize_reclaims_old_layout_after_d3d12_fence() -> windows::core::Result<()> {
+    use std::time::{Duration, Instant};
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Dxgi::*;
+
+    // SAFETY: standalone hardware device, no NGX or game resources.
+    unsafe {
+        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+        let adapter: IDXGIAdapter1 =
+            factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)?;
+        assert_eq!(
+            adapter.GetDesc1()?.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32,
+            0
+        );
+        let mut device = None;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        let device: ID3D12Device = device.unwrap();
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&Default::default())?;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let texture = |width| {
+            let mut resource: Option<ID3D12Resource> = None;
+            let mut d = inputs()[2];
+            d.Width = width;
+            d.Height = 128;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &d,
+                    WRITE,
+                    None,
+                    &mut resource,
+                )
+                .unwrap();
+            resource.unwrap()
+        };
+        let old = texture(256);
+        let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
+        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None)?;
+        list.ResourceBarrier(&[transition(&old, WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        let _readback = crate::capture::read_back(&device, &list, &old).unwrap();
+        list.Close()?;
+        queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+        resize_while_held(
+            old,
+            texture(128),
+            |r| r.GetDesc().Width == 128,
+            || {
+                queue.Signal(&fence, 1).unwrap();
+                let start = Instant::now();
+                while fence.GetCompletedValue() == 0 {
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    std::thread::yield_now();
+                }
+                assert_eq!(fence.GetCompletedValue(), 1);
+            },
+        );
+    }
+    Ok(())
 }

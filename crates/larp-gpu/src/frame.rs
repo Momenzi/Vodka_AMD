@@ -847,8 +847,11 @@ pub(crate) extern "system" fn wait(
         (Duration::ZERO, Duration::ZERO)
     };
     if hr == S_OK {
-        if split.is_none() && let Some(mut pacer) = sample {
-            pacer.released(Instant::now());
+        if split.is_none()
+            && let (Some(mut sample), Some(owner)) = (sample, &pacer)
+            && sample.released(Instant::now())
+        {
+            clock().publish_holding(owner, false);
         }
         let mut clock = clock();
         clock.complete(index, generation, &plan, now);

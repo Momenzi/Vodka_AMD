@@ -95,6 +95,8 @@ pub(crate) struct Readback {
     coherent: bool,
     /// False once released. Holds release off while a landing is writing.
     alive: Mutex<bool>,
+    /// Serialize lock boundaries with delivery, never with a GPU wait.
+    open: Mutex<Open>,
     /// Its copy on the card, once made (the check's compares).
     #[cfg(feature = "diagnostics")]
     copy: Mutex<Weak<Shadow>>,
@@ -333,6 +335,7 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         #[cfg(feature = "diagnostics")]
         coherent,
         alive: Mutex::new(true),
+        open: Mutex::default(),
         #[cfg(feature = "diagnostics")]
         copy: Mutex::new(Weak::new()),
         buffers: Mutex::default(),
@@ -577,6 +580,31 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
     last.defer_readback_backs(backs);
 }
 
+/// The expected bytes while the title has a pointer. A hash alone cannot
+/// distinguish a write to a gap from one overwritten by a partial landing.
+#[derive(Default)]
+struct Open {
+    locks: usize,
+    expected: Option<Vec<u8>>,
+}
+
+impl Open {
+    fn begin(&mut self, rb: &Readback) {
+        if self.locks == 0 {
+            let mut bytes = vec![0; rb.len];
+            self.expected = crate::host::read_title(rb.start as *const u8, &mut bytes).then_some(bytes);
+        }
+        self.locks += 1;
+    }
+
+    fn end(&mut self) {
+        self.locks = self.locks.saturating_sub(1);
+        if self.locks == 0 {
+            self.expected = None;
+        }
+    }
+}
+
 /// The hash of the object's title memory now; `None` if not readable.
 fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
     thread_local! {
@@ -620,8 +648,14 @@ pub(crate) fn land(backs: Vec<Back>) {
             once!("a readback object's read-back buffer could not be mapped: not written");
             continue;
         }
+        let mut open = rb.open.lock().unwrap_or_else(|e| e.into_inner());
         rb.begin_land();
         for &(from, to) in &c.ranges {
+            if let Some(bytes) = &mut open.expected {
+                // SAFETY: only these ranges were copied into the mapped buffer.
+                let source = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(from), to - from) };
+                bytes[from..to].copy_from_slice(source);
+            }
             let at = rb.start + from;
             let len = to - from;
             crate::watch::our_write(at, len, || {
@@ -638,9 +672,16 @@ pub(crate) fn land(backs: Vec<Back>) {
         });
         // SAFETY: mapped above; nothing written.
         unsafe { c.buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
-        // The whole object as the layer leaves it: what a lock's close and
-        // the check compare title memory with.
-        rb.finish_land(direct_hash.or_else(|| title_hash(rb)));
+        // While locked, the untouched gaps in title memory may already
+        // contain CPU edits that still need to reach the card.
+        rb.finish_land(direct_hash.or_else(|| {
+            if open.locks == 0 {
+                title_hash(rb)
+            } else {
+                open.expected.as_ref().map(|bytes| *blake3::hash(bytes).as_bytes())
+            }
+        }));
+        drop(open);
         rb.landed_sent.store(back.frame + 1, Relaxed);
         #[cfg(feature = "diagnostics")]
         rb.landings.fetch_add(1, Relaxed);
@@ -652,6 +693,10 @@ pub(crate) fn land(backs: Vec<Back>) {
 /// `bytes`, the object's title memory, went up to its card copy
 /// (`crate::shadow`'s uploads): what the layer left on the card.
 pub(crate) fn sent_up(rb: &Readback, bytes: &[u8]) {
+    let mut open = rb.open.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(expected) = &mut open.expected {
+        expected.copy_from_slice(bytes);
+    }
     rb.finish_upload(*blake3::hash(bytes).as_bytes());
 }
 
@@ -659,8 +704,9 @@ pub(crate) fn sent_up(rb: &Readback, bytes: &[u8]) {
 
 /// `tex_lock` returned true on the readback object `rb`; `read`: mode 1
 /// (`gbuf_readback_try_lock` sets it). A read finds title memory as it is,
-/// the newest copy landed, and is counted by what that is; nothing waits.
+/// the newest copy landed, without waiting for the GPU.
 pub(crate) fn locked(rb: &Readback, read: bool) {
+    rb.open.lock().unwrap_or_else(|e| e.into_inner()).begin(rb);
     if !read {
         add(WRITE_LOCKS, 1);
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -709,7 +755,11 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
 /// write, which goes up whole to the card ahead of the next submission.
 pub(crate) fn closing(rb: &Readback) {
     add(CLOSES, 1);
-    match rb.compare_seqlocked(|| title_hash(rb)) {
+    let mut open = rb.open.lock().unwrap_or_else(|e| e.into_inner());
+    open.end();
+    let compared = rb.compare_seqlocked(|| title_hash(rb));
+    drop(open);
+    match compared {
         Compared::NotJudged => {
             add(CLOSE_NOT_JUDGED, 1);
             return;

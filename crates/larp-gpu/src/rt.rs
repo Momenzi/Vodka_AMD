@@ -96,6 +96,7 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
+pub(crate) mod nvapi;
 mod prebuild;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -166,6 +167,8 @@ struct Ready {
     prebuild: Option<Box<prebuild::Memo>>,
     device: ID3D12Device5,
     rt_host: &'static crate::vendor::HostPolicy,
+    op98_native: bool,
+    elide_positions: bool,
     decode: Pass,
     positions: Pass,
     /// The empty top level (built and run before anything could bind it),
@@ -181,17 +184,28 @@ struct Ready {
     copies: Copies,
 }
 
+impl Ready {
+    #[inline]
+    fn nvapi_triangles(&self, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> bool {
+        self.op98_native
+            && !geometries.is_empty()
+            && geometries
+                .iter()
+                .all(|g| g.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES)
+    }
+}
+
 /// The positions' pool and passes.
 struct Copies {
-    /// The pool, held for the process's life (the passes and binds use `gpu`): a reserved
-    /// buffer mapped where its ranges lie ([`Range`]), or one made whole.
-    _pool: ID3D12Resource,
+    /// The pool, held for the process's life when position copies are active
+    /// (`None` when NVAPI op98 elides BLAS position copies).
+    _pool: Option<ID3D12Resource>,
     gpu: u64,
     /// Our pass that writes a bottom level's copy ([`TRIANGLES`]).
-    triangles: Pass,
+    triangles: Option<Pass>,
     /// Our pass that copies a range of the pool to another ([`COPY`]).
-    copy: Pass,
-    /// [`INSTANCES`], which also writes the instance array.
+    copy: Option<Pass>,
+    /// [`INSTANCES`], which also writes the instance array when copies are active.
     instances: Pass,
 }
 
@@ -218,6 +232,9 @@ pub(crate) enum Lighting {
 }
 
 pub(crate) fn lighting() -> Lighting {
+    if !off() && !crate::shader_replace::traces() {
+        return Lighting::Warning("Ray tracing shaders are missing");
+    }
     lighting_status(
         off() || no_rt(),
         matches!(READY.get(), Some(None)),
@@ -381,10 +398,15 @@ fn make_ready() -> Option<Ready> {
         return None;
     }
     let device = host.device.cast::<ID3D12Device5>().ok()?;
+    let op98_native = !off() && nvapi::warm(&host.device);
+    let elide_positions = op98_native
+        && nvapi::elide_copies_requested()
+        && !crate::full_pt::enabled()
+        && !crate::shader_replace::active_replacements_read_positions();
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
     let positions = pass(&host.device, "quantised positions", POSITIONS, &POSITIONS_ROOT)?;
     let size = pool_bytes();
-    let Some(copies) = make_copies(&host.device, size) else {
+    let Some(copies) = make_copies(&host.device, size, elide_positions) else {
         tracing::warn!(
             mb = size >> 20,
             "host ray tracing: the positions' pool or passes could not be made (its size: LARP_RT_POSITIONS_MB)"
@@ -392,7 +414,18 @@ fn make_ready() -> Option<Ready> {
         return None;
     };
     if !off() {
-        tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
+        if elide_positions {
+            tracing::info!(
+                saved_reserve_mb = size >> 20,
+                "host ray tracing: on, native NVAPI op98 triangle-vertex fetch active; BLAS position-copy pool elided"
+            );
+        } else {
+            tracing::info!(
+                mb = size >> 20,
+                op98_native,
+                "host ray tracing: on, the triangles' positions are copied into a pool"
+            );
+        }
     }
     let dwords = COUNTS_DWORDS;
     let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
@@ -407,6 +440,8 @@ fn make_ready() -> Option<Ready> {
         prebuild: prebuild::Memo::configured(),
         device,
         rt_host: crate::vendor::policy(),
+        op98_native,
+        elide_positions,
         decode,
         positions,
         empty,
@@ -424,11 +459,23 @@ fn make_ready() -> Option<Ready> {
 /// is promoted to it from the common state at its first use in a list) and its passes. The
 /// pool is a reserved buffer ([`Sparse`], chunks of [`POOL_CHUNK`]): a run uses what its
 /// triangles need of it, and its offsets stay where they are. Where one cannot be made it is
-/// made whole.
-fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
+/// made whole. When `elide_positions` is true, neither the pool nor the triangle/copy passes
+/// are allocated.
+fn make_copies(device: &ID3D12Device, size: u64, elide_positions: bool) -> Option<Copies> {
+    let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
+    if elide_positions {
+        WHOLE_POSITIONS.store(0, Ordering::Relaxed);
+        *ranges() = None;
+        return Some(Copies {
+            _pool: None,
+            gpu: 0,
+            triangles: None,
+            copy: None,
+            instances,
+        });
+    }
     let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
-    let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
     let sparse = if off() {
         None
@@ -450,7 +497,13 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
     WHOLE_POSITIONS.store(if sparse.is_none() { size } else { 0 }, Ordering::Relaxed);
     *ranges() = Some(Pool::new(size, sparse));
-    Some(Copies { _pool: pool, gpu, triangles, copy, instances })
+    Some(Copies {
+        _pool: Some(pool),
+        gpu,
+        triangles: Some(triangles),
+        copy: Some(copy),
+        instances,
+    })
 }
 
 /// The first dwords of the counts buffer: the sites' counters, the instance misses, then the
@@ -4097,9 +4150,10 @@ fn heap_counts() -> [u64; 7] {
     [host, empty, h(H_RETIRED), h(H_RUN), h(H_UNREADY), h(H_DISPATCHES), h(H_NONE_SHOWN)]
 }
 
-/// The pool's address ([`SLOT_POOL`]); `None` before [`Ready`] is made.
+/// The pool's address ([`SLOT_POOL`]); `None` before [`Ready`] is made or when elided.
 pub(crate) fn pool() -> Option<u64> {
-    Some(made()?.copies.gpu)
+    let r = made()?;
+    (!r.elide_positions && r.copies.gpu != 0).then_some(r.copies.gpu)
 }
 
 /// The host address of the sites' counters (`larp_shader::emit::sites::SLOT_RT_COUNTS`).
@@ -5220,11 +5274,14 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // `from`, `dest` when distinct from `from` (ordering against prior reads/writes
         // to a reused destination buffer on the same list), and `pool` when the positions
         // copy dispatch runs (RAW/WAR on `ready.copies._pool`).
-        let copy_positions = from_range.is_some() && range.is_some();
+        let copy_positions = from_range.is_some()
+            && range.is_some()
+            && ready.copies.copy.is_some()
+            && ready.copies._pool.is_some();
         let (pre_targets, pre_len) = pre_copy_uav_targets(
             &from_resource,
             &resource,
-            copy_positions.then_some(&ready.copies._pool),
+            copy_positions.then(|| ready.copies._pool.as_ref()).flatten(),
         );
         let pre_barriers = pre_targets.map(pool_uav_barrier);
         // SAFETY: an open list; both structures (and the process-lifetime positions pool)
@@ -5237,9 +5294,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
             });
         }
-        if let (Some(f), Some(r)) = (&from_range, &range) {
+        if let (Some(f), Some(r), Some(copy_pass)) = (&from_range, &range, ready.copies.copy.as_ref()) {
             let copies = &ready.copies;
-            copies.copy.bind(l);
+            copy_pass.bind(l);
             let quads = (f.len / 16) as u32;
             let groups = quads.div_ceil(64).clamp(1, MOST_GROUPS);
             // SAFETY: an open list; the pool lives as long as the process, both ranges while
@@ -5256,8 +5313,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
         // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
         unsafe {
-            if copy_positions {
-                l4.ResourceBarrier(&[pool_uav_barrier(&resource), pool_uav_barrier(&ready.copies._pool)]);
+            if let Some(pool) = ready.copies._pool.as_ref().filter(|_| copy_positions) {
+                l4.ResourceBarrier(&[pool_uav_barrier(&resource), pool_uav_barrier(pool)]);
             } else {
                 l4.ResourceBarrier(&[pool_uav_barrier(&resource)]);
             }
@@ -6784,11 +6841,11 @@ fn record_jobs(
     }
     let scoped = scoped_rt_barriers();
     let inputs = inputs.iter().copied();
-    let pool = &ready.copies._pool;
+    let pool = ready.copies._pool.as_ref();
     let has_instances = jobs.iter().any(|j| j.instances.is_some());
     // A decoder can be the first pass even in a mixed BLAS/TLAS batch.
     // In that case InstanceBatch skips its own initial pool/counter wait.
-    let preparation = || rt_barriers(scoped, inputs.clone().chain([pool]).chain(has_instances.then_some(&ready.counts)));
+    let preparation = || rt_barriers(scoped, inputs.clone().chain(pool).chain(has_instances.then_some(&ready.counts)));
     // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex): one buffer for
     // the call.
     let decoded: u64 = jobs
@@ -6993,11 +7050,13 @@ fn record_jobs(
                     discard_previous(job.dest, previous.as_ref());
                     continue;
                 }
-                // Even an empty TLAS may be bound before a later nonempty build.
-                job.array = instance_array(job.dest, u64::from(job.count) * 4);
-                if job.array.is_none() {
-                    discard_previous(job.dest, previous.as_ref());
-                    continue;
+                if !ready.elide_positions {
+                    // Even an empty TLAS may be bound before a later nonempty build.
+                    job.array = instance_array(job.dest, u64::from(job.count) * 4);
+                    if job.array.is_none() {
+                        discard_previous(job.dest, previous.as_ref());
+                        continue;
+                    }
                 }
             }
             let (holds, ranges) = instances.map_or((None, None), |t| {
@@ -7061,6 +7120,8 @@ fn record_jobs(
             // build: positions of before, bounded by that copy's own counts.
             let range = if job.top {
                 job.array.clone()
+            } else if ready.elide_positions {
+                None
             } else {
                 let (len, triangles) = copy_len(&job.geometries);
                 let own = previous.as_ref()
@@ -7200,29 +7261,38 @@ fn record_jobs(
     let mut instances_prepared = InstanceBatch::default();
     let mut bound_table = None;
     let mut table_cursor = 0;
+    let write_array = !ready.elide_positions;
     for (_, k, _) in &descs {
         let Some(table) = next_indexed(&tables, &mut table_cursor, *k) else { continue };
         let job = &jobs[*k];
         let (source, bias) = job.instances.unwrap();
-        let array = job.array.as_ref().unwrap();
+        let array_at = if write_array {
+            job.array.as_ref().unwrap().at
+        } else {
+            u64::MAX - (*k as u64)
+        };
         let addresses = table.addresses;
         if bound_table != Some(addresses) && !table.live.awaited.is_empty() && table.live.gpu.is_some() {
             let live = table.live.clone();
             l.defer_host(move || live.settle());
         }
-        let (first, synchronize) = instances_prepared.push(array.at, passes);
+        let (first, synchronize) = instances_prepared.push(array_at, passes);
         if first {
             ready.copies.instances.bind(l);
             l.keep(&ready.counts);
         }
-        let array_gpu = ready.copies.gpu + array.at;
+        let array_gpu = if write_array {
+            ready.copies.gpu + array_at
+        } else {
+            ready.counts_gpu
+        };
         // Transfer ownership before dispatch. Rejected tables never reach
         // this point and can return without waiting for a list reset.
         written.push(table.out.take().expect("one dispatch per instance table").hold(l));
         let out_gpu = table.gpu;
         // SAFETY: an open list, live buffers.
         unsafe {
-            let constants = [job.count, table.live.entries, bias, 0];
+            let constants = [job.count, table.live.entries, bias, u32::from(write_array)];
             l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
             if bound_table != Some(addresses) {
@@ -7242,11 +7312,17 @@ fn record_jobs(
                 InstanceWait::None => {}
                 // The title may have produced the input descriptors by compute.
                 InstanceWait::PriorWork => l.list.ResourceBarrier(&preparation()),
-                InstanceWait::SameArray => l.list.ResourceBarrier(&[pool_uav_barrier(&ready.copies._pool)]),
+                InstanceWait::SameArray => {
+                    if let Some(pool) = pool {
+                        l.list.ResourceBarrier(&[pool_uav_barrier(pool)]);
+                    }
+                }
             }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
-        POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
+        if write_array {
+            POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
+        }
         passes = true;
     }
     if !written.is_empty() {
@@ -7263,7 +7339,13 @@ fn record_jobs(
     // traversals of the destinations. Always order those before overwriting.
     let destinations = build_resources.iter().chain(scratch.as_ref());
     let mut before = if !passes {
-        rt_barriers(scoped, destinations.clone().chain(inputs.clone()).chain((!writes.is_empty()).then_some(pool)))
+        rt_barriers(
+            scoped,
+            destinations
+                .clone()
+                .chain(inputs.clone())
+                .chain((!writes.is_empty()).then_some(pool).flatten()),
+        )
     } else if scoped {
         uav_barriers_or_global(destinations.clone())
     } else {
@@ -7332,14 +7414,23 @@ fn record_jobs(
                 #[cfg(feature = "diagnostics")]
                 l.note_op(|| build_marker(n));
             }
-            l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            let built_nvapi = !jobs[*k].top
+                && ready.nvapi_triangles(&jobs[*k].geometries)
+                && nvapi::build_blas_ex(&l4, desc, info.as_ref());
+            if !built_nvapi {
+                l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            }
         }
         RECORDED_BUILD.store(true, Ordering::Relaxed);
         // Also order the shared position/instance pool, counters, title scratch
         // and later title writes to inputs read here, including on rehydrate.
-        let mut after = rt_barriers(scoped, destinations.chain(inputs)
-            .chain((!writes.is_empty() || !tables.is_empty()).then_some(pool))
-            .chain((!tables.is_empty()).then_some(&ready.counts)));
+        let mut after = rt_barriers(
+            scoped,
+            destinations
+                .chain(inputs)
+                .chain((!writes.is_empty() || (write_array && !tables.is_empty())).then_some(pool).flatten())
+                .chain((!tables.is_empty()).then_some(&ready.counts)),
+        );
         if let Some(p) = &post {
             after.push(transition(p.gpu(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
         }
@@ -8067,9 +8158,12 @@ fn instance_array(dest: u64, len: u64) -> Option<Arc<Range>> {
 /// one dispatch a geometry, from the geometry descriptions as the build takes them (the
 /// decoded indices and positions in place of the console's formats).
 fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
+    let (Some(triangles_pass), Some(pool)) = (copies.triangles.as_ref(), copies._pool.as_ref()) else {
+        return;
+    };
     l.used_pipeline_static("[layer: position copies]");
     crate::cardzones::own(l, "layer: position copies for the builds");
-    copies.triangles.bind(l);
+    triangles_pass.bind(l);
     let align = |a: u64| (a & !15, (a & 15) as u32);
     let mut previous_views = None;
     let mut written = crate::host::FastSet::default();
@@ -8078,7 +8172,7 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
             // Multiple builds can reuse a BLAS copy in one rehydrate batch.
             // BuildBatch orders AS writes, not these earlier pool dispatches.
             // SAFETY: an open list and the process-lifetime positions pool.
-            unsafe { l.list.ResourceBarrier(&[pool_uav_barrier(&copies._pool)]) };
+            unsafe { l.list.ResourceBarrier(&[pool_uav_barrier(pool)]) };
             written.clear();
             written.insert(range.at);
         }
@@ -8581,7 +8675,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
 /// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
 const INSTANCES: &str = r"
-cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
+cbuffer C : register(b0) { uint count; uint entries; uint bias; uint write_array; };
 ByteAddressBuffer src : register(t0);
 ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer outb : register(u0);
@@ -8618,7 +8712,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         if (found) {
             d3.zw = found_gpu;
-            copy = copies.Load(4u * lo);
+            if (write_array != 0u) copy = copies.Load(4u * lo);
         } else {
             d3.x &= 0x00FFFFFFu;
             d3.zw = uint2(0u, 0u);
@@ -8630,7 +8724,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     outb.Store4(64u * i + 16u, d1);
     outb.Store4(64u * i + 32u, d2);
     outb.Store4(64u * i + 48u, d3);
-    arrayb.Store(4u * i, copy);
+    if (write_array != 0u) arrayb.Store(4u * i, copy);
 }
 ";
 

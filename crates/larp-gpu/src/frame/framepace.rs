@@ -517,6 +517,18 @@ impl Pacer {
         self.frames += 1;
     }
 
+    fn reset_scene(&mut self) {
+        self.stop();
+        self.anchor = None;
+        self.target = None;
+        self.went = None;
+        self.came = None;
+        self.natural.clear();
+        self.between.clear();
+        self.since_spike = u32::MAX;
+        self.reset_adaptation();
+    }
+
     /// Sample one successful blocking flip. Return the requested time to
     /// hold it from arrival, before the clock applies the caller's limit.
     pub(super) fn arrived(&mut self, now: Instant, title_us: u32) -> Option<Duration> {
@@ -527,14 +539,7 @@ impl Pacer {
         if since > HITCH_US {
             // A loading gap ends the scene even while learning. Forget both
             // clocks so release anchors the next full window of fresh gaps.
-            self.stop();
-            self.anchor = None;
-            self.went = None;
-            self.came = None;
-            self.natural.clear();
-            self.between.clear();
-            self.since_spike = u32::MAX;
-            self.reset_adaptation();
+            self.reset_scene();
             return None;
         }
         let between = self
@@ -576,26 +581,35 @@ impl Pacer {
 
     /// The gate already resolved timer noise and missed deadlines. Do
     /// not apply the legacy phase correction a second time.
-    pub(super) fn presented(&mut self, anchor: Instant) {
+    pub(super) fn presented(&mut self, anchor: Instant) -> bool {
         self.target = None;
-        self.released(anchor);
+        self.released(anchor)
     }
 
     /// Anchor to the actual release after a hitch or a truncated wait.
-    pub(super) fn released(&mut self, now: Instant) {
-        if let Some(went) = self.went.replace(now) {
+    /// Return true if the owner needs to clear a published hold.
+    pub(super) fn released(&mut self, now: Instant) -> bool {
+        let mut ended = false;
+        if let Some(went) = self.went {
             let gap = now.saturating_duration_since(went).as_micros() as u64;
-            if gap <= HITCH_US {
+            if gap > HITCH_US {
+                // A pause after arrival is hidden once this release becomes
+                // the anchor. Start learning again from this release.
+                ended = self.holding();
+                self.reset_scene();
+            } else {
                 if self.gaps.len() == GAPS {
                     self.gaps.pop_front();
                 }
                 self.gaps.push_back(gap as u32);
             }
         }
+        self.went = Some(now);
         self.anchor = Some(match self.target.take() {
             Some(target) if now >= target && now - target < Duration::from_millis(2) => target,
             _ => now,
         });
+        ended
     }
 }
 
@@ -660,6 +674,42 @@ mod tests {
     #[test]
     fn loading_gap_cannot_engage_from_stale_learning_samples() {
         cross_loading_gap(false);
+    }
+
+    #[test]
+    fn a_pause_during_the_wait_starts_a_fresh_release_window() {
+        let us = Duration::from_micros;
+        for active in [false, true] {
+            for gated in [false, true] {
+                let mut pacer = Pacer::default();
+                let mut now = Instant::now();
+                pacer.released(now);
+                let frames = if active { GAPS + 2 } else { GAPS - 1 };
+                for _ in 0..frames {
+                    now += us(30_000);
+                    pacer.arrived(now, 16_667);
+                    pacer.released(now);
+                }
+                assert_eq!(pacer.holding(), active);
+                // A prompt arrival cannot see the suspension inside this wait.
+                pacer.arrived(now + us(2_000), 16_667);
+                now += us(HITCH_US + 3_000);
+                let ended = if gated {
+                    pacer.presented(now)
+                } else {
+                    pacer.released(now)
+                };
+                assert_eq!(ended, active);
+                assert!(!pacer.holding());
+                assert!(pacer.gaps.is_empty() && pacer.natural.is_empty());
+                assert_eq!(pacer.anchor, Some(now));
+                assert_eq!(pacer.arrived(now + us(5_000), 16_667), None);
+                pacer.released(now + us(16_667));
+                assert_eq!(pacer.gaps, [16_667]);
+                pacer.released(now + us(16_667 + HITCH_US));
+                assert_eq!(pacer.gaps, [16_667, HITCH_US as u32]);
+            }
+        }
     }
 
     #[test]

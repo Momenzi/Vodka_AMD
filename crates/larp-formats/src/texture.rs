@@ -426,7 +426,10 @@ impl Layout {
             && matches!(d.block, 1 | 4)
             && d.samples.is_power_of_two()
             && d.samples <= 8
-            && (d.samples == 1 || (d.dimension == Dimension::Tex2d && d.mips == 1))
+            && (d.samples == 1
+                || (d.swizzle != Swizzle::LINEAR
+                    && d.dimension == Dimension::Tex2d
+                    && d.mips == 1))
             && (d.dimension != Dimension::Tex1d || d.height == 1)
             && (d.dimension != Dimension::Tex3d
                 || matches!(d.swizzle.0, 0 | 5 | 9 | 17 | 21 | 24..=27));
@@ -2204,6 +2207,55 @@ mod tests {
     }
 
     #[test]
+    fn linear_multisample_layouts_and_textures_are_invalid() {
+        let plane = desc(Dimension::Tex2d, [64, 64, 1], 1, 4, 1, Swizzle::LINEAR);
+        let image = TextureDesc {
+            swizzle: Swizzle::LINEAR,
+            ..texture(Dimension::Tex2d, [64, 64, 1], 1, 28)
+        };
+        for samples in [2, 4, 8] {
+            assert_eq!(Layout::new(&Desc { samples, ..plane }), Err(Error::Invalid));
+            assert_eq!(
+                Texture::new(&TextureDesc { samples, ..image }),
+                Err(Error::Invalid)
+            );
+        }
+    }
+
+    #[test]
+    fn single_sample_linear_texture_roundtrips() {
+        let image = Texture::new(&TextureDesc {
+            swizzle: Swizzle::LINEAR,
+            ..texture(Dimension::Tex2d, [64, 64, 1], 1, 28)
+        })
+        .unwrap();
+        assert_eq!(image.size, 64 * 64 * 4);
+        verify_roundtrip(image.planes[0].layout.desc, 0, 0, 0);
+    }
+
+    #[test]
+    fn tiled_multisample_layout_sizes_all_samples_without_cpu_addressing() {
+        let layout = Layout::new(&Desc {
+            samples: 4,
+            ..desc(Dimension::Tex2d, [64, 64, 1], 1, 4, 1, Swizzle::SW_4KB_S)
+        })
+        .unwrap();
+        assert_eq!(layout.size, 64 * 64 * 4 * 4);
+        assert!(!layout.addressable());
+        assert_eq!(layout.offset(0, 0, 0, 0), Err(Error::Unsupported));
+        let mut tiled = vec![0; layout.size as usize];
+        let mut linear = vec![0; 64 * 64 * 4];
+        assert_eq!(
+            layout.tile(&mut tiled, 0, 0, &linear, 256, 0),
+            Err(Error::Unsupported)
+        );
+        assert_eq!(
+            layout.detile(&tiled, 0, 0, &mut linear, 256, 0),
+            Err(Error::Unsupported)
+        );
+    }
+
+    #[test]
     fn a_stencil_plane_follows_the_depth_plane_at_its_own_alignment() {
         // D24_UNORM_S8_UINT: 4-byte depth in 128x128 blocks, 1-byte stencil
         // in 256x256 ones.
@@ -2297,7 +2349,7 @@ mod tests {
                 samples: 16,
                 ..good
             },
-            // Multisampling is for 2D textures without mips.
+            // Multisampling requires a tiled 2D texture with one mip.
             Desc {
                 samples: 4,
                 mips: 2,

@@ -1010,9 +1010,16 @@ void NVSharpen(NVU2 blockIdx, NVU threadIdx)
             newY = max(newY, 0.0f);
             const NVF oldY = p[2][2];
             const NVF corr = (newY * newY + kEps) / (oldY * oldY + kEps);
+#ifdef NIS_LIMIT_RADIANCE
+            // Bound the hue-preserving gain by the center's own radiance.
+            // This also respects the ceiling of any neighborhood containing it.
+            const NVF peak = max(op.x, max(op.y, op.z));
+            op.xyz *= min(corr, 1.25f + 0.25f / max(peak, 1e-6f));
+#else
             op.x *= corr;
             op.y *= corr;
             op.z *= corr;
+#endif
             // Keep the center sample finite too, including FP16 overshoot.
             op.xyz = clamp(op.xyz, 0.0f, 65504.0f);
 #else

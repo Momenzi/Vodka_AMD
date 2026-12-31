@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-27. Share Normal's F10 catalog, controls and layout with Native.
 //! The settings menu's share of the window's mouse messages.
 
 use std::collections::VecDeque;
@@ -7,7 +8,7 @@ use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-use crate::modules::gameinput::mnk;
+use super::catalog_source::mnk;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Pointer {

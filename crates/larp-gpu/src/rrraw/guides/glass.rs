@@ -15,8 +15,10 @@ use super::super::hit::Camera;
 use super::{SURFACE, Target, Targets, ray_views, view_words};
 
 pub(super) const REFLECTOR_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
-const ROOT: &str = "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=4), UAV(u0, numDescriptors=5))";
+const ROOT: &str = "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=4), UAV(u0, numDescriptors=4))";
+const MOTION_ROOT: &str = "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=4), UAV(u0, numDescriptors=5))";
 static PASS: OnceLock<Result<ComputePass, &'static str>> = OnceLock::new();
+static MOTION_PASS: OnceLock<Result<ComputePass, &'static str>> = OnceLock::new();
 static REFLECTOR: Target = Target::new("reflector depth");
 
 pub(crate) struct Inputs<'a> {
@@ -50,7 +52,7 @@ pub(crate) fn record(
 ) -> Result<ID3D12Resource, &'static str> {
     let bindings = bindings(inputs, targets, render, camera)?;
     let reflector = output(render)?;
-    bindings.plan_into(&reflector)?.record(list);
+    bindings.plan_into(Some(&reflector))?.record(list);
     Ok(reflector)
 }
 
@@ -58,14 +60,26 @@ pub(crate) fn output(render: [u32; 2]) -> Result<ID3D12Resource, &'static str> {
     REFLECTOR.acquire(render, REFLECTOR_FORMAT)
 }
 
-pub(crate) type Plan<'a> = Prepared<'a, 4, 5, 20>;
+pub(super) enum Plan<'a> {
+    Guides(Prepared<'a, 4, 4, 20>),
+    WithReflector(Prepared<'a, 4, 5, 20>),
+}
 
-pub(crate) fn plan_into<'a>(
+impl Plan<'_> {
+    pub(super) fn record(self, list: &HostList) {
+        match self {
+            Self::Guides(plan) => plan.record(list),
+            Self::WithReflector(plan) => plan.record(list),
+        }
+    }
+}
+
+pub(super) fn plan_into<'a>(
     inputs: Inputs<'a>,
     targets: Targets<'a>,
     render: [u32; 2],
     camera: &Camera,
-    reflector: &'a ID3D12Resource,
+    reflector: Option<&'a ID3D12Resource>,
 ) -> Result<Plan<'a>, &'static str> {
     bindings(inputs, targets, render, camera)?.plan_into(reflector)
 }
@@ -79,11 +93,20 @@ struct Bindings<'a> {
 }
 
 impl<'a> Bindings<'a> {
-    fn plan_into(self, reflector: &'a ID3D12Resource) -> Result<Plan<'a>, &'static str> {
-        let reflector = WriteView::texture(reflector, self.render, REFLECTOR_FORMAT)?;
+    fn plan_into(self, reflector: Option<&'a ID3D12Resource>) -> Result<Plan<'a>, &'static str> {
         let [specular, normals, hit] = self.guides;
-        let writes = [specular, normals, hit, reflector, self.albedo];
-        pass()?.plan(self.reads, writes, self.words, groups(self.render, 8), OutputState::Read)
+        let groups = groups(self.render, 8);
+        if let Some(reflector) = reflector {
+            let reflector = WriteView::texture(reflector, self.render, REFLECTOR_FORMAT)?;
+            let writes = [specular, normals, hit, reflector, self.albedo];
+            let pass = cached_pass(&MOTION_PASS, MOTION_ROOT, SURFACE, MOTION_SOURCE)?;
+            pass.plan(self.reads, writes, self.words, groups, OutputState::Read)
+                .map(Plan::WithReflector)
+        } else {
+            let writes = [specular, normals, hit, self.albedo];
+            pass()?.plan(self.reads, writes, self.words, groups, OutputState::Read)
+                .map(Plan::Guides)
+        }
     }
 }
 
@@ -129,89 +152,8 @@ fn words(camera: &Camera, render: [u32; 2], grid: [u32; 2], owners: bool) -> [u3
     words
 }
 
-const SOURCE: &str = r#"
-cbuffer Constants : register(b0) {
-    uint2 size;
-    uint2 grid;
-    float3 right;
-    float scale_x;
-    float3 up;
-    float scale_y;
-    float3 back;
-    float unused;
-    uint has_owners;
-};
-Texture2D<uint2> layer_in : register(t0);
-Texture2D<float> depth_in : register(t1);
-Texture2D<float2> distance_in : register(t2);
-Texture2D<uint> owners_in : register(t3);
-RWTexture2D<float4> specular_out : register(u0);
-RWTexture2D<float4> normals_out : register(u1);
-RWTexture2D<float> hit_out : register(u2);
-RWTexture2D<float> reflector_out : register(u3);
-RWTexture2D<float4> albedo_out : register(u4);
-
-bool glass_surface(uint2 word) {
-    return (word.x & 0xffffffu) != 0u && asfloat(word.y) > 0.0;
-}
-
-bool glass_traced(uint2 p) {
-    if (has_owners == 0u) return true;
-    uint word = owners_in[p];
-    return word != 0xffffffffu && (word & 0xa0000000u) == 0x80000000u;
-}
-
-[RootSignature(RS)]
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    RAW_GATE
-    if (any(id.xy >= size)) return;
-    uint2 layer = layer_in[id.xy];
-    float glass_depth = asfloat(layer.y);
-    float scene_depth = depth_in[id.xy];
-    reflector_out[id.xy] = scene_depth;
-    if (!glass_surface(layer) || glass_depth < scene_depth * 0.999) return;
-
-    float3 n = unpack_normal(layer.x, false);
-    float roughness = float((layer.x >> 24u) & 31u) / 31.0;
-    float2 ndc = (float2(id.xy) + 0.5) / float2(size) * float2(2.0, -2.0) + float2(-1.0, 1.0);
-    float3 ray = normalize(ndc.x / scale_x * right + ndc.y / scale_y * up - back);
-    float ndotv = saturate(dot(n, -ray));
-    int2 center = int2(min(id.xy * grid / size, grid - 1u));
-    float distance = distance_in[center].x;
-    if (!glass_traced(center) || !isfinite(distance) || distance == 0.0) {
-        distance = 0.0;
-        float best = 16.0;
-        [loop]
-        for (uint i = 0u; i < 24u; ++i) {
-            if (i == 8u && distance != 0.0) break;
-            int2 tap = center + neighbors[i];
-            if (any(tap < 0) || any(tap >= int2(grid))) continue;
-            if (!glass_traced(tap)) continue;
-            float d = distance_in[tap].x;
-            if (!isfinite(d) || d == 0.0) continue;
-            int2 at = int2(id.xy) + neighbors[i];
-            if (any(at < 0) || any(at >= int2(size))) continue;
-            uint2 candidate = layer_in[at];
-            if (!glass_surface(candidate)) continue;
-            float separation = dot(float2(neighbors[i]), float2(neighbors[i]));
-            if (separation < best && dot(n, unpack_normal(candidate.x, false)) > 0.95) {
-                distance = d;
-                best = separation;
-            }
-        }
-    }
-    float3 spec = env_brdf(0.04, roughness * roughness, ndotv);
-    specular_out[id.xy] = float4(spec, 1.0);
-    normals_out[id.xy] = float4(n, roughness);
-    hit_out[id.xy] = guide_distance(distance);
-    reflector_out[id.xy] = glass_depth;
-    float fresnel = saturate(max(spec.r, max(spec.g, spec.b)));
-    float keep = saturate(1.0 - saturate(fresnel * 2.5 + 0.35 * (1.0 - roughness)));
-    float4 a = albedo_out[id.xy];
-    albedo_out[id.xy] = float4(a.rgb * keep, a.a);
-}
-"#;
+const SOURCE: &str = include_str!("glass.hlsl");
+const MOTION_SOURCE: &str = concat!("#define GLASS_REFLECTOR 1\n", include_str!("glass.hlsl"));
 
 #[cfg(test)]
 mod tests {
@@ -225,10 +167,10 @@ mod tests {
     #[test]
     fn rrraw_glass_writes_front_reflector_depth_and_rejects_geometry_behind_scene() {
         let mut f = Fixture::new();
-        let pass = f.pass(ROOT, SURFACE, SOURCE);
-        let no_occlusion = SOURCE.replace(" || glass_depth < scene_depth * 0.999", "");
-        assert_ne!(no_occlusion, SOURCE);
-        let control = f.pass(ROOT, SURFACE, &no_occlusion);
+        let pass = f.pass(MOTION_ROOT, SURFACE, MOTION_SOURCE);
+        let no_occlusion = MOTION_SOURCE.replace(" || glass_depth < scene_depth * 0.999", "");
+        assert_ne!(no_occlusion, MOTION_SOURCE);
+        let control = f.pass(MOTION_ROOT, SURFACE, &no_occlusion);
         let size = [2, 1];
         let word = 0x0f7ffbff;
         let layer = f.texture(
@@ -342,7 +284,7 @@ mod tests {
 
     const ROOM: [u16; 4] = [0x3c00, 0x3800, 0x3400, 0x3555];
 
-    fn read_panes(panes: &[[u32; 2]]) -> (Vec<u16>, Vec<u16>, Vec<u32>) {
+    fn read_panes(panes: &[[u32; 2]], motion: bool) -> ([Vec<u16>; 4], Vec<u32>) {
         let host = crate::host::host().unwrap();
         let list = host.new_list().unwrap();
         let mut f = Fixture::on_device(host.device.clone());
@@ -392,14 +334,16 @@ mod tests {
             GUIDES_READ,
             true,
         );
-        let reflector = f.texture(
-            size,
-            REFLECTOR_FORMAT,
-            4,
-            &bytes_u32(panes.iter().map(|_| 0)),
-            GUIDES_READ,
-            true,
-        );
+        let reflector = motion.then(|| {
+            f.texture(
+                size,
+                REFLECTOR_FORMAT,
+                4,
+                &bytes_u32(panes.iter().map(|_| 0)),
+                GUIDES_READ,
+                true,
+            )
+        });
         let inputs = Inputs {
             layer: &layer,
             scene_depth: &depth,
@@ -413,13 +357,33 @@ mod tests {
             normals: &normals,
             hit: &hit,
         };
-        plan_into(inputs, targets, size, &camera(), &reflector).unwrap().record(&list);
+        plan_into(inputs, targets, size, &camera(), reflector.as_ref())
+            .unwrap()
+            .record(&list);
         let upload = std::mem::replace(&mut f.list, list.list.clone());
-        let got = f.read(&diffuse_albedo, 8, GUIDES_READ);
-        let decoded = f.read(&normals, 8, GUIDES_READ);
-        let depths = f.read(&reflector, 4, GUIDES_READ);
+        let guides = [
+            f.read(&specular, 8, GUIDES_READ),
+            f.read(&normals, 8, GUIDES_READ),
+            f.read(&hit, 2, GUIDES_READ),
+            f.read(&diffuse_albedo, 8, GUIDES_READ),
+        ];
+        let depths = reflector.as_ref().map(|r| f.read(r, 4, GUIDES_READ));
         f.run_lists(&[&upload, &f.list]);
-        (got.u16_words(), decoded.u16_words(), depths.u32_words())
+        let depths = depths.map(|d| d.u32_words()).unwrap_or_default();
+        (guides.map(|g| g.u16_words()), depths)
+    }
+
+    #[test]
+    fn rrraw_glass_without_reflector_matches_all_four_guides() {
+        let panes = [
+            [0x077ff7ff, 0.8f32.to_bits()],
+            [0x1a7ff7ff, 0.3f32.to_bits()],
+            [0, 0],
+        ];
+        let (guides, _) = read_panes(&panes, false);
+        let (with_motion, depths) = read_panes(&panes, true);
+        assert_eq!(guides, with_motion);
+        assert_eq!(depths, [0.8f32, 0.5, 0.5].map(f32::to_bits));
     }
 
     #[test]
@@ -429,7 +393,7 @@ mod tests {
             [0x1a7ff7ff, 0.8f32.to_bits()],
         ];
         assert_eq!(
-            read_panes(&panes).0,
+            read_panes(&panes, false).0[3],
             [
                 0x3906, 0x3506, 0x3106, ROOM[3], 0x3b1f, 0x371f, 0x331f, ROOM[3]
             ],
@@ -438,14 +402,14 @@ mod tests {
 
     #[test]
     fn rrraw_glass_preserves_room_albedo_without_a_pane() {
-        assert_eq!(read_panes(&[[0, 0]]).0, ROOM);
+        assert_eq!(read_panes(&[[0, 0]], false).0[3], ROOM);
     }
 
     #[test]
     fn rrraw_glass_roughness_reads_five_bits_above_the_low_x_normal() {
         let pane = |high: u32| [high << 24 | 0x7f_fbff, 0.8f32.to_bits()];
         let panes = [pane(0xff), pane(0xe0), pane(0x0f), [0, 0]];
-        let (_, normals, reflector) = read_panes(&panes);
+        let ([_, normals, _, _], reflector) = read_panes(&panes, true);
         assert_eq!(normals[3], 0x3c00);
         assert_eq!(normals[7], 0);
         assert!((0x37bd..=0x37be).contains(&normals[11]), "{normals:x?}");

@@ -58,7 +58,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{CopyClass, CopyUp};
 use crate::shadow::Shadow;
-use crate::staging::{Made, Piece, Staging, Want};
+use crate::staging::{Made, Piece, Reservations, Staging, Want};
 
 /// `LARP_HEAP_DIRECT`: write announcements in place on supported hosts.
 mod direct;
@@ -1137,6 +1137,45 @@ fn can_coalesce_span(
     }
 }
 
+/// A post-cut fallback can append to the current snapshot batch. Never
+/// bridge a gap. Bound the group to one upload span even for tiny writes.
+fn can_append_small(pending: &[SmallWrite], at: u64, bytes: usize) -> bool {
+    pending.len() < MAX_SPAN_BYTES as usize / SMALL_MAX
+        && bytes <= SMALL_MAX
+        && pending.last().is_some_and(|w| w.at + u64::from(w.len) == at)
+}
+
+#[cfg(test)]
+mod post_cut_tests {
+    use super::{MAX_SPAN_BYTES, SMALL_MAX, SmallWrite, can_append_small};
+
+    #[test]
+    fn only_adjacent_small_writes_fit_the_batch() {
+        let w = SmallWrite { at: 16, scratch_off: 0, len: 64 };
+        assert!(!can_append_small(&[], 80, 1));
+        assert!(can_append_small(&[w], 80, SMALL_MAX));
+        assert!(!can_append_small(&[w], 79, 1));
+        assert!(!can_append_small(&[w], 81, 1));
+        assert!(!can_append_small(&[w], 80, SMALL_MAX + 1));
+    }
+
+    #[test]
+    fn one_span_bounds_a_run_of_consecutive_writes() {
+        let mut pending = Vec::new();
+        let mut groups = 0;
+        for i in 0..128 {
+            let at = i * 64;
+            if !can_append_small(&pending, at, 64) {
+                groups += 1;
+                pending.clear();
+            }
+            pending.push(SmallWrite { at, scratch_off: at as u32, len: 64 });
+        }
+        assert_eq!(groups, 2);
+        assert!(pending.len() * SMALL_MAX <= MAX_SPAN_BYTES as usize);
+    }
+}
+
 impl Feed {
     fn reset_pending_bounds(&mut self) {
         self.pending_min_at = u64::MAX;
@@ -1305,12 +1344,12 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Reservations) -> Result<(), Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
         if coalesce_on() && byte_len <= SMALL_MAX {
             if self.scratch.len() + byte_len > SCRATCH_CAP {
-                self.flush_pending(made)?;
+                self.flush_pending(made.for_flush(MAX_SPAN_BYTES))?;
             }
             let scratch_off = append_taken(&mut self.scratch, from, byte_len);
             #[cfg(feature = "diagnostics")]
@@ -1345,7 +1384,7 @@ impl Feed {
                 pad,
             )
         {
-            self.flush_pending(made)?;
+            self.flush_pending(made.for_flush(MAX_SPAN_BYTES))?;
         }
         let at = rel_from;
         let len = byte_len as u64;
@@ -1357,7 +1396,7 @@ impl Feed {
         let data = if let Some(data) = extend {
             data
         } else {
-            let piece = self.staging.cut_from(len, made)?;
+            let piece = self.staging.cut_from(len, made.for_range(len))?;
             let data = piece.data;
             self.push_queued(piece, at, len);
             data
@@ -1395,6 +1434,14 @@ impl Feed {
         later: &mut InPlace,
     ) -> Result<bool, Want> {
         if self.direct == 0 {
+            return Ok(false);
+        }
+        // The caller still snapshots the bytes now. Only defer staging
+        // while the cut itself rules out a direct write. Once execution
+        // resumes, flush all older snapshots before consulting the marks.
+        if can_append_small(&self.pending_small, (from - start) as u64, to - from)
+            && direct::defer_post_cut(to - from)
+        {
             return Ok(false);
         }
         // Buffered small writes hold older bytes: queue them first (marked
@@ -2608,7 +2655,7 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
     let version = mapped_fill(shadow, start, end - start);
-    let mut made: Option<Made> = None;
+    let mut made = Reservations::new();
     loop {
         let mut feed = feed();
         if feed.heap.is_some() {
@@ -2630,12 +2677,10 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
                     feed.model = None;
                 }
                 drop(feed);
-                drop(made.take());
-                let Some(m) = want.make() else {
+                if !made.prepare(want) {
                     no_upload_memory();
                     return false;
-                };
-                made = Some(m);
+                }
                 continue;
             }
         };
@@ -2834,7 +2879,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
-    let mut made: Option<Made> = None;
+    let mut made = Reservations::new();
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     // `LARP_HEAP_DIRECT` without the shards: ranges taken for writing in
@@ -2858,7 +2903,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                let direct = match feed.put_direct(start, a, b, &mut made, &mut in_place) {
+                let direct = match feed.put_direct(start, a, b, made.for_flush(MAX_SPAN_BYTES), &mut in_place) {
                     Ok(direct) => direct,
                     Err(want) => {
                         wanted = Some((want, a));
@@ -2916,15 +2961,12 @@ pub fn written(address: usize, len: usize, event: Event) {
             drop(order);
             in_place.clear();
         }
-        // Made for a range that came out otherwise: dropped unlocked.
-        drop(made.take());
+        // Recheck the range and the cut after each allocation. Keep an
+        // outstanding dedicated buffer even if a small flush needs an arena.
         let Some((want, a)) = wanted else { return };
-        match want.make() {
-            Some(m) => made = Some(m),
-            None => {
-                no_upload_memory();
-                return;
-            }
+        if !made.prepare(want) {
+            no_upload_memory();
+            return;
         }
         at = a;
     }

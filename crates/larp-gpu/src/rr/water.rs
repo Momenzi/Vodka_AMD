@@ -24,6 +24,17 @@ use crate::host::HostList;
 pub(super) const SURFACE: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 pub(super) const DEPTH: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
 
+const IDLE_FRAMES: u64 = 300;
+const PRESSURE_IDLE_FRAMES: u64 = 60;
+
+fn card_at_target_for(card: Option<crate::cardmem::Figures>) -> bool {
+    card.is_some_and(|f| f.budget != 0 && f.used >= f.target())
+}
+
+fn card_at_target() -> bool {
+    card_at_target_for(crate::cardmem::figures())
+}
+
 /// The view the last conversion was for, and which prepass left it water. Frames are those of
 /// [`crate::queue::presented`].
 struct Turns {
@@ -66,42 +77,109 @@ impl Turns {
 }
 
 /// Ours, both the size of the view and at rest readable by shaders.
-struct Kept {
+#[derive(Debug, PartialEq, Eq)]
+struct Kept<R = ID3D12Resource> {
     size: [u32; 2],
+    used: u64,
     /// Normals packed as the G-buffer's. In alpha the roughness, 6 bits, below the turn.
-    surface: ID3D12Resource,
-    depth: ID3D12Resource,
+    surface: R,
+    depth: R,
 }
 
-struct Water {
+struct Water<R = ID3D12Resource> {
     turns: Turns,
     upscale: u64,
-    kept: Option<Kept>,
+    kept: Option<Kept<R>>,
+    logged_size: Option<[u32; 2]>,
 }
-impl Water {
+
+impl<R> Water<R> {
+    const fn new() -> Self {
+        Self { turns: Turns::new(), upscale: 0, kept: None, logged_size: None }
+    }
+
     /// Without a view no prepass of a frame still on its way makes the textures again.
-    fn release(&mut self) -> Option<Kept> {
+    fn release(&mut self) -> Option<Kept<R>> {
         (self.turns.view, self.turns.left) = (None, None);
+        self.logged_size = None;
         self.kept.take()
     }
+
+    fn evict_idle(&mut self, now: u64, at_target: impl FnOnce() -> bool) -> Option<Kept<R>> {
+        let age = now.saturating_sub(self.kept.as_ref()?.used);
+        let evict = age >= IDLE_FRAMES || (age >= PRESSURE_IDLE_FRAMES && at_target());
+        if evict {
+            self.turns.left = None;
+            self.kept.take()
+        } else {
+            None
+        }
+    }
+
+    fn forget_at(
+        &mut self,
+        now: u64,
+        stale: impl Fn(u64) -> bool,
+        at_target: impl FnOnce() -> bool,
+    ) -> Option<Kept<R>> {
+        self.turns.left.take_if(|(_, frame)| stale(*frame));
+        if self.turns.left.is_some() {
+            return None;
+        }
+        self.evict_idle(now, at_target)
+    }
 }
+
+impl<R: Clone> Water<R> {
+    fn take_at(
+        &mut self,
+        size: [u32; 2],
+        now: u64,
+        at_target: impl FnOnce() -> bool,
+    ) -> (Option<Taken<R>>, Option<Kept<R>>) {
+        if let Some((turn, frame)) = self.turns.take(size, now)
+            && let Some(kept) = self.kept.as_mut().filter(|kept| kept.size == size)
+        {
+            kept.used = kept.used.max(now);
+            let taken = Taken {
+                surface: kept.surface.clone(),
+                depth: kept.depth.clone(),
+                turn,
+                frame,
+                upscale: self.upscale,
+            };
+            return (Some(taken), None);
+        }
+        (None, self.evict_idle(now, at_target))
+    }
+}
+
 // SAFETY: D3D12 resources are free-threaded; reached under `WATER`'s lock.
 unsafe impl Send for Water {}
-static WATER: Mutex<Water> = Mutex::new(Water { turns: Turns::new(), upscale: 0, kept: None });
+static WATER: Mutex<Water> = Mutex::new(Water::new());
 
 fn water() -> std::sync::MutexGuard<'static, Water> {
     WATER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn retire_kept(kept: Option<Kept>) {
+    if let Some(kept) = kept {
+        crate::host::retire(kept.surface);
+        crate::host::retire(kept.depth);
+    }
+}
+
 /// Lets the textures go. Water is kept again once Ray Reconstruction has another view.
 pub(super) fn release() {
     let kept = water().release();
-    drop(kept);
+    retire_kept(kept);
 }
 
-/// Forgets water left in a frame that is `stale`; the textures stay.
+/// Forgets water left in a frame that is `stale`, and lets idle guide textures go.
 pub(super) fn forget(stale: impl Fn(u64) -> bool) {
-    water().turns.left.take_if(|(_, frame)| stale(*frame));
+    let now = crate::queue::presented() + 1;
+    let evicted = water().forget_at(now, stale, card_at_target);
+    retire_kept(evicted);
 }
 
 /// The title's textures, as its prepass has them bound: whole, and not views of others' memory.
@@ -181,32 +259,59 @@ fn record(list: &HostList, bound: Bound, upscale: u64) -> Result<bool, String> {
     // Held to the end: a turn is recorded whole before the next.
     let mut water = water();
     if !water.turns.wanted(size, now) {
+        let evicted = water.evict_idle(now, card_at_target);
+        drop(water);
+        retire_kept(evicted);
         return Ok(false);
     }
     let made = convert::made_for_map(&host.device)?;
     let Some(turn) = water.turns.next(now) else {
         return Err("two views of its size have water in one frame".to_owned());
     };
+    let mut replaced = None;
     if water.kept.as_ref().is_none_or(|kept| kept.size != size) {
-        water.kept = None;
+        replaced = water.kept.take();
         let make = |format| convert::create_texture(&host.device, size, format).map_err(|e| format!("no texture to keep it in: {e}"));
-        water.kept = Some(Kept { size, surface: make(SURFACE)?, depth: make(DEPTH)? });
-        tracing::info!(?size, "Ray Reconstruction: the water's surface joins the guides");
+        let created = (|| Ok::<_, String>(Kept { size, used: now, surface: make(SURFACE)?, depth: make(DEPTH)? }))();
+        match created {
+            Ok(kept) => {
+                water.kept = Some(kept);
+                if water.logged_size != Some(size) {
+                    water.logged_size = Some(size);
+                    tracing::info!(?size, "Ray Reconstruction: the water's surface joins the guides");
+                }
+            }
+            Err(err) => {
+                drop(water);
+                retire_kept(replaced);
+                return Err(err);
+            }
+        }
     }
-    let Some(kept) = &water.kept else {
+    let Some(kept) = water.kept.as_mut() else {
+        drop(water);
+        retire_kept(replaced);
         return Err("no texture to keep it in".to_owned());
     };
     let from = [(&surface.texture, views[0]), (&depth.texture, views[1])];
-    convert::record_keep(list, &host.device, made, size, turn, from, [&kept.surface, &kept.depth])?;
+    if let Err(err) = convert::record_keep(list, &host.device, made, size, turn, from, [&kept.surface, &kept.depth]) {
+        drop(water);
+        retire_kept(replaced);
+        return Err(err);
+    }
+    kept.used = kept.used.max(now);
     water.upscale = upscale;
     water.turns.left = Some((turn, now));
+    drop(water);
+    retire_kept(replaced);
     Ok(true)
 }
 
 /// The newest water of a view of `size`, for the one upscaling that asks.
-pub(super) struct Taken {
-    pub surface: ID3D12Resource,
-    pub depth: ID3D12Resource,
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Taken<R = ID3D12Resource> {
+    pub surface: R,
+    pub depth: R,
     pub turn: u32,
     pub frame: u64,
     pub upscale: u64,
@@ -215,10 +320,10 @@ pub(super) struct Taken {
 /// To be asked by every upscaling Ray Reconstruction is wanted for, before it can fail: water one
 /// leaves is not the next one's.
 pub(super) fn take(size: [u32; 2]) -> Option<Taken> {
-    let mut water = water();
-    let (turn, frame) = water.turns.take(size, crate::queue::presented() + 1)?;
-    let kept = water.kept.as_ref().filter(|kept| kept.size == size)?;
-    Some(Taken { surface: kept.surface.clone(), depth: kept.depth.clone(), turn, frame, upscale: water.upscale })
+    let now = crate::queue::presented() + 1;
+    let (taken, evicted) = water().take_at(size, now, card_at_target);
+    retire_kept(evicted);
+    taken
 }
 
 #[cfg(test)]
@@ -291,7 +396,7 @@ mod tests {
 
     #[test]
     fn no_water_is_kept_after_a_release_until_the_next_view() {
-        let mut water = Water { turns: Turns::new(), upscale: 0, kept: None };
+        let mut water = Water::<u32>::new();
         water.turns.take(VIEW, 1);
         prepass(&mut water.turns, 2).unwrap();
         water.release();
@@ -299,6 +404,161 @@ mod tests {
         assert_eq!(prepass(&mut water.turns, 3), None);
         assert_eq!(water.turns.take(VIEW, 4), None);
         assert!(prepass(&mut water.turns, 5).is_some());
+    }
+
+    fn record_fake(water: &mut Water<u32>, now: u64, upscale: u64) -> Option<u32> {
+        let turn = prepass(&mut water.turns, now)?;
+        let kept = water.kept.get_or_insert(Kept { size: VIEW, used: now, surface: 11, depth: 22 });
+        kept.used = kept.used.max(now);
+        water.upscale = upscale;
+        Some(turn)
+    }
+
+    #[test]
+    fn idle_textures_evict_after_300_dry_frames_and_keep_the_view_ready() {
+        let mut water = Water::<u32>::new();
+        assert_eq!(water.take_at(VIEW, 1, || panic!("no textures kept yet")), (None, None));
+        let turn = record_fake(&mut water, 2, 9).unwrap();
+        let (taken, evicted) = water.take_at(VIEW, 2, || panic!("wet frame never evicts"));
+        assert_eq!(evicted, None);
+        assert_eq!(
+            taken,
+            Some(Taken { surface: 11, depth: 22, turn, frame: 2, upscale: 9 }),
+        );
+
+        for now in 3..(2 + IDLE_FRAMES) {
+            assert_eq!(water.take_at(VIEW, now, || false), (None, None), "frame {now}");
+            assert!(water.kept.is_some());
+        }
+        let (taken, evicted) = water.take_at(VIEW, 2 + IDLE_FRAMES, || panic!("300 frames always evicts"));
+        assert_eq!(taken, None);
+        assert_eq!(evicted, Some(Kept { size: VIEW, used: 2, surface: 11, depth: 22 }));
+        assert!(water.kept.is_none());
+
+        // Unlike release(), idle eviction preserves the view so the first wet frame captures again.
+        assert!(water.turns.wanted(VIEW, 3 + IDLE_FRAMES));
+        assert!(record_fake(&mut water, 3 + IDLE_FRAMES, 10).is_some());
+        assert!(water.kept.is_some());
+    }
+
+    #[test]
+    fn vram_target_pressure_evicts_idle_textures_after_60_frames() {
+        use crate::cardmem::Figures;
+
+        const GIB: u64 = 1 << 30;
+        assert!(!card_at_target_for(None));
+        assert!(!card_at_target_for(Some(Figures { budget: 0, system: 0, used: 8 * GIB })));
+        let card = Figures { budget: 8 * GIB, system: 8 * GIB, used: 0 };
+        let target = card.target();
+        assert!(!card_at_target_for(Some(Figures { used: target - 1, ..card })));
+        assert!(card_at_target_for(Some(Figures { used: target, ..card })));
+        assert!(card_at_target_for(Some(Figures { used: card.budget, ..card })));
+
+        let mut water = Water::<u32>::new();
+        water.take_at(VIEW, 9, || false);
+        record_fake(&mut water, 10, 1).unwrap();
+        assert!(water.take_at(VIEW, 10, || true).0.is_some());
+
+        // Reuse before 60 dry frames refreshes the idle age.
+        for now in 11..40 {
+            assert_eq!(water.take_at(VIEW, now, || panic!("under 60 frames skips check")), (None, None));
+        }
+        record_fake(&mut water, 40, 2).unwrap();
+        assert!(water.take_at(VIEW, 41, || true).0.is_some());
+
+        for now in 42..(41 + PRESSURE_IDLE_FRAMES) {
+            assert_eq!(water.take_at(VIEW, now, || true), (None, None), "frame {now}");
+        }
+        // Calm headroom keeps the textures past 60 frames; target pressure evicts them at 60.
+        assert_eq!(water.take_at(VIEW, 41 + PRESSURE_IDLE_FRAMES, || false), (None, None));
+        assert!(water.kept.is_some());
+        let (taken, evicted) = water.take_at(VIEW, 41 + PRESSURE_IDLE_FRAMES, || true);
+        assert_eq!(taken, None);
+        assert_eq!(evicted, Some(Kept { size: VIEW, used: 41, surface: 11, depth: 22 }));
+        assert!(water.kept.is_none());
+    }
+
+    #[test]
+    fn forget_evicts_expired_textures_without_dropping_warm_or_retained_ones() {
+        let mut water = Water::<u32>::new();
+        water.take_at(VIEW, 9, || false);
+        record_fake(&mut water, 10, 1).unwrap();
+
+        // Warm cut forgets the stale turn while keeping the allocated guide textures.
+        assert_eq!(water.forget_at(25, |_| true, || true), None);
+        assert_eq!(water.turns.left, None);
+        assert!(water.kept.is_some());
+
+        // Retained turn for the current frame is never evicted by forget.
+        water.turns.left = Some((1, 80));
+        assert_eq!(water.forget_at(80, |frame| frame != 80, || true), None);
+        assert_eq!(water.turns.left, Some((1, 80)));
+        assert!(water.kept.is_some());
+
+        // Once the turn is stale and idle age reaches the active limit, forget evicts kept.
+        assert_eq!(water.forget_at(10 + PRESSURE_IDLE_FRAMES, |_| true, || false), None);
+        assert_eq!(
+            water.forget_at(10 + PRESSURE_IDLE_FRAMES, |_| true, || true),
+            Some(Kept { size: VIEW, used: 10, surface: 11, depth: 22 }),
+        );
+        assert!(water.kept.is_none());
+
+        water.take_at(VIEW, 99, || false);
+        record_fake(&mut water, 100, 2).unwrap();
+        assert_eq!(water.forget_at(100 + IDLE_FRAMES - 1, |_| true, || false), None);
+        assert!(water.kept.is_some());
+        assert_eq!(
+            water.forget_at(100 + IDLE_FRAMES, |_| true, || false),
+            Some(Kept { size: VIEW, used: 100, surface: 11, depth: 22 }),
+        );
+        assert!(water.kept.is_none());
+    }
+
+    #[test]
+    fn retired_water_guide_textures_release_ray_reconstruction_pool_bytes() {
+        if crate::descriptor::stage::run_isolated_with(
+            "rr::water::tests::retired_water_guide_textures_release_ray_reconstruction_pool_bytes",
+            |cmd| {
+                cmd.env_remove("LARP_OPT_RELEASE_HELD");
+            },
+        ) {
+            return;
+        }
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let rr_bytes = || {
+            crate::hostmem::now().pools[crate::hostmem::Pool::RayReconstruction as usize]
+                [crate::hostmem::Place::Card as usize]
+        };
+        let before = rr_bytes();
+        let size = [64, 64];
+        let install = || {
+            let surface = convert::create_texture(&host.device, size, SURFACE).unwrap();
+            let depth = convert::create_texture(&host.device, size, DEPTH).unwrap();
+            let mut w = water();
+            w.turns.view = Some((size, 1));
+            w.kept = Some(Kept { size, used: 1, surface, depth });
+        };
+
+        install();
+        assert!(rr_bytes() > before);
+        // Frame clock is 1 (presented() == 0), so used: 1 is 0 frames old and stays resident.
+        forget(|_| true);
+        assert!(water().kept.is_some());
+        assert!(rr_bytes() > before);
+
+        let evicted = water().forget_at(1 + IDLE_FRAMES, |_| true, || false);
+        assert!(evicted.is_some());
+        retire_kept(evicted);
+        assert!(water().kept.is_none());
+        assert_eq!(rr_bytes(), before);
+
+        install();
+        assert!(rr_bytes() > before);
+        release();
+        assert!(water().kept.is_none());
+        assert_eq!(rr_bytes(), before);
     }
 
     #[test]

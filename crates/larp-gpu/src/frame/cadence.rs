@@ -173,8 +173,9 @@ impl FrameClock {
         // A racing next flip can own this lock: never block under CLOCK.
         if let Some(owner) = &timer.pacer
             && let Ok(mut pacer) = owner.try_lock()
+            && pacer.presented(timer.clocks[FLIP as usize].start)
         {
-            pacer.presented(timer.clocks[FLIP as usize].start);
+            super::framepace::ADAPTIVE_HOLDING.store(false, Ordering::Relaxed);
         }
     }
 }

@@ -214,6 +214,7 @@ pub(crate) fn note_drawn(key: &str) {
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(Noted::default);
     if noted.drawn.insert(key.to_owned()) {
+        super::entry::drew(key);
         noted.fresh_drawn.push(key.to_owned());
     }
 }

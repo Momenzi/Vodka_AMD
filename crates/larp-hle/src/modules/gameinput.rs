@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-27. Reuse skuzadev's controller speaker path (de3a1dfa, d958b287, 6dd7de21, a0bcfc07).
 //! `gameinput.dll`: input devices from the host. The title gets two: one
 //! gamepad and the keyboard, both connected from the start to the end.
 //!
@@ -48,6 +49,7 @@ mod seat;
 pub(crate) mod sticks;
 mod taps;
 mod touchpad;
+mod wheelpointer;
 pub(crate) use feedback::set_feedback_strength;
 use feedback::{Feedback, Motors};
 use remap::PadRemaps;
@@ -111,6 +113,8 @@ pub(crate) fn f10_open() -> bool {
 mod script;
 mod sdl;
 mod speaker;
+#[cfg(test)]
+use larp_game::settings as speaker_settings;
 mod stats;
 
 /// The documented errors.
@@ -765,8 +769,13 @@ pub(crate) fn set_first_person_key(vk: u8) {
     }
 }
 
+/// F1, F2 and F3 belong to the path tracing in a run that has it.
+pub(crate) fn path_tracing_key(vk: u8) -> bool {
+    matches!(vk, 0x70..=0x72) && larp_gpu::path_tracing::there()
+}
+
 pub(crate) fn shortcut(vk: u8) -> bool {
-    vk != 0 && (vk == menu_key() || vk == FIRST_PERSON_KEY.load(Ordering::Relaxed) || is_perf_key(vk))
+    vk != 0 && (path_tracing_key(vk) || vk == menu_key() || vk == FIRST_PERSON_KEY.load(Ordering::Relaxed) || is_perf_key(vk))
 }
 
 pub(crate) fn is_perf_key(vk: u8) -> bool {
@@ -1307,7 +1316,8 @@ fn menu_back_sources_remain_distinct() {
 // B is joined across devices. Leave it down if any visible source is a
 // fresh press, including a script sharing slot zero with a physical pad.
 fn filter_menu_input(pad: &mut PadState, keys: &mut Vec<KeyState>, back: u32, closing: u32, chord: bool) -> u32 {
-    keys.retain(|key| key.virtual_key != FIRST_PERSON_KEY.load(Ordering::Relaxed) && !mnk::closing_key(key.virtual_key, closing));
+    keys.retain(|key| key.virtual_key != FIRST_PERSON_KEY.load(Ordering::Relaxed)
+        && !path_tracing_key(key.virtual_key) && !mnk::closing_key(key.virtual_key, closing));
     let mut pad_block = if back != 0 && back & !closing == 0 { B } else { 0 };
     if chord && closing & crate::settings::TOGGLE != 0 {
         pad_block |= VIEW | MENU;
@@ -3388,14 +3398,65 @@ impl State {
     }
 }
 
-/// Whether `LARP_SDL` (its value, if set) lets pads come from `SDL3.dll`:
-/// `0`, `off`, `false` or `no` (any case) keep SDL unloaded, so a pad fault
-/// can be ruled in or out of SDL without deleting files. Unset, empty or any
-/// other value keeps SDL.
-fn sdl_allowed(value: Option<&str>) -> bool {
-    !value.is_some_and(|value| {
-        matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-    })
+use sdl::allowed as sdl_allowed;
+
+impl sdl::Shared {
+    fn source(self: &std::sync::Arc<Self>) -> Box<dyn Source> {
+        Box::new(Sdl { shared: self.clone(), packets: Packets::default() })
+    }
+}
+
+/// The source: SDL's pads, the keyboard as with XInput.
+struct Sdl {
+    shared: std::sync::Arc<sdl::Shared>,
+    packets: Packets,
+}
+
+impl Source for Sdl {
+    fn pad(&mut self, slot: usize) -> Option<(PadState, u32)> {
+        let Some(pad) = self.shared.slots()[slot] else {
+            self.packets.gone(slot);
+            return None;
+        };
+        self.packets.read(slot, pad.changes, pad.down);
+        Some((pad.state, pad.id))
+    }
+
+    fn pad_is_playstation(&self, slot: usize) -> bool {
+        self.shared.slots()[slot].is_some_and(|p| p.is_playstation)
+    }
+
+    fn keys(&mut self) -> Vec<KeyState> {
+        host::keys()
+    }
+
+    fn focused(&self) -> bool {
+        host::focused()
+    }
+
+    fn trigger_rumble(&self) -> bool {
+        true
+    }
+
+    /// Leaves the speeds for the thread, which owns SDL.
+    fn rumbler(&self) -> Rumbler {
+        let shared = self.shared.clone();
+        Box::new(move |slot, request| {
+            let target = shared.slots()[slot].map(|pad| pad.id);
+            if let Some(id) = target {
+                shared.request(slot, id, request);
+            }
+        })
+    }
+}
+
+/// Asks early whether every USB and Bluetooth device answers, which SDL's start
+/// depends on. To be called once the mods are loaded: they may bring a
+/// `dinput8.dll` of their own.
+pub fn ask_devices_early() {
+    if sdl_allowed(std::env::var_os("LARP_SDL").as_deref().map(|value| value.to_string_lossy()).as_deref()) {
+        sdl::ask_early();
+    }
 }
 
 // Auto can need the base movie before GameInputCreate. Share the SDL
@@ -3411,7 +3472,7 @@ static SDL: LazyLock<Option<std::sync::Arc<sdl::Shared>>> = LazyLock::new(|| {
         );
         return None;
     }
-    match sdl::start() {
+    match sdl::start(|| larp_tracy::thread_name("gameinput: sdl"), Some(Motors::triggers)) {
         Ok(shared) => Some(shared),
         Err(why) => {
             tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
@@ -4369,6 +4430,37 @@ mod pad_look_tests {
 #[cfg(test)]
 mod sdl_switch_tests {
     use super::sdl_allowed;
+
+    #[test]
+    fn trigger_rumble_does_not_follow_a_reused_slot() {
+        use super::sdl::request_for;
+        let request = super::Feedback::default().rumble([0.0, 0.0, 1.0, 0.5]);
+        let queued = Some((42, request));
+        assert_eq!(request_for(42, queued), Some(request));
+        assert_eq!(request_for(43, queued), None);
+        assert_eq!(request_for(43, None), None);
+    }
+
+    #[test]
+    fn mapped_pads_are_visible_at_rest_and_follow_hotplug() {
+        use super::{LastInput, PadState, sdl::{Shared, Snapshot}};
+        let shared = std::sync::Arc::new(Shared::default());
+        let idle = Snapshot { id: 7, state: PadState::default(), down: 0, changes: 1, is_playstation: false };
+        assert_eq!(shared.prompt_pad(), None);
+        shared.slots()[2] = Some(idle);
+        assert_eq!(shared.prompt_pad(), Some(LastInput::Pad));
+        let mut source = shared.source();
+        let (pad, id) = source.pad(2).unwrap();
+        assert_eq!(id, 7);
+        assert!(!pad.pressed());
+        shared.slots()[3] = Some(Snapshot { id: 8, is_playstation: true, ..idle });
+        assert_eq!(shared.prompt_pad(), Some(LastInput::PlayStationPad));
+        shared.slots()[3] = None;
+        assert_eq!(shared.prompt_pad(), Some(LastInput::Pad));
+        shared.slots()[2] = None;
+        assert_eq!(shared.prompt_pad(), None);
+        assert!(source.pad(2).is_none());
+    }
 
     #[test]
     fn larp_sdl_off_values_skip_sdl_and_anything_else_keeps_it() {

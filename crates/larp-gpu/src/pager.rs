@@ -561,6 +561,10 @@ impl WarmPool {
 /// return buddy-owned blocks if the same arena generation is still open. Keeping `_guard` alive
 /// until all `VirtualFree` calls finish blocks `clear_arena`/`open` from reusing the range.
 fn finish_decommits(batch: Option<PendingBatch>) {
+    finish_decommits_with(batch, State::give);
+}
+
+fn finish_decommits_with(batch: Option<PendingBatch>, release_prefix: fn(&mut State, u32, usize, u32)) {
     let Some(mut batch) = batch else {
         return;
     };
@@ -590,7 +594,7 @@ fn finish_decommits(batch: Option<PendingBatch>) {
         } else if let Some((page, order, prefix)) = st.trimming.remove(&item.page).flatten() {
             // The prefix was freed during an off-lock retry. Reunite it
             // with any tail still committed before making it reusable.
-            st.give(page, order, prefix + item.committed);
+            release_prefix(st, page, order, prefix + item.committed);
             // The freeing thread already enforced its cap without this
             // block. Use the current cap and leave eviction I/O off-lock.
             st.enforce_cap(st.warm_cap);
@@ -708,10 +712,10 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 }
 
 /// The target for scaling streaming categories. Use the explicit target when
-/// present. For an adapter under 10 GiB (e.g. 8 GB RX 6600 XT), use 3/10 of the
-/// lesser of dedicated memory and the process budget, capped at 2150 MiB so
-/// dense interiors & downtown stay well below a 6.1-6.4 GB WDDM DXGI budget
-/// even when the boot-time splash budget reads ~7.3 GB (Series S native pool is 3977 MiB).
+/// present. For an adapter under 10 GiB, use half the lesser of dedicated
+/// memory and the process budget, rounded down to 64 KiB. Cap at 3600 MiB
+/// so scaling stays active below the Series S native pool of 3977 MiB.
+/// Vodka_AMD lowers the outcome for those adapters afterwards ([`small_card_ceiling`]).
 ///
 /// `nvidia_wine` (a discrete NVIDIA card under Wine/Proton): keep one third
 /// on a card of any size, but at most [`NVIDIA_WINE_MOST`]. There the title's
@@ -719,7 +723,315 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// mapping (`intermapRegisterDmaMapping: Failed to insert new mapping node`,
 /// then the run dies, sometimes with the PC): on an RTX 3080 12 GB, driver
 /// 620.73, a budget of 5000 MB had three of five runs end so, 3000 MB none.
+/// Minimum automatic startup category target (unless the baseline target is
+/// already lower).
+const AUTO_FLOOR: u64 = 2880 << 20;
+const EIGHT_GB_AUTO_CEIL: u64 = 3600 << 20;
+/// Vodka_AMD: the most an adapter under 10 GiB gets without an asked budget ([`small_card_ceiling`]).
+const SMALL_CARD_AUTO_CEIL: u64 = 2150 << 20;
+/// Lower automatic startup category ceiling on <=8.5 GiB cards when frame
+/// generation or Frame Warp runs at >=1440p, or when Ray Reconstruction is
+/// active, leaving VRAM headroom so startup category budgets fit from frame 1.
+/// Adapted from sh4rron/vcrr (34c0c4e1d0, GPL-3.0-or-later).
+const EIGHT_GB_FG_HIGHRES_AUTO_CEIL: u64 = 3200 << 20;
+const EIGHT_GB_HIGHRES_AUTO_FLOOR: u64 = 2432 << 20;
+const EIGHT_GB_ULTRAWIDE_AUTO_CEIL: u64 = 2816 << 20;
+const EIGHT_GB_UHD_AUTO_CEIL: u64 = 2560 << 20;
+const EIGHT_GB_VRAM_MAX: u64 = 17 << 29;
+const EIGHT_GB_RR_RESERVE: u64 = 512 << 20;
+const EIGHT_GB_FG_BASE_RESERVE: u64 = 512 << 20;
+const EIGHT_GB_FG_EXTRA_RESERVE: u64 = 128 << 20;
+const EIGHT_GB_FRAME_WARP_RESERVE: u64 = 256 << 20;
+const EIGHT_GB_ULTRAWIDE_SURFACE_RESERVE: u64 = 384 << 20;
+const EIGHT_GB_UHD_SURFACE_RESERVE: u64 = 768 << 20;
+const DLSSFG_NOT_PREPARED_MARKER: &str = "does not answer the title's upscaler";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputTier {
+    Standard,
+    Qhd,
+    Ultrawide,
+    Uhd,
+}
+
+impl OutputTier {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Qhd => "1440p",
+            Self::Ultrawide => "ultrawide",
+            Self::Uhd => "uhd",
+        }
+    }
+
+    fn ceil(self) -> u64 {
+        match self {
+            Self::Standard | Self::Qhd => EIGHT_GB_FG_HIGHRES_AUTO_CEIL,
+            Self::Ultrawide => EIGHT_GB_ULTRAWIDE_AUTO_CEIL,
+            Self::Uhd => EIGHT_GB_UHD_AUTO_CEIL,
+        }
+    }
+
+    fn floor(self) -> u64 {
+        match self {
+            Self::Standard | Self::Qhd => AUTO_FLOOR,
+            Self::Ultrawide | Self::Uhd => EIGHT_GB_HIGHRES_AUTO_FLOOR,
+        }
+    }
+
+    fn surface_reserve(self) -> u64 {
+        match self {
+            Self::Standard | Self::Qhd => 0,
+            Self::Ultrawide => EIGHT_GB_ULTRAWIDE_SURFACE_RESERVE,
+            Self::Uhd => EIGHT_GB_UHD_SURFACE_RESERVE,
+        }
+    }
+}
+
+fn parse_output_resolution(text: &str) -> Option<[u32; 2]> {
+    let trimmed = text.trim();
+    let (w, h) = trimmed.split_once('x').or_else(|| trimmed.split_once('X'))?;
+    let w = w.trim().parse::<u32>().ok().filter(|&v| v > 0)?;
+    let h = h.trim().parse::<u32>().ok().filter(|&v| v > 0)?;
+    Some([w, h])
+}
+
+fn output_tier(size: Option<[u32; 2]>) -> OutputTier {
+    let Some([w, h]) = size else {
+        return OutputTier::Standard;
+    };
+    let pixels = u64::from(w).saturating_mul(u64::from(h));
+    if pixels >= 5120 * 1440 {
+        OutputTier::Uhd
+    } else if pixels >= 3440 * 1440 {
+        OutputTier::Ultrawide
+    } else if pixels >= 2560 * 1440 {
+        OutputTier::Qhd
+    } else {
+        OutputTier::Standard
+    }
+}
+
+#[cfg(test)]
+fn is_highres_output(size: Option<[u32; 2]>) -> bool {
+    output_tier(size) != OutputTier::Standard
+}
+
+fn primary_display_size() -> Option<[u32; 2]> {
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    use windows::core::PCWSTR;
+    let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+    // SAFETY: null queries the primary display device; dmSize matches DEVMODEW.
+    let ok = unsafe { EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut mode) };
+    (ok.as_bool() && mode.dmPelsWidth > 0 && mode.dmPelsHeight > 0)
+        .then_some([mode.dmPelsWidth, mode.dmPelsHeight])
+}
+
+fn output_size_from(
+    env: Option<[u32; 2]>,
+    dlss: Option<(u32, u32)>,
+    window: Option<(u32, u32)>,
+    primary: Option<[u32; 2]>,
+) -> Option<[u32; 2]> {
+    env.or_else(|| dlss.map(|(w, h)| [w, h]))
+        .or_else(|| window.map(|(w, h)| [w, h]))
+        .or(primary)
+}
+
+fn configured_output_size() -> Option<[u32; 2]> {
+    let env = std::env::var("LARP_RESOLUTION")
+        .ok()
+        .and_then(|v| parse_output_resolution(&v));
+    let dlss = crate::dlss::output_size();
+    let window = crate::windowplace::target().map(|t| t.size);
+    let primary = primary_display_size();
+    output_size_from(env, dlss, window, primary)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn configured_fg_frames_for(
+    live: u32,
+    xess_active: bool,
+    dlss_effective: bool,
+    dlss_count: u32,
+    fsr_wanted: bool,
+    upscaler_on: bool,
+    xess_asked: bool,
+    fg_asked: u32,
+    offered_unprepared: bool,
+) -> u32 {
+    if live > 0 {
+        return live;
+    }
+    if xess_active {
+        return 1;
+    }
+    if dlss_effective {
+        return dlss_count.max(u32::from(fsr_wanted)).max(1);
+    }
+    // Before dlssfg::prepare() populates OFFERED, fall back to the configured
+    // request only when the layer upscaler is active and XeSS is not selected.
+    if upscaler_on && !xess_asked && fg_asked > 0 && offered_unprepared {
+        return fg_asked.min(3);
+    }
+    0
+}
+
+fn configured_fg_frames() -> u32 {
+    let live = crate::dlssfg::generated_each().max(crate::xefg::reserved_generated_each());
+    let xess_active = crate::xefg::presents()
+        || (crate::xefg::reserves_latency() && crate::xefg::installed() && crate::dlss::on());
+    let dlss_effective = crate::dlssfg::generator_effective();
+    let dlss_count = crate::dlssfg::dlss_wanted_count();
+    let fsr_wanted = crate::dlssfg::fsr_wanted();
+    let upscaler_on = crate::dlss::on();
+    let xess_asked = crate::dlssfg::xess_asked();
+    let fg_asked = crate::dlssfg::asked();
+    let offered_unprepared = !dlss_effective
+        && upscaler_on
+        && !xess_asked
+        && fg_asked > 0
+        && crate::dlssfg::offered()
+            .is_err_and(|why| why.contains(DLSSFG_NOT_PREPARED_MARKER));
+    configured_fg_frames_for(
+        live,
+        xess_active,
+        dlss_effective,
+        dlss_count,
+        fsr_wanted,
+        upscaler_on,
+        xess_asked,
+        fg_asked,
+        offered_unprepared,
+    )
+}
+
+fn configured_frame_warp() -> bool {
+    let _ = crate::framewarp::mode();
+    crate::framewarp::reserve_active() || crate::framewarp::wants_inputs()
+}
+
+fn configured_rr_active() -> bool {
+    crate::rr::ready()
+}
+
+fn eight_gb_feature_reserve_for_tier(
+    fg_generated: u32,
+    frame_warp: bool,
+    tier: OutputTier,
+    rr_active: bool,
+) -> u64 {
+    let mut reserve = 0u64;
+    if rr_active {
+        reserve += EIGHT_GB_RR_RESERVE;
+    }
+    if tier != OutputTier::Standard {
+        if fg_generated > 0 {
+            let extra = u64::from(fg_generated.saturating_sub(1).min(2));
+            reserve += EIGHT_GB_FG_BASE_RESERVE + extra * EIGHT_GB_FG_EXTRA_RESERVE;
+        }
+        if frame_warp {
+            reserve += EIGHT_GB_FRAME_WARP_RESERVE;
+        }
+        if fg_generated > 0 || frame_warp || rr_active {
+            reserve += tier.surface_reserve();
+        }
+    }
+    reserve
+}
+
+#[cfg(test)]
+fn eight_gb_feature_reserve_for(
+    fg_generated: u32,
+    frame_warp: bool,
+    highres: bool,
+    rr_active: bool,
+) -> u64 {
+    let tier = if highres { OutputTier::Qhd } else { OutputTier::Standard };
+    eight_gb_feature_reserve_for_tier(fg_generated, frame_warp, tier, rr_active)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EightGbStartupPlan {
+    reserve: u64,
+    ceil: u64,
+    floor: u64,
+    tier: OutputTier,
+    output: Option<[u32; 2]>,
+    fg: u32,
+    warp: bool,
+    rr: bool,
+}
+
+fn eight_gb_startup_plan() -> EightGbStartupPlan {
+    let fg = configured_fg_frames();
+    let warp = configured_frame_warp();
+    let rr = configured_rr_active();
+    let output = configured_output_size();
+    let tier = match output {
+        Some(size) => output_tier(Some(size)),
+        None if fg > 0 || warp => OutputTier::Qhd,
+        None => OutputTier::Standard,
+    };
+    if fg == 0 && !warp && !rr {
+        return EightGbStartupPlan {
+            reserve: 0,
+            ceil: EIGHT_GB_AUTO_CEIL,
+            floor: AUTO_FLOOR,
+            tier,
+            output,
+            fg,
+            warp,
+            rr,
+        };
+    }
+    let reserve = eight_gb_feature_reserve_for_tier(fg, warp, tier, rr);
+    EightGbStartupPlan {
+        reserve,
+        ceil: tier.ceil(),
+        floor: tier.floor(),
+        tier,
+        output,
+        fg,
+        warp,
+        rr,
+    }
+}
+
+#[cfg(test)]
 fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_wine: bool) -> u64 {
+    let planned = auto_category_target_for(asked, process_budget, physical, nvidia_wine, 0);
+    small_card_ceiling(planned, asked, process_budget, physical, nvidia_wine)
+}
+
+#[cfg(test)]
+fn auto_category_target_for(
+    asked: u64,
+    process_budget: u64,
+    physical: u64,
+    nvidia_wine: bool,
+    feature_reserve: u64,
+) -> u64 {
+    auto_category_target_for_bounds(
+        asked,
+        process_budget,
+        physical,
+        nvidia_wine,
+        feature_reserve,
+        AUTO_FLOOR,
+        EIGHT_GB_FG_HIGHRES_AUTO_CEIL,
+    )
+}
+
+fn auto_category_target_for_bounds(
+    asked: u64,
+    process_budget: u64,
+    physical: u64,
+    nvidia_wine: bool,
+    feature_reserve: u64,
+    floor: u64,
+    ceil: u64,
+) -> u64 {
     if asked != 0 {
         return asked;
     }
@@ -733,7 +1045,25 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_w
     if physical >= (10 << 30) {
         return 0;
     }
-    ((avail * 3) / 10).min(2150 << 20) & !0xFFFF
+    let base = (avail / 2).min(EIGHT_GB_AUTO_CEIL);
+    if feature_reserve == 0 || physical > EIGHT_GB_VRAM_MAX || base == 0 {
+        return base & !0xFFFF;
+    }
+    let adjusted = (avail.saturating_sub(feature_reserve) / 2).clamp(floor, ceil);
+    adjusted.min(base) & !0xFFFF
+}
+
+/// Vodka_AMD: the fork's ceiling over the automatic target of [`auto_category_target_for_bounds`].
+/// An 8 GB RDNA 2 card gets a Windows budget of 6.1 to 6.9 GiB, and a target above about 2150 MiB
+/// let dense scenes spill out of local memory there (the fps collapse that did not recover). So an
+/// adapter under 10 GiB gets 3/10 of what is available, 2150 MiB at most, whenever the tier plan
+/// would give more. An asked budget, a larger adapter and NVIDIA under Wine keep `target`.
+fn small_card_ceiling(target: u64, asked: u64, process_budget: u64, physical: u64, nvidia_wine: bool) -> u64 {
+    if asked != 0 || physical == 0 || nvidia_wine || physical >= (10 << 30) {
+        return target;
+    }
+    let avail = process_budget.min(physical);
+    target.min(((avail * 3) / 10).min(SMALL_CARD_AUTO_CEIL) & !0xFFFF)
 }
 
 /// [`auto_category_target`]'s most on a discrete NVIDIA card under Wine.
@@ -758,14 +1088,67 @@ const NVIDIA_WINE_MOST: u64 = 3000 << 20;
 /// after it has set the budgets and has read the pool's for nothing but
 /// that call's arguments, and no hand-out comes before it. A budget is a
 /// multiple of 64 KiB. A target at or above the native pool changes nothing.
+/// Effective card size for automatic startup category scaling: uses the
+/// capped budget when `--card-budget` lowers `f.budget` below DXGI's `f.system`
+/// allowance so simulated small-card runs scale categories at boot too, while
+/// leaving uncapped 10 GiB+ adapters on their physical tier.
+fn effective_card_memory(physical: u64, figures: Option<crate::cardmem::Figures>) -> u64 {
+    match figures {
+        Some(f) if f.budget != 0 && f.budget < f.system && physical != 0 => f.budget.min(physical),
+        _ => physical,
+    }
+}
+
 fn lower_categories() {
     let requested = ASKED.load(Relaxed) & !0xFFFF;
     let source = if requested != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
-    let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+    let figures = crate::cardmem::figures();
+    let process = figures.map_or(0, |f| f.budget);
+    let effective_physical = effective_card_memory(physical, figures);
     // Apply PR #746 only to a discrete NVIDIA adapter under Wine.
     let nvidia_wine = physical != 0 && crate::vendor::policy().limit_pager_budget;
-    let asked = auto_category_target(requested, process, physical, nvidia_wine);
+    let plan = if requested == 0
+        && effective_physical != 0
+        && effective_physical <= EIGHT_GB_VRAM_MAX
+        && !nvidia_wine
+    {
+        Some(eight_gb_startup_plan())
+    } else {
+        None
+    };
+    let (reserve, floor, ceil) = plan.map_or(
+        (0, AUTO_FLOOR, EIGHT_GB_FG_HIGHRES_AUTO_CEIL),
+        |p| (p.reserve, p.floor, p.ceil),
+    );
+    let planned = auto_category_target_for_bounds(
+        requested,
+        process,
+        effective_physical,
+        nvidia_wine,
+        reserve,
+        floor,
+        ceil,
+    );
+    let asked = small_card_ceiling(planned, requested, process, effective_physical, nvidia_wine);
+    if let Some(p) = plan
+        && p.reserve > 0
+    {
+        let output = p.output.map_or_else(|| "unknown".to_owned(), |[w, h]| format!("{w}x{h}"));
+        tracing::info!(
+            output = %output,
+            tier = p.tier.name(),
+            fg_generated = p.fg,
+            frame_warp = p.warp,
+            rr = p.rr,
+            reserve_mb = p.reserve >> 20,
+            floor_mb = p.floor >> 20,
+            ceil_mb = p.ceil >> 20,
+            effective_mb = effective_physical >> 20,
+            target_mb = asked >> 20,
+            "streamed memory: 8 GB feature/resolution startup reserve applied"
+        );
+    }
     if asked == 0 {
         return;
     }
@@ -1116,12 +1499,11 @@ struct State {
     /// page, order and committed pages): free again once it does not
     /// ([`State::settle_for_take`] or [`State::reclaim_resting`]).
     resting: Vec<(u32, usize, u32)>,
-    /// Where the next low-RAM sweep resumes. A long read must not hide
-    /// completed blocks behind it.
-    resting_cursor: usize,
     /// Pages inherited from earlier reservations. Drain through decommit
     /// before reuse, since a fresh reservation can have the same address.
     inherited: Vec<u32>,
+    /// Pressure sweeps visit inherited pages then resting blocks as one list.
+    reclaim_cursor: usize,
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
@@ -1251,7 +1633,7 @@ fn sweep_kept(caps: Caps) -> Option<u64> {
     })
 }
 
-/// Brings what is kept under the cap `cap` says, in at most 16 decommits.
+/// Brings what is kept under the cap `cap` says, in at most 16 probes and 16 decommits.
 /// Skips a busy pager.
 fn sweep_to(cap: impl FnOnce(&mut State) -> u64) -> Option<u64> {
     const LIMIT: usize = 16;
@@ -1259,18 +1641,24 @@ fn sweep_to(cap: impl FnOnce(&mut State) -> u64) -> Option<u64> {
         let mut guard = STATE.try_lock().ok()?;
         let Some(st) = guard.as_mut() else { return Some(0) };
         let cap = cap(st);
-        st.settle_inherited(LIMIT);
         if let Some(&may_write) = RECLAIM_PROBE.get() {
             st.reclaim_resting(LIMIT, may_write);
         }
         st.enforce_cap_within(cap, LIMIT);
         st.take_pending_up_to(LIMIT)
     };
-    finish_decommits(pending);
+    finish_sweep(pending)
+}
+
+fn finish_sweep(pending: Option<PendingBatch>) -> Option<u64> {
+    // A prefix freed during its trim needs a storage check too. Leave it
+    // for the next sweep's probe budget or a synchronous allocation.
+    finish_decommits_with(pending, State::rest);
     let guard = STATE.try_lock().ok()?;
     let Some(st) = guard.as_ref() else { return Some(0) };
     let held = st.held_for_cap();
-    let retry = !st.pending_decommits.is_empty() || (!st.resting.is_empty() && RECLAIM_PROBE.get().is_some());
+    let retry = !st.pending_decommits.is_empty()
+        || (RECLAIM_PROBE.get().is_some() && (!st.inherited.is_empty() || !st.resting.is_empty()));
     if held == 0 && retry { None } else { Some(held) }
 }
 
@@ -1327,8 +1715,8 @@ impl State {
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting_small: Vec::new(),
             resting: Vec::new(),
-            resting_cursor: 0,
             inherited,
+            reclaim_cursor: 0,
             counted: 0,
             arena_gen: ARENA_GEN.fetch_add(1, Ordering::AcqRel),
             warm: WarmPool::default(),
@@ -1423,6 +1811,11 @@ impl State {
         written
     }
 
+    fn rest(&mut self, page: u32, order: usize, committed: u32) {
+        self.resting.push((page, order, committed));
+        add(RESTED, 1);
+    }
+
     /// Never cache, decommit or recycle a destination while storage writes it.
     fn give(&mut self, page: u32, order: usize, committed: u32) {
         // A failed trim can be retried while the map's owner is freeing it.
@@ -1433,8 +1826,7 @@ impl State {
         }
         let committed = self.absorb_pending_tail(page, order, committed);
         if self.written(page, order) {
-            self.resting.push((page, order, committed));
-            add(RESTED, 1);
+            self.rest(page, order, committed);
         } else if self.admission().refuses(self.warm.bytes, committed) {
             self.pending_decommits.push(PendingDecommit { page, order: Some(order), committed });
         } else {
@@ -1541,37 +1933,44 @@ impl State {
         true
     }
 
-    fn settle_inherited(&mut self, limit: usize) {
+    /// Count every probe, including an inconclusive one. Resume at the
+    /// swapped-in entry after removal, or advance past a possible writer.
+    fn reclaim_resting(&mut self, limit: usize, may_write: fn(usize, usize) -> bool) {
+        let probes = limit.saturating_sub(self.pending_decommits.len());
+        let total = self.inherited.len() + self.resting.len();
+        if total <= probes || self.reclaim_cursor >= total {
+            self.reclaim_cursor = 0;
+        }
+        for _ in 0..probes {
+            let i = self.reclaim_cursor;
+            let (page, order, committed) = if let Some(&page) = self.inherited.get(i) {
+                (page, 0, 1)
+            } else if let Some(&block) = self.resting.get(i - self.inherited.len()) {
+                block
+            } else {
+                break;
+            };
+            if Self::probe(may_write, self.address(page), PAGE << order) {
+                self.reclaim_cursor += 1;
+                continue;
+            }
+            if i < self.inherited.len() {
+                self.inherited.swap_remove(i);
+            } else {
+                self.resting.swap_remove(i - self.inherited.len());
+            }
+            self.pending_decommits.push(PendingDecommit { page, order: Some(order), committed });
+        }
+    }
+
+    fn settle_for_take(&mut self) {
         self.inherited.retain(|&page| {
-            if self.pending_decommits.len() >= limit || Self::written_at(self.base, page, 0) {
+            if Self::written_at(self.base, page, 0) {
                 return true;
             }
             self.pending_decommits.push(PendingDecommit { page, order: Some(0), committed: 1 });
             false
         });
-    }
-
-    /// The last read can finish without a subsequent allocation. Bound
-    /// both probes and decommits per sweep. Shared pages with
-    /// live slots never enter this list.
-    fn reclaim_resting(&mut self, limit: usize, may_write: fn(usize, usize) -> bool) {
-        let probes = limit.saturating_sub(self.pending_decommits.len());
-        if self.resting.len() <= probes || self.resting_cursor >= self.resting.len() {
-            self.resting_cursor = 0;
-        }
-        for _ in 0..probes {
-            let Some(&(page, order, committed)) = self.resting.get(self.resting_cursor) else { break };
-            if Self::probe(may_write, self.address(page), PAGE << order) {
-                self.resting_cursor += 1;
-            } else {
-                self.resting.swap_remove(self.resting_cursor);
-                self.pending_decommits.push(PendingDecommit { page, order: Some(order), committed });
-            }
-        }
-    }
-
-    fn settle_for_take(&mut self) {
-        self.settle_inherited(usize::MAX);
         let (base, admission) = (self.base, self.admission());
         settle_resting(
             &mut self.resting,
@@ -2636,6 +3035,12 @@ static ELASTIC_MOST: AtomicU64 = AtomicU64::new(0);
 /// Frames since a budget refusal.
 static ELASTIC_CALM_FRAMES: AtomicU64 = AtomicU64::new(0);
 const ELASTIC_STEP: u64 = 32 << 20;
+/// Faster step-down of an elastically raised budget back toward [`ELASTIC_BASE`]
+/// once DXGI usage reaches or exceeds the card target.
+const ELASTIC_FAST_STEP: u64 = 64 << 20;
+/// Minimum step-down of an elastically raised budget back toward [`ELASTIC_BASE`]
+/// once DXGI usage exceeds the card budget.
+const ELASTIC_OVER_BUDGET_STEP: u64 = 128 << 20;
 const ELASTIC_CALM: u64 = 300;
 
 /// Arms the elastic budget when the arena of `arena` bytes opens: the
@@ -2647,6 +3052,7 @@ fn elastic_arm(arena: u64) {
     let own = unsafe { (title().budget as *const u64).read_volatile() };
     ELASTIC_BASE.store(own, Relaxed);
     ELASTIC_MOST.store(own.max(arena), Relaxed);
+    ELASTIC_CALM_FRAMES.store(0, Relaxed);
 }
 
 /// The elastic budget's next value: `budget` now, `base` and `most` its
@@ -2680,11 +3086,58 @@ fn elastic_next(
     budget
 }
 
+/// Pressure-aware elastic step when a live DXGI `card_budget` is present:
+/// never lowers `budget` below `base` ([`ELASTIC_BASE`], avoiding mid-flight
+/// sub-base retry refusal storms), blocks upward growth above `base` whenever
+/// DXGI usage reaches `target` or exceeds `card_budget`, and steps any
+/// previously raised `budget > base` back down toward `base.max(used)` faster.
+#[allow(clippy::too_many_arguments)]
+fn elastic_next_for_card(
+    budget: u64,
+    base: u64,
+    most: u64,
+    used: u64,
+    refused: u64,
+    calm: u64,
+    card: u64,
+    card_budget: u64,
+    room: u64,
+    target: u64,
+) -> u64 {
+    let over_budget = card_budget != 0 && card > card_budget;
+    let at_or_over_target = card_budget != 0 && card >= target;
+    if over_budget || at_or_over_target {
+        if budget <= base {
+            return budget;
+        }
+        let step = if over_budget {
+            (card - card_budget).max(ELASTIC_OVER_BUDGET_STEP)
+        } else {
+            ELASTIC_FAST_STEP
+        };
+        let floor = base.max(used);
+        return budget.saturating_sub(step).max(floor).min(budget);
+    }
+    elastic_next(budget, base, most, used, refused, calm, card, room, target)
+}
+
 /// One frame's step of the elastic budget (comment above), with the card's
 /// use, the free space in the texture heaps and the target: the new budget
 /// if it moved, and whether only the PC's own shortage of memory kept it
 /// from growing for this frame's refusals.
 pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, refused: u64) -> (Option<u64>, bool) {
+    let card_budget = crate::cardmem::pressure_figures(crate::cardmem::figures()).map_or(0, |f| f.budget);
+    elastic_tick_for_card(card, card_budget, room, target, refused, crate::heaps::low_ram())
+}
+
+fn elastic_tick_for_card(
+    card: u64,
+    card_budget: u64,
+    room: u64,
+    target: u64,
+    refused: u64,
+    low_ram: bool,
+) -> (Option<u64>, bool) {
     let base = ELASTIC_BASE.load(Relaxed);
     if base == 0 || ARENA.arena().1 == 0 {
         return (None, false);
@@ -2697,8 +3150,9 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, refused: u64) -> (
     };
     // No growth while the PC itself is short of memory. Shrinking goes on.
     let most = ELASTIC_MOST.load(Relaxed);
-    let low_ram = crate::heaps::low_ram();
-    let next_to = |most, used, budget| elastic_next(budget, base, most, used, refused, calm, card, room, target);
+    let next_to = |most, used, budget| {
+        elastic_next_for_card(budget, base, most, used, refused, calm, card, card_budget, room, target)
+    };
     let next = |used, budget| next_to(if low_ram { 0 } else { most }, used, budget);
     let (used, budget) = title_use();
     let held = low_ram && next_to(most, used, budget) > budget;
@@ -3181,12 +3635,439 @@ mod tests {
         assert_eq!(auto_category_target(0, 0, 0, true), 0);
     }
 
+    #[test]
+    fn small_card_ceiling_wins_over_the_tier_plan_and_leaves_the_rest() {
+        const MIB: u64 = 1 << 20;
+        let (eight_gb, process) = (8u64 << 30, 7200 * MIB);
+        // The plan with a reserve gives 3200 MiB; the fork keeps 3/10 of 7200 MiB, 2150 MiB at most.
+        let planned = auto_category_target_for(0, process, eight_gb, false, 512 * MIB);
+        assert_eq!(planned, EIGHT_GB_FG_HIGHRES_AUTO_CEIL);
+        assert_eq!(small_card_ceiling(planned, 0, process, eight_gb, false), 2150 * MIB);
+        assert_eq!(small_card_ceiling(planned, 0, 6000 * MIB, eight_gb, false), 1800 * MIB);
+        // A target already under the ceiling, an asked budget, 10 GiB and more, and NVIDIA under Wine stay.
+        assert_eq!(small_card_ceiling(1500 * MIB, 0, process, eight_gb, false), 1500 * MIB);
+        assert_eq!(small_card_ceiling(3500 * MIB, 3500 * MIB, process, eight_gb, false), 3500 * MIB);
+        assert_eq!(small_card_ceiling(0, 0, 10_800 * MIB, 12 << 30, false), 0);
+        assert_eq!(small_card_ceiling(3000 * MIB, 0, 7 << 30, eight_gb, true), 3000 * MIB);
+        assert_eq!(small_card_ceiling(3600 * MIB, 0, process, 0, false), 3600 * MIB);
+    }
+
+    #[test]
+    fn eight_gb_fg_highres_and_rr_cap_startup_category_target() {
+        const MIB: u64 = 1 << 20;
+        let eight_gb = 8 << 30;
+        let eight_half_gb = EIGHT_GB_VRAM_MAX;
+        let process_8gb = 7200 * MIB;
+
+        // 8 GB at 1080p without FG or RR stays at 3600 MiB.
+        let r_1080p_plain = eight_gb_feature_reserve_for(0, false, false, false);
+        assert_eq!(r_1080p_plain, 0);
+        assert_eq!(
+            auto_category_target_for(0, process_8gb, eight_gb, false, r_1080p_plain),
+            EIGHT_GB_AUTO_CEIL
+        );
+
+        // 8 GB at 1080p with FG (no RR) also stays at 3600 MiB.
+        let r_1080p_fg = eight_gb_feature_reserve_for(1, false, false, false);
+        assert_eq!(r_1080p_fg, 0);
+        assert_eq!(
+            auto_category_target_for(0, process_8gb, eight_gb, false, r_1080p_fg),
+            EIGHT_GB_AUTO_CEIL
+        );
+
+        // 8 GB at 1440p+ with 2x FG caps automatic startup category target to <= 3200 MiB.
+        let r_1440p_fg = eight_gb_feature_reserve_for(1, false, true, false);
+        assert_eq!(r_1440p_fg, 512 * MIB);
+        let target_1440p_fg = auto_category_target_for(0, process_8gb, eight_gb, false, r_1440p_fg);
+        assert_eq!(target_1440p_fg, EIGHT_GB_FG_HIGHRES_AUTO_CEIL);
+        assert!(target_1440p_fg <= 3200 * MIB);
+
+        // <= 8.5 GiB boundary is capped; > 8.5 GiB (< 10 GiB) keeps 3600 MiB.
+        assert_eq!(
+            auto_category_target_for(0, 7500 * MIB, eight_half_gb, false, r_1440p_fg),
+            EIGHT_GB_FG_HIGHRES_AUTO_CEIL
+        );
+        assert_eq!(
+            auto_category_target_for(0, 8000 * MIB, 9 << 30, false, r_1440p_fg),
+            EIGHT_GB_AUTO_CEIL
+        );
+
+        // 8 GB at 1440p+ with Frame Warp or RR active also caps to <= 3200 MiB.
+        let r_warp = eight_gb_feature_reserve_for(0, true, true, false);
+        assert_eq!(r_warp, 256 * MIB);
+        assert_eq!(
+            auto_category_target_for(0, process_8gb, eight_gb, false, r_warp),
+            EIGHT_GB_FG_HIGHRES_AUTO_CEIL
+        );
+        let r_rr = eight_gb_feature_reserve_for(0, false, false, true);
+        assert_eq!(r_rr, 512 * MIB);
+        assert_eq!(
+            auto_category_target_for(0, process_8gb, eight_gb, false, r_rr),
+            EIGHT_GB_FG_HIGHRES_AUTO_CEIL
+        );
+
+        // Stacked RR + 2x FG deducts combined reserve; heavy stacking clamps at 2880 MiB floor.
+        let r_rr_fg = eight_gb_feature_reserve_for(1, false, true, true);
+        assert_eq!(r_rr_fg, 1024 * MIB);
+        assert_eq!(
+            auto_category_target_for(0, process_8gb, eight_gb, false, r_rr_fg),
+            3088 * MIB
+        );
+        let r_stacked = eight_gb_feature_reserve_for(3, true, true, true);
+        assert_eq!(r_stacked, 1536 * MIB);
+        assert_eq!(
+            auto_category_target_for(0, process_8gb, eight_gb, false, r_stacked),
+            AUTO_FLOOR
+        );
+
+        // 12 GB+ without --card-budget is completely unchanged (0 = native categories).
+        for (budget, physical) in [(10_800 * MIB, 12 << 30), (14_500 * MIB, 16 << 30)] {
+            let uncapped = crate::cardmem::Figures { budget, system: budget, used: 0 };
+            let eff = effective_card_memory(physical, Some(uncapped));
+            assert_eq!(eff, physical);
+            assert_eq!(auto_category_target_for(0, budget, eff, false, r_1440p_fg), 0);
+            assert_eq!(auto_category_target_for(0, budget, eff, false, r_stacked), 0);
+        }
+        // 10 GB without --card-budget (system budget ~9 GiB) also stays uncapped (0).
+        let ten_gb_uncapped = crate::cardmem::Figures {
+            budget: 9000 * MIB,
+            system: 9000 * MIB,
+            used: 0,
+        };
+        assert_eq!(effective_card_memory(10 << 30, Some(ten_gb_uncapped)), 10 << 30);
+        assert_eq!(
+            auto_category_target_for(
+                0,
+                ten_gb_uncapped.budget,
+                effective_card_memory(10 << 30, Some(ten_gb_uncapped)),
+                false,
+                r_1440p_fg,
+            ),
+            0
+        );
+
+        // Explicit --card-budget 7168 on a >10 GiB adapter scales categories at boot as <=8.5 GiB.
+        let capped_8gb = crate::cardmem::Figures {
+            budget: 7168 * MIB,
+            system: 14_800 * MIB,
+            used: 0,
+        };
+        let eff_capped = effective_card_memory(16 << 30, Some(capped_8gb));
+        assert_eq!(eff_capped, 7168 * MIB);
+        assert!(eff_capped <= EIGHT_GB_VRAM_MAX);
+        assert_eq!(
+            auto_category_target_for(0, capped_8gb.budget, eff_capped, false, r_1440p_fg),
+            EIGHT_GB_FG_HIGHRES_AUTO_CEIL
+        );
+        assert_eq!(
+            auto_category_target_for(0, capped_8gb.budget, eff_capped, false, r_1080p_plain),
+            3584 * MIB
+        );
+
+        // Explicit --stream-budget, zero DXGI budget, and small-card ceilings stay consistent.
+        assert_eq!(
+            auto_category_target_for(3500 * MIB, process_8gb, eight_gb, false, r_stacked),
+            3500 * MIB
+        );
+        assert_eq!(auto_category_target_for(0, 0, eight_gb, false, r_stacked), 0);
+        assert_eq!(
+            auto_category_target_for(0, 5000 * MIB, 6 << 30, false, r_1440p_fg),
+            2500 * MIB
+        );
+
+        // Resolution parsing and >=1440p detection.
+        assert_eq!(parse_output_resolution("2560x1440"), Some([2560, 1440]));
+        assert_eq!(parse_output_resolution(" 3440X1440 "), Some([3440, 1440]));
+        assert_eq!(parse_output_resolution("1920x1080"), Some([1920, 1080]));
+        assert_eq!(parse_output_resolution("auto"), None);
+        assert_eq!(parse_output_resolution("0x1440"), None);
+        assert!(is_highres_output(Some([2560, 1440])));
+        assert!(is_highres_output(Some([3440, 1440])));
+        assert!(is_highres_output(Some([3840, 2160])));
+        assert!(!is_highres_output(Some([1920, 1080])));
+        assert!(!is_highres_output(Some([1920, 1200])));
+        assert!(!is_highres_output(Some([2560, 1080])));
+        assert!(!is_highres_output(None));
+    }
+
+    #[test]
+    fn eight_gb_ultrawide_and_uhd_scale_reserve_and_ceiling_at_boot() {
+        const MIB: u64 = 1 << 20;
+        let eight_gb = 8 << 30;
+        // RTX 3060 Ti 8 GB live DXGI budget reported on 3440x1440 ultrawide.
+        let rtx_3060_ti_budget = 7167 * MIB;
+
+        // Output tier classification.
+        assert_eq!(output_tier(None), OutputTier::Standard);
+        assert_eq!(output_tier(Some([1920, 1080])), OutputTier::Standard);
+        assert_eq!(output_tier(Some([2560, 1080])), OutputTier::Standard);
+        assert_eq!(output_tier(Some([2560, 1440])), OutputTier::Qhd);
+        assert_eq!(output_tier(Some([3440, 1440])), OutputTier::Ultrawide);
+        assert_eq!(output_tier(Some([3840, 1600])), OutputTier::Ultrawide);
+        assert_eq!(output_tier(Some([5120, 1440])), OutputTier::Uhd);
+        assert_eq!(output_tier(Some([3840, 2160])), OutputTier::Uhd);
+
+        // Output resolution priority chain.
+        assert_eq!(
+            output_size_from(
+                Some([3440, 1440]),
+                Some((2560, 1440)),
+                Some((1920, 1080)),
+                Some([3840, 2160])
+            ),
+            Some([3440, 1440])
+        );
+        assert_eq!(
+            output_size_from(None, None, Some((3440, 1440)), Some([1920, 1080])),
+            Some([3440, 1440])
+        );
+        assert_eq!(
+            output_size_from(None, None, None, Some([3840, 2160])),
+            Some([3840, 2160])
+        );
+
+        // Boot-time FG detection fallback before OFFERED is populated.
+        assert_eq!(configured_fg_frames_for(0, false, false, 0, false, true, false, 1, true), 1);
+        assert_eq!(configured_fg_frames_for(0, false, false, 0, false, true, false, 5, true), 3);
+        assert_eq!(configured_fg_frames_for(0, false, false, 0, false, true, false, 1, false), 0);
+        assert_eq!(configured_fg_frames_for(0, false, false, 0, false, false, false, 1, true), 0);
+        assert_eq!(configured_fg_frames_for(0, false, false, 0, false, true, true, 1, true), 0);
+        assert_eq!(configured_fg_frames_for(2, false, false, 0, false, false, false, 0, false), 2);
+        assert_eq!(configured_fg_frames_for(0, true, false, 0, false, true, true, 1, false), 1);
+        assert_eq!(configured_fg_frames_for(0, false, true, 2, false, true, false, 2, false), 2);
+
+        let target_for = |tier: OutputTier, fg: u32, warp: bool, rr: bool, budget: u64, physical: u64| {
+            let reserve = eight_gb_feature_reserve_for_tier(fg, warp, tier, rr);
+            auto_category_target_for_bounds(
+                0,
+                budget,
+                physical,
+                false,
+                reserve,
+                tier.floor(),
+                tier.ceil(),
+            )
+        };
+
+        // 1080p plain stays at 3583 MiB (7167/2 aligned to 64 KiB).
+        assert_eq!(
+            target_for(OutputTier::Standard, 0, false, false, rtx_3060_ti_budget, eight_gb),
+            (rtx_3060_ti_budget / 2) & !0xFFFF
+        );
+        // 2560x1440 + FG 2x stays capped at 3200 MiB.
+        assert_eq!(
+            target_for(OutputTier::Qhd, 1, false, false, rtx_3060_ti_budget, eight_gb),
+            3200 * MIB
+        );
+        // 3440x1440 ultrawide + FG 2x drops to 2816 MiB (-384 MiB vs QHD).
+        assert_eq!(
+            eight_gb_feature_reserve_for_tier(1, false, OutputTier::Ultrawide, false),
+            896 * MIB
+        );
+        assert_eq!(
+            target_for(OutputTier::Ultrawide, 1, false, false, rtx_3060_ti_budget, eight_gb),
+            2816 * MIB
+        );
+        // 3440x1440 ultrawide + FG 3x + Frame Warp + RR scales below 2816 MiB toward 2432 MiB floor.
+        assert_eq!(
+            target_for(OutputTier::Ultrawide, 3, true, true, rtx_3060_ti_budget, eight_gb),
+            ((rtx_3060_ti_budget - 1920 * MIB) / 2) & !0xFFFF
+        );
+        // 5120x1440 / 3840x2160 + FG 2x drops to 2560 MiB (-640 MiB vs QHD).
+        assert_eq!(
+            eight_gb_feature_reserve_for_tier(1, false, OutputTier::Uhd, false),
+            1280 * MIB
+        );
+        assert_eq!(
+            target_for(OutputTier::Uhd, 1, false, false, rtx_3060_ti_budget, eight_gb),
+            2560 * MIB
+        );
+        // Heavy stacking at 4K clamps cleanly at 2432 MiB floor.
+        assert_eq!(
+            target_for(OutputTier::Uhd, 3, true, true, rtx_3060_ti_budget, eight_gb),
+            2432 * MIB
+        );
+        // Uncapped 10 GiB+ and 12 GiB+ stay at 0 even at 4K with all features active.
+        assert_eq!(target_for(OutputTier::Uhd, 3, true, true, 9000 * MIB, 10 << 30), 0);
+        assert_eq!(target_for(OutputTier::Uhd, 3, true, true, 10_800 * MIB, 12 << 30), 0);
+        // Explicit --stream-budget overrides the automatic ultrawide/UHD target.
+        assert_eq!(
+            auto_category_target_for_bounds(
+                3500 * MIB,
+                rtx_3060_ti_budget,
+                eight_gb,
+                false,
+                eight_gb_feature_reserve_for_tier(3, true, OutputTier::Uhd, true),
+                OutputTier::Uhd.floor(),
+                OutputTier::Uhd.ceil(),
+            ),
+            3500 * MIB
+        );
+        // 6 GiB card at 3440x1440 + FG 2x stays bounded by base (2500 MiB).
+        assert_eq!(
+            target_for(OutputTier::Ultrawide, 1, false, false, 5000 * MIB, 6 << 30),
+            2432 * MIB
+        );
+    }
+
+    #[test]
+    fn elastic_next_for_card_never_drops_below_base_and_shrinks_raised_budgets_faster() {
+        const MIB: u64 = 1 << 20;
+        let base = 3977 * MIB;
+        let most = 6000 * MIB;
+        let card_budget = 7168 * MIB;
+        let target = 6560 * MIB;
+
+        // Well below target: normal +32 MiB elastic growth works.
+        assert_eq!(
+            elastic_next_for_card(base, base, most, base, 500, 0, 5800 * MIB, card_budget, 0, target),
+            base + ELASTIC_STEP
+        );
+
+        // At target or over budget: upward growth above ELASTIC_BASE is blocked even with heap room,
+        // and budget NEVER steps below ELASTIC_BASE.
+        for card_mb in [6560, 6900, 7168, 7500, 8200] {
+            assert_eq!(
+                elastic_next_for_card(
+                    base,
+                    base,
+                    most,
+                    3500 * MIB,
+                    5000,
+                    0,
+                    card_mb * MIB,
+                    card_budget,
+                    512 * MIB,
+                    target,
+                ),
+                base
+            );
+        }
+
+        // Previously raised budget > ELASTIC_BASE steps down at 64 MiB/frame once card >= target.
+        let raised = base + 200 * MIB;
+        assert_eq!(
+            elastic_next_for_card(
+                raised,
+                base,
+                most,
+                3500 * MIB,
+                500,
+                0,
+                target,
+                card_budget,
+                512 * MIB,
+                target,
+            ),
+            raised - ELASTIC_FAST_STEP
+        );
+
+        // Over DXGI budget: raised budget steps down by max(128 MiB, overrun) toward base.max(used),
+        // stopping cleanly at ELASTIC_BASE and never dropping below live usage.
+        assert_eq!(
+            elastic_next_for_card(
+                base + 300 * MIB,
+                base,
+                most,
+                3500 * MIB,
+                500,
+                0,
+                card_budget + 50 * MIB,
+                card_budget,
+                512 * MIB,
+                target,
+            ),
+            base + 300 * MIB - ELASTIC_OVER_BUDGET_STEP
+        );
+        assert_eq!(
+            elastic_next_for_card(
+                base + 300 * MIB,
+                base,
+                most,
+                3500 * MIB,
+                500,
+                0,
+                card_budget + 400 * MIB,
+                card_budget,
+                512 * MIB,
+                target,
+            ),
+            base
+        );
+        assert_eq!(
+            elastic_next_for_card(
+                base + 300 * MIB,
+                base,
+                most,
+                base + 120 * MIB,
+                500,
+                0,
+                card_budget + 400 * MIB,
+                card_budget,
+                512 * MIB,
+                target,
+            ),
+            base + 120 * MIB
+        );
+    }
+
+    #[test]
+    fn elastic_tick_keeps_native_base_under_over_budget_and_reclaims_raised_headroom() {
+        const MIB: u64 = 1 << 20;
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let base = 6236 * MIB;
+        let card_budget = 7168 * MIB;
+        let target = 6560 * MIB;
+        let _arena = TestArena::open(2, base);
+        ELASTIC_MOST.store(8000 * MIB, Relaxed);
+
+        let tick = |frames: u64, card_mb: u64, room_mb: u64, refused: u64, low_ram: bool| {
+            let mut last = None;
+            for _ in 0..frames {
+                let (moved, _) = elastic_tick_for_card(
+                    card_mb * MIB,
+                    card_budget,
+                    room_mb * MIB,
+                    target,
+                    refused,
+                    low_ram,
+                );
+                if moved.is_some() {
+                    last = moved;
+                }
+            }
+            (TEST_BUDGET.load(Relaxed) / MIB, last.map(|v| v / MIB))
+        };
+
+        // Below target with refusals: rises above ELASTIC_BASE by 32 MiB/frame (4 steps -> +128 MiB).
+        TEST_USED.store(base, Relaxed);
+        assert_eq!(tick(4, 5800, 0, 200, false), (6236 + 128, Some(6236 + 128)));
+
+        // Reaching target blocks further growth (even with heap room) and steps back at 64 MiB/frame.
+        TEST_USED.store(5000 * MIB, Relaxed);
+        assert_eq!(tick(1, 6560, 512, 1000, false), (6236 + 64, Some(6236 + 64)));
+        assert_eq!(tick(1, 6560, 512, 1000, false), (6236, Some(6236)));
+
+        // Sustained over-budget and refusal storms NEVER push pool budget below ELASTIC_BASE
+        // and NEVER grow above ELASTIC_BASE.
+        assert_eq!(tick(60, 7500, 512, 5000, false), (6236, None));
+        assert_eq!(tick(60, 7900, 0, 0, false), (6236, None));
+
+        // If raised again while clear, an over-budget spike drops raised headroom directly back to base.
+        TEST_USED.store(base, Relaxed);
+        assert_eq!(tick(6, 5800, 0, 200, false), (6236 + 192, Some(6236 + 192)));
+        TEST_USED.store(5400 * MIB, Relaxed);
+        assert_eq!(tick(1, 7450, 256, 2000, false), (6236, Some(6236)));
+        assert_eq!(tick(30, 7450, 256, 2000, false), (6236, None));
+    }
+
     static TEST_SERIAL: Mutex<()> = Mutex::new(());
     thread_local! {
         pub(super) static LAST_BLOCK_UNMAP: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
     }
     static TEST_TITLE_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static TEST_WRITING: AtomicUsize = AtomicUsize::new(0);
+    static BLOCKING_PROBES: AtomicUsize = AtomicUsize::new(0);
     /// Pending reads by destination and length, each ending on its own.
     static TEST_READS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
     pub(super) static FAIL_DECOMMIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -3210,6 +4091,11 @@ mod tests {
 
     fn test_reads() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
         TEST_READS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn test_writing(at: usize, len: usize, reads: &[(usize, usize)]) -> bool {
+        (at..at + len).contains(&TEST_WRITING.load(Relaxed))
+            || reads.iter().any(|&(a, n)| a < at + len && at < a + n)
     }
 
     /// Ends one read, as the storage queue does whether it succeeded, failed
@@ -3251,12 +4137,15 @@ mod tests {
                     categories: TEST_CATEGORIES[0].as_ptr() as usize,
                 },
                 |at, len| {
-                    (at..at + len).contains(&TEST_WRITING.load(Relaxed))
-                        || test_reads().iter().any(|&(a, n)| a < at + len && at < a + n)
+                    BLOCKING_PROBES.fetch_add(1, Relaxed);
+                    test_writing(at, len, &test_reads())
                 },
                 None,
             );
-            install_reclaim_probe(*IN_FLIGHT.get().unwrap());
+            install_reclaim_probe(|at, len| {
+                let Ok(reads) = TEST_READS.try_lock() else { return true };
+                test_writing(at, len, &reads)
+            });
             let len = pages * PAGE;
             let ptr = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) };
             assert!(!ptr.is_null(), "VirtualAlloc reserve failed");
@@ -4049,8 +4938,12 @@ mod tests {
                 free_map(three.as_mut_ptr());
                 assert!(!alloc_map(four.as_mut_ptr()), "the tail is still being given back");
                 FAIL_DECOMMIT.store(fail, Relaxed);
-                finish_decommits(batch);
+                let blocking = BLOCKING_PROBES.load(Relaxed);
+                assert_eq!(finish_sweep(batch), None);
+                assert_eq!(BLOCKING_PROBES.load(Relaxed), blocking);
                 assert_eq!(COMMITTED.load(Relaxed), committed0 + if fail { 4 } else { 3 } * PAGE as u64);
+                assert_eq!(bounded_sweep(), (Some(0), 1));
+                assert_eq!(COMMITTED.load(Relaxed), committed0);
                 assert!(alloc_map(four.as_mut_ptr()));
                 assert_eq!(map_dest(&four), arena.base);
                 free_map(four.as_mut_ptr());
@@ -4388,6 +5281,52 @@ mod tests {
     }
 
     #[test]
+    fn pressure_rotates_over_inherited_pages_and_retries_before_buddy_reuse() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE};
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let arena = TestArena::open(64, 64 * PAGE as u64);
+        let mut block = single_virtual_map(64 * PAGE as u64);
+        assert!(unsafe { alloc_map(block.as_mut_ptr()) });
+        let busy = (arena.base, 63 * PAGE);
+        let last = (arena.base + 63 * PAGE, PAGE);
+        test_reads().extend([busy, last]);
+        unsafe { free_map(block.as_mut_ptr()) };
+        open(arena.base, 64 * PAGE);
+        assert_eq!(state().as_ref().unwrap().inherited.len(), 64);
+
+        for _ in 0..3 {
+            assert_eq!(bounded_sweep(), (None, 16));
+        }
+        end_read(last);
+        // The last page is done, but storage cannot confirm it this turn.
+        let reads = test_reads();
+        let uncertain = bounded_sweep();
+        drop(reads);
+        assert_eq!(uncertain, (None, 16));
+        assert_eq!(state().as_ref().unwrap().inherited.len(), 64);
+        assert_eq!(query_page_state(last.0), MEM_COMMIT);
+
+        for _ in 0..3 {
+            assert_eq!(bounded_sweep(), (None, 16));
+        }
+        FAIL_DECOMMIT.store(true, Relaxed);
+        assert_eq!(bounded_sweep(), (None, 16));
+        assert!(!FAIL_DECOMMIT.load(Relaxed));
+        assert_eq!(query_page_state(last.0), MEM_COMMIT);
+        assert!(state().as_ref().unwrap().buddy.free.iter().all(BTreeSet::is_empty));
+        assert_eq!(bounded_sweep().0, None);
+        assert_eq!(query_page_state(last.0), MEM_RESERVE);
+        assert!(state().as_ref().unwrap().buddy.free[0].contains(&63));
+
+        end_read(busy);
+        for _ in 0..3 {
+            assert_eq!(bounded_sweep().0, None);
+        }
+        assert_eq!(bounded_sweep().0, Some(0));
+        assert!(state().as_ref().unwrap().buddy.free[6].contains(&0));
+    }
+
+    #[test]
     fn shifted_reopen_after_clear_keeps_only_overlapping_storage_pages() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let arena = TestArena::open(4, 4 * PAGE as u64);
@@ -4607,6 +5546,43 @@ mod tests {
             free_map(req.as_mut_ptr().cast());
             free_map(p1.as_mut_ptr().cast());
         }
+    }
+
+    fn bounded_sweep() -> (Option<u64>, u64) {
+        let blocking = BLOCKING_PROBES.load(Relaxed);
+        let before = FRAME[IN_FLIGHT_ASKS].load(Relaxed);
+        let result = sweep_kept(cached_caps());
+        let probes = FRAME[IN_FLIGHT_ASKS].load(Relaxed) - before;
+        assert_eq!(BLOCKING_PROBES.load(Relaxed) - blocking, 0);
+        assert!(probes <= 16, "{probes} pressure probes");
+        (result, probes)
+    }
+
+    #[test]
+    fn pressure_shares_one_probe_budget_across_inherited_and_resting_pages() {
+        use windows_sys::Win32::System::Memory::MEM_RESERVE;
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let arena = TestArena::open(17, 17 * PAGE as u64);
+        let mut block = single_virtual_map(16 * PAGE as u64);
+        assert!(unsafe { alloc_map(block.as_mut_ptr()) });
+        let busy = (arena.base, 16 * PAGE);
+        test_reads().push(busy);
+        unsafe { free_map(block.as_mut_ptr()) };
+        open(arena.base, 17 * PAGE);
+
+        let mut one = single_virtual_map(PAGE as u64);
+        let before = BLOCKING_PROBES.load(Relaxed);
+        assert!(unsafe { alloc_map(one.as_mut_ptr()) });
+        assert_eq!(BLOCKING_PROBES.load(Relaxed) - before, 16);
+        let last = (map_dest(&one), PAGE);
+        test_reads().push(last);
+        unsafe { free_map(one.as_mut_ptr()) };
+        end_read(last);
+        assert_eq!(bounded_sweep(), (None, 16));
+        assert_eq!(bounded_sweep().0, None);
+        assert_eq!(query_page_state(last.0), MEM_RESERVE);
+        end_read(busy);
+        assert_eq!(bounded_sweep(), (Some(0), 16));
     }
 
     #[test]

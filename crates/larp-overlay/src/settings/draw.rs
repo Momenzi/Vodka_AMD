@@ -1,10 +1,11 @@
+// VODKA Continued, 2026-12-28. Identify the Native renderer without moving overlay controls.
 use super::layout::*;
 use super::{Control, Row, Setting, SettingsView, Target, SIZE};
 use crate::text::{baseline, fit, measure, Face, TextStyle};
 use crate::widgets::{self, ButtonLook, Stepper};
 use crate::{CORNER, Canvas, Picture, Point, Rect, Rgb, Theme, Vram};
 
-pub(super) fn panel(view: &SettingsView, theme: &Theme, scale: f32, opacity: u32) -> Picture {
+pub(super) fn panel(view: &SettingsView, theme: &Theme, scale: f32, opacity: u32, native: bool) -> Picture {
     let mut canvas = Canvas::panel(SIZE, scale, theme.bg, opacity);
     header(&mut canvas, theme, view);
     lead(&mut canvas, theme, view);
@@ -15,7 +16,7 @@ pub(super) fn panel(view: &SettingsView, theme: &Theme, scale: f32, opacity: u32
     if view.info != Default::default() {
         info(&mut canvas, theme, view);
     }
-    footer(&mut canvas, theme, view);
+    footer(&mut canvas, theme, view, native);
     canvas.outline(PANEL, CORNER, 1.0, theme.line);
     canvas.finish(CORNER)
 }
@@ -49,7 +50,7 @@ fn header(c: &mut Canvas, t: &Theme, view: &SettingsView) {
             }
             t.day
         };
-        centred(c, rect.inset(5.0), &view.tabs[i], TAB, colour);
+        centred(c, rect.inset(5.0), &view.tabs[i], tab_style(view), colour);
     }
     let hover = view.hover == Some(Target::Close);
     c.rounded(CLOSE, CLOSE.height / 2.0, if hover { on_sky.hover } else { t.night });
@@ -271,13 +272,16 @@ fn info(c: &mut Canvas, t: &Theme, view: &SettingsView) {
     }
 }
 
-fn footer(c: &mut Canvas, t: &Theme, view: &SettingsView) {
+fn footer(c: &mut Canvas, t: &Theme, view: &SettingsView, native: bool) {
     c.surface(FOOT, 0.0, t.panel);
     c.fill(rule(FOOT.x, FOOT.y, FOOT.right()), t.line);
     let style = TextStyle::new(Face::SemiBold, 14.0);
     let y = FOOT.center().y;
     let version = fit(&format!("Vodka Continued {}", view.version), style, 240.0);
     let left = EDGE + text(c, EDGE, y, &version, style, t.muted) + 22.0;
+    if native {
+        text(c, EDGE, y + 15.0, "Native", TextStyle::new(Face::SemiBold, 12.0), t.muted);
+    }
     let mut x = FOOT.right() - EDGE;
     for hint in view.hints.iter().rev() {
         let start = x - widgets::key_hint_width(hint);

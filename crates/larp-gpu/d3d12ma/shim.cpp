@@ -44,15 +44,15 @@
 
 // For the tests (`texheap`): the next this many growths of the heaps' counts throw as an
 // allocation that fails would. Zero otherwise. (LarpCity PR #5691.)
-static std::atomic<int> fail_growths{0};
+static thread_local int fail_growths = 0;
 
 extern "C" void larp_d3d12ma_fail_growths(int count) { fail_growths = count; }
 
 // Before each growth of the heaps' counts: throws where the tests asked it to.
 static void growth() {
-    int left = fail_growths.load();
-    while (left > 0) {
-        if (fail_growths.compare_exchange_weak(left, left - 1)) throw std::bad_alloc();
+    if (fail_growths > 0) {
+        --fail_growths;
+        throw std::bad_alloc();
     }
 }
 
@@ -74,6 +74,9 @@ static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f
 namespace D3D12MA {
 // D3D12MemAlloc.cpp: the TLSF worst-case search narrowed to the lists that can hold the allocation.
 extern std::atomic<bool> g_LarpTlsfNarrowSearch;
+extern std::atomic<bool> g_LarpDropEmptyBlocks;
+void LarpSetDropEmptyBlocks(Pool* pool, bool drop);
+UINT64 LarpTrimEmptyPool(Pool* pool);
 }
 
 // `larp_d3d12ma_create`'s flags.
@@ -120,13 +123,13 @@ struct Heaps {
     std::unordered_map<InfoKey, D3D12_RESOURCE_ALLOCATION_INFO, InfoKeyHash> infos;
     D3D12MA::Allocator* allocator;
     // Size-segregated pools to bound external fragmentation:
-    // [0] medium non-RT (<= 1 MiB, 64 KiB aligned)       -> block / 2 (16 MiB on 8 GB, 32 MiB on 12+ GB)
-    // [1] RT / DS targets (<= block)                      -> block     (32 MiB on 8 GB, 64 MiB on 12+ GB)
-    // [2] tiny 4 KiB-aligned non-RT (<= 128 KiB)          -> block / 4 (8 MiB on 8 GB, 16 MiB on 12+ GB)
-    // [3] large non-RT (1 MiB < size <= 4 MiB)            -> block / 2 (16 MiB on 8 GB, 32 MiB on 12+ GB)
-    // [4] xlarge non-RT (> 4 MiB)                       -> block     (32 MiB on 8 GB, 64 MiB on 12+ GB)
-    // In compact mode the xlarge pool still covers a full 4K BC7 mip chain (~21 MiB).
-    // With larger blocks, non-RT textures above 16 MiB use dedicated heaps.
+    // [0] medium non-RT (<= 1 MiB, 64 KiB aligned)       -> block / 2 (8 MiB tight, 16 MiB compact, 32+ MiB larger)
+    // [1] RT / DS targets (<= block)                     -> block     (16 MiB tight, 32 MiB compact, 64+ MiB larger)
+    // [2] tiny 4 KiB-aligned non-RT (<= 128 KiB)         -> block / 4 (4 MiB tight, 8 MiB compact, 16+ MiB larger)
+    // [3] large non-RT (1 MiB < size <= 4 MiB)           -> block / 2 (8 MiB tight, 16 MiB compact, 32+ MiB larger)
+    // [4] xlarge non-RT (> 4 MiB)                        -> block     (16 MiB tight, 32 MiB compact, 64+ MiB larger)
+    // In 32 MiB compact mode the xlarge pool still covers a full 4K BC7 mip chain (~21 MiB).
+    // In 16 MiB tight mode and above 32 MiB blocks, non-RT textures above 16 MiB use dedicated heaps.
     D3D12MA::Pool* pools[5];
     UINT64 block;
     // Each pool's heap size, by pool.
@@ -171,12 +174,33 @@ static_assert(pool_for(false, false, LARGE_MOST) == 3);
 static_assert(pool_for(false, false, LARGE_MOST + 1) == 4);
 
 // A pool's heap size for pools of `block` bytes.
-static UINT64 block_for_pool(UINT64 block, int pool) {
+static constexpr UINT64 block_for_pool(UINT64 block, int pool) {
     const UINT64 tiny_block = block >= (16ULL << 20) ? (block / 4) : block;
     const UINT64 med_block  = block >= (16ULL << 20) ? (block / 2) : block;
     const UINT64 sizes[5] = { med_block, block, tiny_block, med_block, block };
     return sizes[pool];
 }
+
+static constexpr UINT64 committed_over_for(bool target, UINT64 block) {
+    const UINT64 compact_block = 32ULL << 20;
+    return target || block <= compact_block ? block : XLARGE_MOST;
+}
+
+static_assert(block_for_pool(16ULL << 20, 0) == (8ULL << 20));
+static_assert(block_for_pool(16ULL << 20, 1) == (16ULL << 20));
+static_assert(block_for_pool(16ULL << 20, 2) == (4ULL << 20));
+static_assert(block_for_pool(16ULL << 20, 3) == (8ULL << 20));
+static_assert(block_for_pool(16ULL << 20, 4) == (16ULL << 20));
+static_assert(MEDIUM_MOST <= block_for_pool(16ULL << 20, 0));
+static_assert(LARGE_MOST <= block_for_pool(16ULL << 20, 3));
+static_assert(XLARGE_MOST <= block_for_pool(16ULL << 20, 4));
+static_assert(committed_over_for(false, 16ULL << 20) == XLARGE_MOST);
+static_assert(committed_over_for(true, 16ULL << 20) == (16ULL << 20));
+static_assert(committed_over_for(false, 32ULL << 20) == (32ULL << 20));
+static_assert(committed_over_for(false, 64ULL << 20) == XLARGE_MOST);
+static_assert(committed_over_for(true, 64ULL << 20) == (64ULL << 20));
+static_assert(committed_over_for(false, 128ULL << 20) == XLARGE_MOST);
+static_assert(committed_over_for(true, 128ULL << 20) == (128ULL << 20));
 
 // A texture's piece, as its private data: the allocator's allocation, and for a piece of a pool's
 // heap its count in `Heaps::taken`, given back with the piece. (LarpCity PR #5691.)
@@ -377,6 +401,29 @@ static HRESULT made_at(Heaps* heaps, ID3D12Device* device, Piece* piece, const D
     return hr;
 }
 
+static void set_drop_empty_pools(Heaps* heaps, bool drop) noexcept {
+    if (heaps && heaps->pools[0]) {
+        D3D12MA::LarpSetDropEmptyBlocks(heaps->pools[0], drop);
+    }
+}
+
+static UINT64 trim_empty_pools(Heaps* heaps) noexcept {
+    if (!heaps) return 0;
+    UINT64 freed = 0;
+    for (D3D12MA::Pool* pool : heaps->pools) {
+        if (pool) freed += D3D12MA::LarpTrimEmptyPool(pool);
+    }
+    return freed;
+}
+
+extern "C" void larp_d3d12ma_set_drop_empty(Heaps* heaps, BOOL drop) noexcept {
+    set_drop_empty_pools(heaps, drop != FALSE);
+}
+
+extern "C" UINT64 larp_d3d12ma_trim_empty(Heaps* heaps) noexcept {
+    return trim_empty_pools(heaps);
+}
+
 // A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
 // answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; `how` as
 // `larp_d3d12ma_texture`'s, without the 4.
@@ -388,10 +435,13 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     const bool target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
     D3D12MA::Allocation* allocation = nullptr;
     HRESULT hr;
-    const UINT64 compact_block = 32ULL << 20;
-    const UINT64 committed_over = target || heaps->block <= compact_block ? heaps->block : XLARGE_MOST;
+    const UINT64 committed_over = committed_over_for(target, heaps->block);
     int pool = -1;
+    if (!grow) {
+        set_drop_empty_pools(heaps, true);
+    }
     if (info->SizeInBytes > committed_over || desc->SampleDesc.Count > 1) {
+        if (!grow) trim_empty_pools(heaps);
         D3D12MA::ALLOCATION_DESC own = {};
         own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
         own.ExtraHeapFlags = holds(target);
@@ -405,6 +455,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY |
                    (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
         hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
+        if (!grow) trim_empty_pools(heaps);
         if (FAILED(hr) && !grow) {
             in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
             hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
@@ -676,7 +727,7 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes, 
 
 // Releases up to `max_blocks` completely empty blocks across all custom pools back to D3D12.
 // Only blocks with zero live allocations (`IsEmpty()`) are released; in-use blocks are untouched.
-extern "C" void larp_d3d12ma_trim_empty(Heaps* heaps, UINT64 max_blocks, UINT64* freed_blocks, UINT64* freed_bytes) {
+extern "C" void larp_d3d12ma_trim_empty_bounded(Heaps* heaps, UINT64 max_blocks, UINT64* freed_blocks, UINT64* freed_bytes) {
     *freed_blocks = 0;
     *freed_bytes = 0;
     if (!heaps || max_blocks == 0) return;

@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-28. Share skuzadev's DualSense Bluetooth audio between runtimes.
 //! The haptics and the controller speaker over Bluetooth.
 //!
 //! Over USB both are a sound card; over Bluetooth the DualSense has none, and
@@ -250,7 +251,7 @@ mod stream {
     use std::time::{Duration, Instant};
 
     use super::super::super::{playstation, speaker};
-    use super::super::{Band, GAIN, LOG, STOPPING, lock, rumble, set_playing, usb};
+    use super::super::{Band, GAIN, LOG, STOPPING, lock, rumble, usb};
     use super::{
         Adapter, BLOCK, BLOCK_BYTES, LEVELS, Level, OPUS_BYTES, PAIR_SIZE, PERIOD, SPARE, Voice, haptics_report, pack, pair_report, starts, strength,
         surplus, usb_id,
@@ -317,7 +318,7 @@ mod stream {
 
     /// Plays on the pad `id` until it goes, or USB takes over: `Ok`. `Err`
     /// when its link does not carry the stream.
-    pub(in super::super) fn play(id: u64) -> Result<(), String> {
+    pub(in super::super) fn play(id: u64, started: impl FnOnce()) -> Result<(), String> {
         let Some(out) = playstation::media_out(id) else {
             return Ok(());
         };
@@ -344,7 +345,7 @@ mod stream {
             None => 0,
         };
         let _priority = Highest::set();
-        set_playing(true);
+        started();
         stream(id, level, asked_depth, || playstation::media_pad() == Some(id), |report| out.write(report))
     }
 
@@ -383,7 +384,7 @@ mod stream {
             if STOPPING.load(Ordering::Acquire) || last && felt == 0 {
                 return Ok(());
             }
-            speaker::route((!last && voice_depth.is_some()).then_some(id));
+            super::super::bluetooth_route((!last && voice_depth.is_some()).then_some(id));
             match next {
                 Some(at) => {
                     let now = Instant::now();
@@ -435,7 +436,8 @@ mod stream {
                     felt_since = None;
                     flowing = true;
                     band.reset();
-                } else if rumble::on() {
+                }
+                if felt == 0 && rumble::on() {
                     // The motors alone: haptics that come meanwhile gather
                     // first, as they do from silence.
                     felt = HAPTICS_TAIL;
@@ -745,6 +747,47 @@ mod tests {
         assert_eq!(to_i8(-2.0) as i8, -127);
         assert_eq!(to_i8(0.006) as i8, 1);
         assert_eq!(to_i8(-0.003) as i8, 0);
+    }
+
+    // A motor-only request must start the stream even if the title has
+    // never mixed a haptics sample. Use an isolated process for the mixer.
+    #[cfg(windows)]
+    #[test]
+    fn motors_start_from_empty_and_silent_queues() {
+        use super::super::{GAIN, Ring, lock, rumble};
+        use std::cell::Cell;
+        use std::sync::atomic::Ordering;
+        const CHILD: &str = "LARP_TEST_BT_MOTORS";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && text.contains("1 passed;"), "{text}{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        GAIN.store(1f32.to_bits(), Ordering::Relaxed);
+        for silent in [false, true] {
+            let mut ring = Ring::new(4096);
+            if silent {
+                ring.push(&[0.0; BLOCK], &[0.0; BLOCK]);
+            }
+            *lock() = Some(ring);
+            rumble::ask((u16::MAX, u16::MAX));
+            let turns = Cell::new(0);
+            let mut played = false;
+            stream::stream(0, 0, None, || {
+                turns.set(turns.get() + 1);
+                turns.get() <= 3
+            }, |r| {
+                assert!(crc_holds(r));
+                assert_eq!(r[0], 0x32);
+                played |= r[13..13 + BLOCK_BYTES].iter().any(|b| *b != 0);
+                true
+            }).unwrap();
+            rumble::ask((0, 0));
+            assert!(played, "silent queue: {silent}");
+        }
     }
 
     /// The sending loop against a pad that only writes down what it is sent:

@@ -178,7 +178,7 @@ impl History {
         let mut words = [0u32; 24];
         words[0] = w;
         words[1] = h;
-        words[2] = u32::from(guides.check.hit.is_some()) | (u32::from(guides.check.water_hit.is_some()) << 1)
+        words[2] = u32::from(guides.check.hit.is_some() || crate::full_pt::mirrored().is_some()) | (u32::from(guides.check.water_hit.is_some()) << 1)
             | (u32::from(water.is_some()) << 2);
         words[3] = water.map_or(0, |w| w.turn);
         if let (Some(now), Some(before), Some(proj)) = (current, old, input.projection)

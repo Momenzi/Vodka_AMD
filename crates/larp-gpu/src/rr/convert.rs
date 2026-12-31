@@ -48,12 +48,28 @@ impl Kinds {
 
     fn defines(&self) -> String {
         format!(
-            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n",
+            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n{}",
             u32::from(self.oct24),
             self.rough_channel,
             u32::from(self.gloss),
             self.specular,
-            UNWRITTEN
+            UNWRITTEN,
+            if crate::full_pt::enabled() {
+                format!(
+                    "#define PATHS 1\n#define STUFF_AT {}u\n#define GLOW_AT {}u\n#define FACE_AT {}u\n#define RAISE_FACE FACE_AT\n#define RAISE_LIGHT {}u\n#define RAISE_SUN {}u\n#define RAISE_FROM {}u\n#define RAISE paths\n#define SEA_AT {}u\n#define SEA_PIXELS {}u\nRWByteAddressBuffer paths : register(u{UAVS});\n{}",
+                    crate::full_pt::STUFF,
+                    crate::full_pt::GLOW,
+                    crate::full_pt::FACE,
+                    crate::full_pt::LIT,
+                    crate::full_pt::SUNNY,
+                    crate::full_pt::RISE,
+                    crate::full_pt::SEA,
+                    crate::full_pt::PIXELS,
+                    include_str!("../full_pt/raise.hlsli")
+                )
+            } else {
+                String::new()
+            }
         )
     }
 }
@@ -129,7 +145,7 @@ float spark(int2 id) {
     return saturate((here - 4.0) / 12.0) * 0.85 * contrast;
 }
 
-// For keep_water alone.
+// For keep_water; elsewhere the first is how quickly the denoiser follows the light.
 RWTexture2D<float> water_depth_out : register(u6);
 RWTexture2D<unorm float4> water_out : register(u7);
 
@@ -195,6 +211,28 @@ float distance_guide(Texture2D<float> rays, uint2 pixel) {
     return d < 0.0 ? 65504.0 : min(d, 65504.0);
 }
 
+#if PATHS
+// How much of the light all around cloth gives back as sheen (a fit of Charlie's
+// lobe: the finer its fibres, the more it is along the edges).
+float sheen_of(float nov, float rough) {
+    float r = max(rough, 0.07), q = r * r;
+    float a = r < 0.25 ? -339.2 * q + 161.4 * r - 25.9 : -8.48 * q + 14.3 * r - 9.95;
+    float b = r < 0.25 ? 44.0 * q - 23.7 * r + 3.26 : 1.97 * q - 3.27 * r + 0.72;
+    return saturate((exp(a * saturate(nov) + b) + (r < 0.25 ? 0.0 : 0.1 * (r - 0.25))) / 3.14159265);
+}
+// As much of the relief as is asked for: the last eight flags.
+float relief(uint2 pixel) {
+    float part = (float)(flags >> 24) / 255.0;
+    return part > 0.0 ? pow(raised(int2(pixel), int2(width, height)), part) : 1.0;
+}
+// How far away the path tracer's mirrored rays ended, on this very pixel.
+void path_hit(uint2 pixel) {
+    if ((flags & 512u) == 0u || paths.Load(16) != width || paths.Load(20) != height) return;
+    float away = f16tof32(paths.Load(GLOW_AT + (pixel.y * width + pixel.x) * 8u + 4u) >> 16);
+    hit_out[pixel] = away > 5000.0 ? 65504.0 : max(away, 1e-3); // the sky as motion.hlsl knows it
+}
+#endif
+
 void scene(uint3 id) {
     if ((flags & 2u) != 0u) {
         float bias = 0.0;
@@ -238,12 +276,16 @@ void scene(uint3 id) {
                     }
                 }
             }
+#if PATHS
+            // Its light is as noisy where it is bright: never past the denoiser.
+            if ((flags & 512u) != 0u) bias = 0.0;
+#endif
         }
         if ((flags & 8u) != 0u) {
             bias = max(bias, saturate(transparency_in[id.xy]));
         }
         reactive_out[id.xy] = bias;
-        if ((flags & 256u) != 0u) {
+        if ((flags & 2304u) != 0u) {
             color_out[id.xy] = float4(clean(color_in[id.xy].rgb), 1.0);
         }
     }
@@ -255,6 +297,9 @@ void scene(uint3 id) {
         // Preserve the title's sparse ray repair and use a finite FP16 miss for sky.
         hit_out[id.xy] = unwritten ? 65504.0 : min(distance_guide(hit_in, id.xy), 65504.0);
     }
+#if PATHS
+    path_hit(id.xy);
+#endif
     if (unwritten) {
         albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
@@ -284,6 +329,41 @@ void scene(uint3 id) {
 #if SPECULAR != 0
     specular = EnvBRDFApprox2(specular, roughness * roughness, n_dot_v);
 #endif
+#if PATHS && SPECULAR != 0
+    // Car paint and wet things: what mirrors is the varnish or the water on
+    // them, smoother than the surface the title's normals are of.
+    if ((flags & 512u) != 0u && paths.Load(16) == width && paths.Load(20) == height) {
+        uint2 over = paths.Load2(FACE_AT + (id.y * width + id.x) * 16u + 8u);
+        uint stuff = paths.Load(STUFF_AT + (id.y * width + id.x) * 4u);
+        bool velvet = (stuff & 0x400000u) != 0u && ((stuff >> 23) & 7u) == (paths.Load(0) & 7u);
+        if ((over.y >> 31) != 0u && velvet) {
+            // Velvet has no varnish: taken for one, its fibres were smoothed away.
+            float fuzz = (float)((over.y >> 24) & 127u) / 127.0;
+            float3 tint = ((stuff >> 16) & 63u) == 32u ? float3(stuff & 31u, (stuff >> 5) & 63u, (stuff >> 11) & 31u) / float3(31.0, 63.0, 31.0) : float3(0.1, 0.1, 0.1);
+            float3 sheen = tint * sheen_of(n_dot_v, fuzz);
+            specular = specular * (1.0 - max(sheen.r, max(sheen.g, sheen.b))) + sheen * relief(id.xy);
+            roughness = max(roughness, fuzz);
+        } else if ((over.y >> 31) != 0u) {
+            float3 top = normalize(oct24(float3((over.x >> 8) & 255u, (over.x >> 16) & 255u, over.x >> 24) / 255.0));
+            float smoother = (float)((over.y >> 24) & 127u) / 127.0;
+            float3 sheen = EnvBRDFApprox2(float3(0.04, 0.04, 0.04), smoother * smoother, n_dot_v);
+            specular = specular * (1.0 - sheen) + sheen;
+            if (smoother < roughness) {
+                n = top;
+                roughness = smoother;
+            }
+        }
+    }
+#endif
+#if PATHS
+    // As rough as the path tracer's own mirrors are there (path.hlsl, mirrorSpread).
+    if ((flags & 512u) != 0u && paths.Load(16) == width && paths.Load(20) == height) {
+        float sharp = (float)(paths.Load(112) >> 26) * 0.02;
+        roughness = sqrt(roughness * roughness * lerp(1.0, lerp(roughness, 1.0, smoothstep(0.12, 0.3, roughness)), sharp));
+        // What is known of the relief is none of the noise.
+        albedo *= relief(id.xy);
+    }
+#endif
     albedo_out[id.xy] = float4(albedo, 1.0);
     specular_out[id.xy] = float4(specular, 1.0);
     normals_out[id.xy] = float4(n, roughness);
@@ -293,7 +373,7 @@ void scene(uint3 id) {
 // Reconstruction then takes what it reflects for a reflection and cleans it. Water has no colour
 // of its own here: all of its light is reflected or comes from below. The larger depth is the
 // nearer. Flags 6 and 7 are the turn this frame's water was kept in: another turn's is left.
-void water(uint2 pixel) {
+bool water(uint2 pixel) {
     float4 texel = water_in[pixel];
     uint bits = (uint)round(saturate(texel.a) * 255.0);
     uint gloss = bits & 63u;
@@ -301,28 +381,84 @@ void water(uint2 pixel) {
     float behind = depth_in[pixel];
     bool there = bits >> 6 == (flags >> 6 & 3u) && any(texel.rgb) && gloss != 0u && depth > 0.0 && depth <= 1.0;
     if (!there || !(behind >= 0.0 && depth >= behind * 0.999)) {
-        return;
+        return false;
     }
     float3 n = normalize(oct24(texel.rgb));
     float roughness = (float)gloss / 63.0;
     float n_dot_v = camera != 0 ? saturate(dot(n, -view_ray(pixel))) : nov;
-    albedo_out[pixel] = float4(0.0, 0.0, 0.0, 1.0);
+    // Foam is rough and white: told that it had no colour either, Ray Reconstruction took its
+    // light for a reflection, which moves otherwise than the foam does.
+    float foam = smoothstep(0.15, 0.35, roughness);
+    albedo_out[pixel] = float4(foam * float3(0.6, 0.6, 0.6), 1.0);
     specular_out[pixel] = float4(EnvBRDFApprox2(float3(0.02, 0.02, 0.02), roughness * roughness, n_dot_v), 1.0);
     normals_out[pixel] = float4(n, roughness);
     if ((flags & 1u) != 0u) {
-        hit_out[pixel] = (flags & 32u) != 0u ? distance_guide(water_hit_in, pixel) : 0.0;
+        hit_out[pixel] = (flags & 32u) != 0u && foam < 0.5 ? distance_guide(water_hit_in, pixel) : 0.0;
     }
+    return true;
 }
+
+#if PATHS
+// The sun's shadows in the water, which the title has none of (glass.hlsl, `drowned`): they take
+// from the light that comes out of it, not from what it mirrors. What it did, for `look`.
+uint drown(uint2 pixel) {
+    if (any(paths.Load2(SEA_AT + 16u) != uint2(width, height))) return 1u;
+    if (paths.Load(SEA_AT + 184u) != paths.Load(0)) return 2u;
+    uint side = paths.Load(SEA_AT) & 1u, index = pixel.y * width + pixel.x;
+    uint2 mine = paths.Load2(SEA_AT + 256u + (side * SEA_PIXELS + index) * 8u);
+    if (mine.y >> 26 == 0u) return 3u;
+    // Something solid may stand before it.
+    float front = asfloat(paths.Load(FACE_AT + index * 16u));
+    if (front > 0.0 && f16tof32(mine.y) > front * 1.002 + 0.02) return 4u;
+    float sum = 0.0, many = 0.0, root = 0.0, rays = 0.0;
+    for (int y = -2; y <= 2; ++y) {
+        for (int x = -2; x <= 2; ++x) {
+            int2 q = int2(pixel) + int2(x, y);
+            if (any(q < 0) || q.x >= int(width) || q.y >= int(height)) continue;
+            // (pane.hlsl, `waterPut`, put them there; its mirror's share is never 0)
+            uint raw = paths.Load(SEA_AT + 256u + ((side ^ 1u) * SEA_PIXELS + uint(q.y) * width + uint(q.x)) * 8u);
+            if (raw >> 25 == 0u) continue;
+            float w = 1.0 / (1.0 + 0.3 * (float)(x * x + y * y));
+            root += w * (float)(raw >> 25) / 127.0;
+            rays += w;
+            if ((raw & 0x1000000u) == 0u) continue;
+            sum += w * (float)((raw >> 16) & 255u) / 255.0;
+            many += w;
+        }
+    }
+    if (!(many > 0.0)) return 5u;
+    float left = sum / many;
+    if (left > 0.995) return 6u;
+    float share = root / rays;
+    float3 all_of = clean(color_in[pixel].rgb);
+    float3 mirrored = min(float3(mine.x & 511u, (mine.x >> 9) & 511u, (mine.x >> 18) & 511u) * (exp2((float)(mine.x >> 27) - 24.0) * share * share), all_of);
+    color_out[pixel] = float4(mirrored + (all_of - mirrored) * left, 1.0);
+    return 7u;
+}
+
+// To find a fault: the colour says what `drown` did, a dark one that the guides have no water here.
+void look(uint2 pixel, uint did, bool known) {
+    float3 tint = float3(did & 1u, (did >> 1) & 1u, did >> 2) * (known ? 1.0 : 0.3);
+    color_out[pixel] = float4(clean(color_in[pixel].rgb) * 0.15 + tint * 2.0, 1.0);
+}
+#endif
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) {
         return;
     }
-    scene(id);
-    if ((flags & 16u) != 0u) {
-        water(id.xy);
+    if ((flags & 1024u) != 0u) {
+        water_depth_out[id.xy] = (float)(flags >> 16 & 255u) / 255.0;
     }
+    scene(id);
+    bool known = (flags & 16u) != 0u && water(id.xy);
+#if PATHS
+    if ((flags & 2048u) != 0u) {
+        uint did = drown(id.xy);
+        if ((flags & 4096u) != 0u && (did != 3u || known)) look(id.xy, did, known);
+    }
+#endif
 }
 
 [numthreads(8, 8, 1)]
@@ -361,7 +497,7 @@ fn ranges() -> [D3D12_DESCRIPTOR_RANGE; 2] {
 }
 
 /// Root parameter 0: the constants; 1: the table over `ranges`.
-fn params(ranges: &[D3D12_DESCRIPTOR_RANGE; 2]) -> [D3D12_ROOT_PARAMETER; 2] {
+fn params(ranges: &[D3D12_DESCRIPTOR_RANGE; 2]) -> [D3D12_ROOT_PARAMETER; 3] {
     [
         crate::host::root_param_constants(0, ROOT_WORDS),
         D3D12_ROOT_PARAMETER {
@@ -374,12 +510,20 @@ fn params(ranges: &[D3D12_DESCRIPTOR_RANGE; 2]) -> [D3D12_ROOT_PARAMETER; 2] {
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         },
+        // The path tracer's own buffer; bound only while it runs.
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: UAVS, RegisterSpace: 0 } },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
     ]
 }
 
 fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
     let ranges = ranges();
-    crate::host::root_signature_from_params(device, &params(&ranges))
+    let params = params(&ranges);
+    let count = if crate::full_pt::enabled() { 3 } else { 2 };
+    crate::host::root_signature_from_params(device, &params[..count])
 }
 
 pub(super) struct Made {
@@ -660,6 +804,8 @@ pub(super) struct Outputs<T = ID3D12Resource> {
     pub hit: Option<T>,
     pub reactive: Option<T>,
     pub color: Option<T>,
+    /// How quickly the denoiser follows the light, of the path tracer's alone.
+    pub quick: Option<T>,
 }
 
 /// This frame's targets from `held`, made with `make` where the size
@@ -692,6 +838,7 @@ fn fill<T: Clone, E>(
         hit: t.hit.clone().filter(|_| want[0]),
         reactive: t.reactive.clone().filter(|_| want[1]),
         color: None,
+        quick: None,
     })
 }
 
@@ -735,6 +882,28 @@ fn color_target(device: &ID3D12Device, size: [u32; 2], color: &ID3D12Resource) -
     held.as_ref().map(|(texture, ..)| texture.clone())
 }
 
+static QUICK: Mutex<Option<(ID3D12Resource, [u32; 2])>> = Mutex::new(None);
+
+/// The texture that tells the denoiser how quickly to follow the light; none while it cannot be
+/// made (said once), and it then follows as it does by itself.
+fn quick_target(device: &ID3D12Device, size: [u32; 2]) -> Option<ID3D12Resource> {
+    let mut held = QUICK.lock().unwrap_or_else(|e| e.into_inner());
+    if held.as_ref().is_none_or(|(_, of)| *of != size) {
+        *held = None;
+        let made = crate::rrraw::made_once("responsiveness", size, HIT_FORMAT, || {
+            create_texture(device, size, HIT_FORMAT).map_err(|error| {
+                tracing::warn!(%error, ?size, "Path tracing: the denoiser's responsiveness texture could not be made");
+                "creating the responsiveness texture failed"
+            })
+        });
+        if let Ok(texture) = made {
+            tracing::info!(?size, "Path tracing: the denoiser's responsiveness texture made");
+            *held = Some((texture, size));
+        }
+    }
+    held.as_ref().map(|(texture, _)| texture.clone())
+}
+
 pub(super) fn release_color() {
     let color = COLOR.lock().unwrap_or_else(|e| e.into_inner()).take();
     drop(color);
@@ -743,6 +912,8 @@ pub(super) fn release_color() {
 pub(super) fn release_targets() {
     let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).0.take();
     drop(targets);
+    let quick = QUICK.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(quick);
     release_color();
     // Lists that still name the ring's heap keep it.
     let ring = RING.lock().unwrap_or_else(|e| e.into_inner()).0.take();
@@ -941,6 +1112,18 @@ pub(super) fn run(
     words: &[u32],
     writes: &[&ID3D12Resource],
 ) {
+    run_with(list, (root, pso), table, words, writes, None);
+}
+
+/// [`run`], with the path tracer's buffer where the pass reads it.
+fn run_with(
+    list: &HostList,
+    (root, pso): (&ID3D12RootSignature, &ID3D12PipelineState),
+    table: &Table,
+    words: &[u32],
+    writes: &[&ID3D12Resource],
+    world: Option<&ID3D12Resource>,
+) {
     for texture in writes {
         list.keep(*texture);
     }
@@ -958,6 +1141,9 @@ pub(super) fn run(
         list.list.SetPipelineState(pso);
         list.list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         list.list.SetComputeRootDescriptorTable(1, table.gpu);
+        if let Some(world) = world {
+            list.list.SetComputeRootUnorderedAccessView(2, world.GetGPUVirtualAddress());
+        }
         list.list.Dispatch(words[0].div_ceil(GROUP), words[1].div_ceil(GROUP), 1);
     }
     record_textures(&list.list, &to_srv);
@@ -1002,9 +1188,13 @@ pub(super) fn record(
         return Err("host device unavailable".to_owned());
     };
     let made = made(&host.device, kinds)?;
-    let hit = hits.scene.is_some() || hits.water.is_some();
+    let paths = crate::full_pt::mirrored();
+    let hit = hits.scene.is_some() || hits.water.is_some() || paths.is_some();
     let mut outputs = targets(&host.device, render, [hit, color.is_some()])?;
-    outputs.color = color.filter(|_| raw).and_then(|color| color_target(&host.device, render, color));
+    let drown = paths.is_some() && crate::full_pt::drowns();
+    outputs.color = color.filter(|_| raw || drown).and_then(|color| color_target(&host.device, render, color));
+    let quick = paths.and(crate::full_pt::quick());
+    outputs.quick = quick.and_then(|_| quick_target(&host.device, render));
     let present = [
         Some(&outputs.albedo),
         Some(&outputs.specular),
@@ -1016,6 +1206,9 @@ pub(super) fn record(
     let table = Table::new(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
     let masks = crate::dlss::take_rr_masks();
     make_views(&table, inputs, hits, color, &masks, water, &present);
+    if let Some(mask) = &outputs.quick {
+        table.uav(6, Some(mask), HIT_FORMAT);
+    }
     for (texture, _) in masks.iter().flatten() {
         list.keep(texture);
     }
@@ -1028,10 +1221,20 @@ pub(super) fn record(
         reactive: color.is_some(),
         masks: masks.each_ref().map(Option::is_some),
         water: water.map(|w| w.turn),
-        color: outputs.color.is_some(),
+        color: raw && outputs.color.is_some(),
     };
-    let writes: SmallVec<[&ID3D12Resource; 6]> = present.into_iter().flatten().collect();
-    run(list, (&made.root, &made.pso), &table, &constants(render, view, has), &writes);
+    let writes: SmallVec<[&ID3D12Resource; 8]> = present.into_iter().chain([outputs.quick.as_ref()]).flatten().collect();
+    let mut words = constants(render, view, has);
+    words[15] |= u32::from(paths.is_some()) << 9;
+    if paths.is_some() {
+        words[15] |= ((crate::full_pt::relief() * 255.0).round() as u32).min(255) << 24;
+    }
+    words[15] |= u32::from(drown && outputs.color.is_some()) << 11 | u32::from(drown && crate::full_pt::looks()) << 12;
+    if let (Some(quick), Some(_)) = (quick, &outputs.quick) {
+        words[15] |= 1 << 10 | ((quick * 255.0) as u32).min(255) << 16;
+    }
+    let world = paths.or_else(crate::full_pt::buffer);
+    run_with(list, (&made.root, &made.pso), &table, &words, &writes, world);
     drop(writes);
     Ok(outputs)
 }
@@ -1138,7 +1341,7 @@ mod tests {
     fn optional_guides_are_written_only_when_their_input_is_there() {
         // A frame without the input binds a null view for the optional target:
         // the shader writes it only under its flag.
-        for (flag, write) in [("if ((flags & 1u) != 0u) {", "hit_out[id.xy] ="), ("if ((flags & 2u) != 0u) {", "reactive_out[id.xy] ="), ("reactive_out[id.xy] = bias;\n        if ((flags & 256u) != 0u) {", "color_out[id.xy] =")] {
+        for (flag, write) in [("if ((flags & 1u) != 0u) {", "hit_out[id.xy] ="), ("if ((flags & 2u) != 0u) {", "reactive_out[id.xy] ="), ("reactive_out[id.xy] = bias;\n        if ((flags & 2304u) != 0u) {", "color_out[id.xy] =")] {
             assert_eq!(SOURCE.matches(write).count(), 1, "`{write}` once in the shader");
             assert!(block_after(flag).contains(write), "`{write}` sits under `{flag}`");
         }
@@ -1245,6 +1448,39 @@ mod tests {
         }
     }
 
+    /// With the path tracer's light the denoiser is told how quickly to follow it; without, nothing.
+    #[test]
+    #[ignore = "requires D3D12 and VODKA_PT_FULL=1, in a process of its own"]
+    fn the_denoiser_is_told_how_quickly_to_follow_the_light() {
+        assert!(crate::full_pt::enabled(), "VODKA_PT_FULL=1");
+        let host = crate::host::host().expect("D3D12 host");
+        let device = &host.device;
+        let list = host.new_list().unwrap();
+        let size = [ROW as u32, 1];
+        let surface = create_texture(device, size, DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
+        upload(&list, device, &surface, &[90; 4 * ROW]);
+        let kinds = Kinds::of(&super::super::Map::parse(super::super::BUILT_IN).unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let convert = || loop {
+            let inputs = std::array::from_fn(|_| Input { texture: &surface, view_format: 28 });
+            match record(&list, size, kinds, &inputs, Hits::default(), None, None, None, false) {
+                Ok(made) => break made,
+                Err(why) => assert!(std::time::Instant::now() < deadline, "{why}"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(convert().quick.is_none(), "the title's own light");
+        crate::full_pt::mirror_for_test(true);
+        let mask = convert().quick.expect("a mask");
+        crate::full_pt::mirror_for_test(false);
+        let read = copied(&list, device, &mask);
+        submit_and_wait(device, &list);
+        let asked = crate::full_pt::quick().unwrap();
+        for seen in first_of(&read, 2) {
+            assert!((seen - asked).abs() < 0.005, "{seen}, not {asked}");
+        }
+    }
+
     #[test]
     #[ignore = "requires D3D12; reads the reflection motion shader back without NGX"]
     fn motion_pixels_use_signed_scale_and_reject_bad_history() {
@@ -1276,7 +1512,7 @@ mod tests {
         let mut guides = Guides {
             check: Check { hit: Some(1), ..Check::default() },
             albedo: normals.clone(), specular: normals.clone(), normals,
-            water: None, roughness: None, hit: Some(hit), reactive: None, color: None, specular_mv: None,
+            water: None, roughness: None, hit: Some(hit), reactive: None, color: None, quick: None, specular_mv: None,
             packed: true, converted: true, view: None, _held: Vec::new(),
         };
         let axes = std::array::from_fn(|i| std::array::from_fn(|j| if i == j { 1. } else { 0. }));
@@ -1366,7 +1602,9 @@ mod tests {
         // In front, behind, level, just behind, no surface, no roughness, and two that are no depth.
         let depths = [0.5, 0.1, 0.2, 0.1997, 0.5, 0.5, f32::NAN, f32::INFINITY];
         let is_water = [true, false, true, false, false, false, false, false];
-        let texel = |x: usize| if x == 4 { [0, 0, 0, 20] } else { [90, 91, 92, if x == 5 { 0xc0 } else { 20 }] };
+        // Calm water, which has no colour of its own; the third is foam, which is white.
+        let gloss = |x: usize| [6, 6, 30, 6, 6, 0xc0, 6, 6][x];
+        let texel = |x: usize| if x == 4 { [0, 0, 0, 6] } else { [90, 91, 92, gloss(x)] };
         let title_surface = texture(size, super::super::water::SURFACE, (0..ROW).flat_map(texel).collect());
         let title_depth = texture(size, super::super::water::DEPTH, floats(depths));
         let scene_depth = texture(size, super::super::water::DEPTH, floats([0.2; ROW]));
@@ -1399,7 +1637,9 @@ mod tests {
         submit_and_wait(device, &list);
         for (scene, wet, albedo, hit) in seen {
             let case = format!("scene hit {scene}, wet {wet}");
-            let water: [bool; ROW] = first_of(&albedo, 8).map(|red| red == 0.0);
+            // (the title's own colour in the test is 1)
+            let red = first_of(&albedo, 8);
+            let water: [bool; ROW] = std::array::from_fn(|x| if x == 2 { (0.5..0.7).contains(&red[x]) } else { red[x] == 0.0 });
             assert_eq!(water, if wet { is_water } else { [false; ROW] }, "{case}");
             if let Some(hit) = hit {
                 let expected: [f32; ROW] = std::array::from_fn(|i| if water[i] { 0. } else { expected_hit[i] });
@@ -1412,14 +1652,19 @@ mod tests {
 
     #[test]
     fn water_replaces_the_guides_only_where_it_is_in_front() {
-        let water = block_after("void water(uint2 pixel) {");
-        let (before, after) = water.split_once("return;").unwrap();
+        let water = block_after("bool water(uint2 pixel) {");
+        let (before, after) = water.split_once("return false;").unwrap();
         assert!(before.contains("bits >> 6 == (flags >> 6 & 3u)"), "only the water kept for this frame");
         assert!(!before.contains("_out["), "no guide is written before the test");
         assert_eq!(after.matches("_out[pixel] =").count(), 4);
         let main = block_after("void main(uint3 id : SV_DispatchThreadID) {");
-        let (_, enabled) = main.split_once("if ((flags & 16u) != 0u) {").unwrap();
-        assert!(enabled.trim_start().starts_with("water(id.xy);"));
+        assert!(main.contains("bool known = (flags & 16u) != 0u && water(id.xy);"));
+        // The sun's shadows only if the picture's texture is there to take them.
+        let (_, enabled) = main.split_once("if ((flags & 2048u) != 0u) {").unwrap();
+        assert!(enabled.trim_start().starts_with("uint did = drown(id.xy);"));
+        assert_eq!(SOURCE.matches("drown(id.xy)").count(), 1);
+        assert_eq!(SOURCE.matches("look(id.xy").count(), 1);
+        assert!(block_after("if ((flags & 2048u) != 0u) {").contains("look(id.xy, did, known);"));
     }
 
     #[test]

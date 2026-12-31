@@ -1,13 +1,26 @@
+// VODKA Continued, 2026-12-27. Share Normal's F10 catalog, controls and layout with Native.
 //! F10 owns input until the closing press has been handed back to GameInput.
 //! Keyboard, pad and pointer all operate on the same selected catalog item.
 
+// Keep the catalog independent of the renderer and its input backend.
+mod catalog_source {
+    pub(super) const EXTRA_BINDINGS: &[super::catalog::Item] = &[];
+    pub(super) use crate::modules::gameinput::{adaptive_triggers_available, mnk, remap::Set};
+    pub(super) use crate::settings::definitions;
+    pub(super) use larp_game::settings::{Choice, Page, Setting};
+    pub(super) use larp_gpu::path_tracing::there as path_tracing;
+    #[cfg(test)]
+    pub(super) use super::tracing_tab::words as tracing_words;
+}
 mod catalog;
 mod change;
 mod controls;
 mod framegen;
 mod input;
 mod mouse;
+mod pathtracing;
 pub(crate) mod pointer;
+mod tracing_tab;
 mod view;
 
 #[cfg(test)]
@@ -139,6 +152,11 @@ pub(super) struct Menu {
     frame_gen: larp_gpu::dlssfg::Live,
     /// Whether a PlayStation controller is connected (the DualSense tab).
     playstation: bool,
+    /// The path tracing as last shown, and the picture picked for its next start.
+    tracing: Option<larp_gpu::path_tracing::Status>,
+    picture: Option<usize>,
+    /// And the settings.
+    look: Option<usize>,
 }
 
 impl Menu {

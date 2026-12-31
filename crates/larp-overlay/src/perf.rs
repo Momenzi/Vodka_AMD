@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-28. Identify Native inside the existing F9 header.
 //! The F9 performance panel: compact, or with everything.
 
 use crate::canvas::Picture;
@@ -10,6 +11,32 @@ mod graph;
 mod layout;
 
 use layout::Layout;
+
+// VODKA Continued, 2026-12-28. Share skuzadev's Normal VRAM breakdown
+// (47fa12ac). The host supplies local allocations, largest first.
+/// Up to six shares. Include heap slack, unnamed allocations, and the
+/// difference between current DXGI use and the allocator's own accounting.
+pub fn group_pools(total: u64, largest: impl IntoIterator<Item = (&'static str, u64)>) -> Vec<crate::Pool> {
+    const LIMIT: usize = 6;
+    const MIN_BYTES: u64 = (1u64 << 30).div_ceil(10);
+    let mut other = total;
+    let mut entries = Vec::with_capacity(LIMIT);
+    for (name, bytes) in largest {
+        if bytes < MIN_BYTES || entries.len() == LIMIT {
+            break;
+        }
+        entries.push(crate::Pool { name: name.into(), bytes });
+        other = other.saturating_sub(bytes);
+    }
+    if other > 0 {
+        if entries.len() == LIMIT {
+            other += entries.pop().unwrap().bytes;
+        }
+        let at = entries.partition_point(|p| p.bytes >= other);
+        entries.insert(at, crate::Pool { name: "Other".into(), bytes: other });
+    }
+    entries
+}
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PerfView {
@@ -47,6 +74,25 @@ pub struct FrameGeneration {
     pub fps: f32,
 }
 
+// VODKA Continued, 2026-12-28. Share skuzadev's calculation (b9378de9, 47fa12ac),
+// adapted from recompdev/tequila v0.3.0 (49973e7, GPL-3.0).
+impl FrameGeneration {
+    /// A generator can stand aside frame by frame while still enabled. A
+    /// window paused for only part of the time still shows its share.
+    pub fn from_rates(backend: &str, presented: f64, title: f64) -> Option<Self> {
+        const FG_PAUSED_BELOW: f64 = 1.1;
+        if !(title.is_finite() && presented.is_finite() && title > 0.0 && presented > 0.0) {
+            return None;
+        }
+        let ratio = presented / title;
+        (ratio >= FG_PAUSED_BELOW).then(|| Self {
+            backend: backend.into(),
+            ratio: ratio.min(9.9) as f32,
+            fps: presented.min(9999.0) as f32,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Full {
     pub gpu_percent: Option<f32>,
@@ -55,6 +101,9 @@ pub struct Full {
     pub ram: u64,
     /// Physical memory of the PC, for the RAM bar; 0 if not known.
     pub ram_total: u64,
+    /// Optional extra readings from hosts that track them independently.
+    pub ram_free: Option<u64>,
+    pub generated_fps: Option<f32>,
     pub vram: Option<Vram>,
     /// The PC's memory shared with the card: used and budget.
     pub shared: Option<(u64, u64)>,
@@ -95,7 +144,12 @@ impl PerfView {
     }
 
     pub fn draw_with_opacity(&self, theme: &Theme, scale: f32, opacity: u32) -> Picture {
-        Layout::new(self).draw(theme, scale, opacity)
+        Layout::new(self).draw(theme, scale, opacity, false)
+    }
+
+    /// The same F9 layout, with the renderer identified in the header.
+    pub fn draw_native(&self, theme: &Theme, scale: f32, opacity: u32) -> Picture {
+        Layout::new(self).draw(theme, scale, opacity, true)
     }
 }
 
@@ -104,6 +158,62 @@ mod tests {
     use super::*;
     use super::layout::Block;
     use crate::Pool;
+
+    #[test]
+    fn extra_readings_fill_only_empty_pixels_of_the_existing_rows() {
+        let plain = PerfView {
+            fps: Some(60.0),
+            frame_generation: FrameGeneration::from_rates("DLSS", 180.0, 60.0),
+            full: Some(Box::new(Full { ram: 8 << 30, ram_total: 16 << 30, ..Default::default() })),
+            ..Default::default()
+        };
+        let mut native = plain.clone();
+        let full = native.full.as_mut().unwrap();
+        full.ram_free = Some(1 << 29);
+        full.generated_fps = Some(120.0);
+        assert_eq!(plain.size(), native.size());
+        let theme = Theme::EMBER;
+        for scale in [0.5, 11.0 / 13.5, 1.0, 1.5, 2.0, 2.5] {
+            let before = plain.draw(&theme, scale);
+            let after = native.draw(&theme, scale);
+            assert_eq!(before.alpha, after.alpha);
+            let mut touched = [false; 2];
+            for (i, (a, b)) in before.pixels.iter().zip(after.pixels).enumerate() {
+                if *a == b { continue; }
+                assert_eq!(*a, theme.bg.0, "overwrote an existing pixel at scale {scale}");
+                let y = i as u32 / before.width;
+                touched[usize::from(y as f32 > 100.0 * scale)] = true;
+            }
+            assert_eq!(touched, [true; 2]);
+        }
+    }
+
+    #[test]
+    fn extra_readings_do_not_overprint_the_translucent_panel_at_six_times() {
+        let plain = PerfView {
+            fps: Some(240.0),
+            frame_generation: FrameGeneration::from_rates("DLSS", 1440.0, 240.0),
+            full: Some(Box::new(Full { ram: 8 << 30, ram_total: 256 << 30, ..Default::default() })),
+            ..Default::default()
+        };
+        let mut extra = plain.clone();
+        let full = extra.full.as_mut().unwrap();
+        full.ram_free = Some(175 << 30);
+        full.generated_fps = Some(1200.0);
+        for scale in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5] {
+            let base = plain.draw_native(&Theme::EMBER, scale, 80);
+            let marked = extra.draw_native(&Theme::EMBER, scale, 80);
+            assert_eq!((base.width, base.height), (marked.width, marked.height));
+            let mut changes = 0;
+            for i in 0..base.pixels.len() {
+                if base.pixels[i] != marked.pixels[i] || base.alpha[i] != marked.alpha[i] {
+                    assert_eq!(base.alpha[i], 204, "overlap at {scale}, pixel {i}");
+                    changes += 1;
+                }
+            }
+            assert!(changes > 40);
+        }
+    }
 
     #[test]
     fn whole_pc_load_changes_color_without_moving_ram() {
@@ -128,6 +238,36 @@ mod tests {
         assert_eq!(picture.width, (size.width * scale).round() as u32);
         assert_eq!(picture.height, (size.height * scale).round() as u32);
         assert_eq!(picture.pixels.len(), (picture.width * picture.height) as usize);
+    }
+
+    #[test]
+    fn native_name_changes_only_the_compact_or_full_header() {
+        use super::layout::HEADER;
+        for (scale, preset) in [
+            (0.5, "ink"), (0.75, "obsidian"), (0.8, "paper"), (0.9, "chalk"), (1.0, "ember"),
+            (1.03, "ember"), (1.1, "vice"), (1.2, "leonida"), (1.5, "ocean"), (2.0, "zinc"), (2.5, "zinc"),
+        ] {
+            let theme = Theme::parse(preset);
+            for version in ["1.1.3", "1.1.4-beta.1", "1.1.4-beta.1+development"] {
+                for full in [None, Some(Box::default())] {
+                    let view = PerfView { version: version.into(), fps: Some(60.0), full, ..Default::default() };
+                    let plain = view.draw_with_opacity(&theme, scale, 80);
+                    let marked = view.draw_native(&theme, scale, 80);
+                    assert_eq!((plain.width, plain.height), (marked.width, marked.height));
+                    let end = (HEADER * scale).ceil() as usize * plain.width as usize;
+                    let mut changed = 0;
+                    for i in 0..plain.pixels.len() {
+                        if plain.pixels[i] != marked.pixels[i] || plain.alpha[i] != marked.alpha[i] {
+                            assert!(i < end, "mark outside header at {scale} for {version}");
+                            // The 80% panel has alpha 204. Ink raises that value.
+                            assert_eq!(plain.alpha[i], 204, "overlap at {scale} for {version}");
+                            changed += 1;
+                        }
+                    }
+                    assert!(changed > 10);
+                }
+            }
+        }
     }
 
     #[test]
@@ -209,13 +349,13 @@ mod tests {
         };
         let layout = Layout::new(&v);
         assert!(matches!(layout.blocks.as_slice(), [
-            (_, Block::Header(_)), (_, Block::Rate { displayed: 1248.0, real: Some(312.0) }),
+            (_, Block::Header(_)), (_, Block::Rate { displayed: 1248.0, real: Some(312.0), generated: None }),
             (_, Block::Resolution(None, Some(_))), (_, Block::Graph(_)),
         ]));
         check_size(&v, 11.0 / 13.5);
         v.frame_generation = None;
         assert!(matches!(Layout::new(&v).blocks.as_slice(), [
-            (_, Block::Header(_)), (_, Block::Rate { displayed: 312.0, real: None }), (_, Block::Graph(_)),
+            (_, Block::Header(_)), (_, Block::Rate { displayed: 312.0, real: None, generated: None }), (_, Block::Graph(_)),
         ]));
         v.full = Some(Box::default());
         let full = Layout::new(&v);

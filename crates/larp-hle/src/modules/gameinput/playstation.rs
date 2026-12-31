@@ -2787,12 +2787,23 @@ mod host {
                     let (create_held, click_held) = raw_clicks(kind, report, bluetooth);
                     let now = Instant::now();
                     if gestures {
+                        let activity = super::super::touchpad::PadActivity {
+                            stick_clicked: state.buttons & (super::LEFT_STICK | super::RIGHT_STICK) != 0,
+                            ds4_controls_active: kind == Sony::DualShock4
+                                && (state.left_trigger > 0.15
+                                    || state.right_trigger > 0.15
+                                    || state.left_x.abs() > 0.20
+                                    || state.left_y.abs() > 0.20
+                                    || state.right_x.abs() > 0.20
+                                    || state.right_y.abs() > 0.20),
+                        };
                         let out = touchpad.update_with(
                             touchpad_mode,
                             &packets,
                             click_held,
                             crate::mouselook::map_active(),
                             false, // VODKA: no F10 settings overlay
+                            activity,
                             now,
                             || !crate::modules::gameinput::f10_open() && super::super::seat::now().gameplay,
                         );

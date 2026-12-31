@@ -9,6 +9,9 @@
 
 use std::ffi::{CStr, c_void};
 
+mod identity;
+
+use identity::{TitleArgs, copy_truncated, log_title_output, parse_game_language, write_locale_wide};
 use crate::modules::files::host;
 use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
 
@@ -54,9 +57,7 @@ pub extern "system" fn GetModuleFileNameW(module: *mut c_void, out: *mut u16, si
     };
     let wide: Vec<u16> = path.encode_utf16().collect();
     // SAFETY: the title passes a buffer of `size` characters.
-    copy_truncated(&wide, unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    unsafe { copy_truncated(&wide, out, size) }
 }
 
 /// See [`GetModuleFileNameW`].
@@ -65,9 +66,7 @@ pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, siz
         return host::get_module_file_name_a(module, out, size);
     };
     // SAFETY: the title passes a buffer of `size` bytes.
-    copy_truncated(path.as_bytes(), unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    unsafe { copy_truncated(path.as_bytes(), out, size) }
 }
 
 fn title_path(module: *mut c_void) -> Option<String> {
@@ -77,24 +76,6 @@ fn title_path(module: *mut c_void) -> Option<String> {
         module as usize
     };
     Some(runtime::image_path(base)?.to_string_lossy().into_owned())
-}
-
-/// `GetModuleFileName`'s contract: copy with a NUL; if it does not fit,
-/// truncate to the buffer, report `ERROR_INSUFFICIENT_BUFFER` and return
-/// the buffer size.
-fn copy_truncated<T: Copy + Default>(text: &[T], out: &mut [T]) -> u32 {
-    let Some(room) = out.len().checked_sub(1) else {
-        host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return 0;
-    };
-    let n = text.len().min(room);
-    out[..n].copy_from_slice(&text[..n]);
-    out[n] = T::default();
-    if n < text.len() {
-        host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return out.len() as u32;
-    }
-    n as u32
 }
 
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
@@ -213,18 +194,6 @@ pub extern "system" fn FreeLibrary(module: *mut c_void) -> i32 {
 /// Windows loader (`larp_loader::disable_thread_calls`).
 pub extern "system" fn DisableThreadLibraryCalls(module: *mut c_void) -> i32 {
     host::disable_thread_library_calls(module)
-}
-
-fn title_log_lines(text: &str) -> impl Iterator<Item = &str> {
-    text.trim_end().lines().flat_map(|line| line.split('\r'))
-}
-
-fn log_title_output(text: &str) {
-    // Keep one crash record, but give each line its own title prefix in the log.
-    host::note_title_output(text.trim());
-    for line in title_log_lines(text) {
-        tracing::info!(target: "title", "{line}");
-    }
 }
 
 /// Title debug output goes to our log (no debugger needs to be attached).
@@ -422,13 +391,6 @@ fn refuse(file: &str) {
     }
 }
 
-/// The title's `main` arguments: the count and the vector the C runtime's
-/// `__argc` and `__argv` would hold in a process of the title's own.
-struct TitleArgs {
-    argc: usize,
-    argv: usize,
-}
-
 static TITLE_ARGS: std::sync::OnceLock<TitleArgs> = std::sync::OnceLock::new();
 
 /// The title's executable and the arguments given for it. Set once, before
@@ -436,24 +398,7 @@ static TITLE_ARGS: std::sync::OnceLock<TitleArgs> = std::sync::OnceLock::new();
 /// runtime, where its first argument is our subcommand (the title compares
 /// `argv[1]` alone with `-skipToIIS`, title+0x2216220).
 pub fn set_title_args(exe: &std::path::Path, args: &[String]) {
-    let strings: Vec<*mut std::ffi::c_char> = std::iter::once(exe.to_string_lossy().into_owned())
-        .chain(args.iter().cloned())
-        .filter_map(|arg| std::ffi::CString::new(arg).ok())
-        .map(std::ffi::CString::into_raw)
-        .collect();
-    let argc = Box::leak(Box::new(strings.len() as i32));
-    // The vector ends with a null pointer, as the C runtime's does.
-    let vector: &'static mut [*mut std::ffi::c_char] = Box::leak(
-        strings
-            .into_iter()
-            .chain(std::iter::once(std::ptr::null_mut()))
-            .collect(),
-    );
-    let argv = Box::leak(Box::new(vector.as_mut_ptr()));
-    let _ = TITLE_ARGS.set(TitleArgs {
-        argc: std::ptr::from_mut(argc) as usize,
-        argv: std::ptr::from_mut(argv) as usize,
-    });
+    TITLE_ARGS.get_or_init(|| TitleArgs::new(exe, args));
 }
 
 /// `int* __p___argc()`: the address of the title's argument count.
@@ -487,29 +432,6 @@ pub extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 
-/// Validates a BCP-47 locale override from `LARP_GAME_LANGUAGE` (e.g. `"es-MX"`,
-/// `"zh-CN"`, `"fr-FR"`). Returns `None` for empty / `"auto"` / `"default"` / `"system"`.
-fn parse_game_language(raw: Option<&str>) -> Option<String> {
-    let tag = raw?.trim();
-    if tag.is_empty()
-        || tag.eq_ignore_ascii_case("auto")
-        || tag.eq_ignore_ascii_case("default")
-        || tag.eq_ignore_ascii_case("system")
-    {
-        return None;
-    }
-    if tag.len() <= 32
-        && tag
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        Some(tag.replace('_', "-"))
-    } else {
-        tracing::warn!(value = tag, "LARP_GAME_LANGUAGE: invalid locale tag, ignoring");
-        None
-    }
-}
-
 /// Configured in-game language override from `LARP_GAME_LANGUAGE`, if any.
 pub(crate) fn game_language_override() -> Option<&'static str> {
     static LANG: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -521,20 +443,6 @@ pub(crate) fn game_language_override() -> Option<&'static str> {
         parsed
     })
     .as_deref()
-}
-
-/// Writes `locale` as NUL-terminated UTF-16 into `out[..cap]`, returning the
-/// number of UTF-16 code units written (including NUL) or `0` on insufficient buffer.
-fn write_locale_wide(locale: &str, out: *mut u16, cap: i32) -> i32 {
-    let wide: Vec<u16> = locale.encode_utf16().chain(Some(0)).collect();
-    if out.is_null() || cap <= 0 || (cap as usize) < wide.len() {
-        return 0;
-    }
-    // SAFETY: caller supplied `out` writable for `cap` UTF-16 code units.
-    unsafe {
-        std::ptr::copy_nonoverlapping(wide.as_ptr(), out, wide.len());
-    }
-    wide.len() as i32
 }
 
 /// `int GetUserDefaultLocaleName(LPWSTR lpLocaleName, int cchLocaleName)`:
@@ -711,10 +619,6 @@ mod host {
         unsafe { larp_loader::report_unhandled(info.cast()) };
     }
 
-    pub(super) fn note_title_output(line: &str) {
-        larp_loader::note_title_output(line);
-    }
-
     /// Our caller's callers, as `module+rva`.
     pub(super) fn callers() -> String {
         let mut frames = [std::ptr::null_mut(); 12];
@@ -737,7 +641,7 @@ mod host {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_game_language, title_log_lines, write_locale_wide};
+    use super::identity::{parse_game_language, title_log_lines, write_locale_wide};
 
     #[test]
     fn title_log_separates_loader_like_continuations() {

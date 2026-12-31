@@ -12,7 +12,14 @@
 // Its sibling for every second column (c07823591d4c66c0) has no such form.
 //
 // The compiled file beside it is part of the program (larp-gpu, shader_replace.rs). README.md says how to make it.
+// VODKA Continued, 2026-12-27. Native's translator keeps both atlases
+// in the same packed layout (larp-shader/src/emit/atlas.rs). Its history
+// readers must see the six visibility bits above the two age bits.
+#ifdef VODKA_NATIVE_PACKED_SHADOW_ATLAS
+uint lit_byte(uint p) { return p; }
+#else
 #include "../replace/shadow_atlas_byte.hlsli"
+#endif
 
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);

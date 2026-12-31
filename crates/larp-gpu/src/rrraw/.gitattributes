@@ -1,0 +1,2 @@
+# Keep include_str! shader bodies byte-identical to the former Rust string literals.
+*.hlsl text eol=lf

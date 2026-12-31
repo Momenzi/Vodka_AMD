@@ -368,9 +368,69 @@ pub(crate) struct Made {
     len: u64,
 }
 
+/// A feed retry can need an arena for small writes that arrived during a
+/// dedicated allocation. Keep the two reservations independent across retries.
+/// Both are owned by the caller, outside the feed lock.
+pub(crate) struct Reservations<T = Made> {
+    arena: Option<T>,
+    dedicated: Option<T>,
+}
+
+impl<T> Reservations<T> {
+    pub(crate) fn new() -> Self {
+        Self { arena: None, dedicated: None }
+    }
+
+    pub(crate) fn for_flush(&mut self, max_span: u64) -> &mut Option<T> {
+        debug_assert!(max_span <= ARENA_PIECE_MOST);
+        &mut self.arena
+    }
+
+    /// The caller's range may have shrunk after ownership changed. It can
+    /// still use the dedicated buffer it requested. cut_with checks capacity.
+    pub(crate) fn for_range(&mut self, len: u64) -> &mut Option<T> {
+        if len > ARENA_PIECE_MOST || (self.arena.is_none() && self.dedicated.is_some()) {
+            &mut self.dedicated
+        } else {
+            &mut self.arena
+        }
+    }
+}
+
+impl Reservations {
+    /// Called only after unlocking. A changed range can supersede an earlier
+    /// request of the same kind, but an arena must not displace a large upload.
+    pub(crate) fn prepare(&mut self, want: Want) -> bool {
+        let slot = if want.own { &mut self.dedicated } else { &mut self.arena };
+        drop(slot.take());
+        *slot = want.make();
+        slot.is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_flush_cannot_consume_a_dedicated_retry() {
+        let mut pending = Reservations::new();
+        let big = ARENA_PIECE_MOST + 1;
+        *pending.for_range(big) = Some(123);
+        assert!(pending.for_flush(64).take().is_none());
+        *pending.for_flush(ARENA_PIECE_MOST) = Some(456);
+        assert_eq!(pending.for_flush(64).take(), Some(456));
+        assert_eq!(pending.for_range(big).take(), Some(123));
+        assert!(pending.for_range(big).is_none());
+    }
+
+    #[test]
+    fn smaller_retry_can_still_take_its_own_buffer() {
+        let mut pending = Reservations::new();
+        *pending.for_range(8 << 20) = Some(123);
+        assert!(pending.for_flush(256 << 10).take().is_none());
+        assert_eq!(pending.for_range(2 << 20).take(), Some(123));
+    }
 
     thread_local! {
         static REFUSED: std::cell::RefCell<Option<Vec<u64>>> = const { std::cell::RefCell::new(None) };

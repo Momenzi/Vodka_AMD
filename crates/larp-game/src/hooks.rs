@@ -503,6 +503,37 @@ pub struct InstanceList {
     pub end_at: usize,
 }
 
+/// GPU slab size globals, frame layout inputs and the shared GPU pool count lookup.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordPools {
+    pub gpu_slabs_init: Function,
+    pub r3_slab_size: usize,
+    pub r4_slab_size: usize,
+    pub frameheap_layout_init: Function,
+    pub record48_count_offset: usize,
+    pub material_kib_offset: usize,
+    pub r3_frame_kib_offset: usize,
+    pub r3_slice_base: usize,
+    pub r3_slice_capacity: usize,
+    pub gpu_heap_base: usize,
+    pub gpupool_count_lookup: Function,
+    /// The 32-byte GPU records (hash 0x037D22C8).
+    pub record32_pool_index: u32,
+}
+
+/// The element allocator, its empty return and the header behind the pool global.
+#[derive(Debug, Clone, Copy)]
+pub struct PoolFull {
+    pub take: Function,
+    pub trap: Load,
+    pub pool: usize,
+    pub storage_at: usize,
+    pub count_at: usize,
+    pub in_use_at: usize,
+    pub head_at: usize,
+    pub empty: u32,
+}
+
 /// The room of the record pool ([`RecordPool`]): where the title keeps its
 /// extent, laid out once behind the frame heaps of one memory region.
 #[derive(Debug, Clone, Copy)]
@@ -1326,6 +1357,8 @@ pub struct Hooks {
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
     pub instance_list: Option<InstanceList>,
+    pub record_pools: Option<RecordPools>,
+    pub pool_full: Option<PoolFull>,
     pub record_room: Option<RecordRoom>,
     pub speech: Option<Speech>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
@@ -2078,6 +2111,50 @@ const HOOKS: &[Hooks] = &[Hooks {
         first: 0x940_BFF0,
         end_at: 0x957_F170,
     }),
+    record_pools: Some(RecordPools {
+        gpu_slabs_init: Function {
+            rva: 0x5C5_FF00,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40],
+            rip_relative: &[],
+        },
+        r3_slab_size: 0xA94_3918,
+        r4_slab_size: 0xA94_3920,
+        frameheap_layout_init: Function {
+            rva: 0x0CC_8170,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+            rip_relative: &[],
+        },
+        record48_count_offset: 0x18,
+        material_kib_offset: 0x1C,
+        r3_frame_kib_offset: 0x10,
+        r3_slice_base: 0x77A_EB08,
+        r3_slice_capacity: 0x77A_EB18,
+        gpu_heap_base: 0x75D_F140,
+        gpupool_count_lookup: Function {
+            rva: 0x50C_EF10,
+            entry: &[0x48, 0x8B, 0x05, 0xD9, 0xFF, 0xAE, 0x05],
+            rip_relative: &[3],
+        },
+        record32_pool_index: 9,
+    }),
+    pool_full: Some(PoolFull {
+        take: Function {
+            rva: 0xC3_2580,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53],
+            rip_relative: &[],
+        },
+        trap: Load {
+            rva: 0xC3_263B,
+            old: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xCC, 0x31, 0xFF],
+            new: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xEB, 0xF7, 0xCC],
+        },
+        pool: 0xA9E_C960,
+        storage_at: 0x0,
+        count_at: 0xC,
+        in_use_at: 0x10,
+        head_at: 0x20,
+        empty: 0x1_FFFE,
+    }),
     record_room: Some(RecordRoom {
         laid_out: CallSite { rva: 0xCB_A720, bytes: [0xE8, 0x4B, 0xDA, 0x00, 0x00] },
         records: 0x77A_E2F8,
@@ -2473,6 +2550,25 @@ mod tests {
         assert_eq!(list.add.entry, [0x56, 0x57, 0x53, 0xB8, 32, 0, 0, 0]);
         assert!(list.add.rip_relative.is_empty());
         assert_eq!(list.end_at - list.first, 47_500 * 32);
+    }
+
+    #[test]
+    fn pool_hooks_match_the_record_region_and_empty_return() {
+        let h = retail();
+        assert!(hooks(&h.blake3[..63]).is_none());
+        let room = h.record_room.unwrap();
+        let r = h.record_pools.unwrap();
+        assert_eq!((r.r3_slice_base, r.r3_slice_capacity), (room.region, room.region_size));
+        assert_eq!(r.r4_slab_size, r.r3_slab_size + 8);
+        assert_eq!(r.frameheap_layout_init.rva, 0xCC_8170);
+        assert_eq!(r.record32_pool_index, 9);
+        assert_eq!(r.gpupool_count_lookup.rip_relative, &[3]);
+        assert_eq!(r.gpupool_count_lookup.entry.len(), 7);
+        let trap = h.pool_full.unwrap().trap;
+        assert_eq!(trap.rva + 7, 0xC3_2642);
+        assert_eq!(trap.old[7], 0xCC);
+        assert_eq!(trap.old[..7], trap.new[..7]);
+        assert_eq!(&trap.new[7..], &[0xEB, 0xF7, 0xCC]); // jmp back nine bytes to xor edi,edi
     }
 
     #[test]

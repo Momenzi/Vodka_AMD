@@ -2,21 +2,20 @@
 //! does not see, the DualShock 4 and the DualSense over USB and Bluetooth.
 //! `SDL3.dll` is loaded at run time from the folder `LARP_SDL_PATH` names,
 //! else from beside the executable; without it, or when SDL's gamepads do
-//! not start, the pads come from XInput (`super::host`). The keyboard is
-//! read as with XInput (`host::keys`).
+//! not start, the pads come from XInput. Keyboard input is independent.
 //!
 //! One thread owns SDL. It starts it, then every [`TICK`] ([`IDLE_TICK`] while
 //! no pad is open) updates the pads,
 //! opens those that came and closes those that went, writes each slot's
 //! state into a snapshot, and applies the motor speeds the title asked for.
-//! [`Sdl::pad`] reads the snapshot and never calls SDL. Pads take the lowest
+//! The reader gets the snapshot without calling SDL. Pads take the lowest
 //! free slot in the order SDL lists them (the order they connected); a slot
 //! is free again when its pad goes. A pad beyond the slots gets one when
 //! one is free.
 //!
 //! SDL has no packet number: the thread counts the changes of each pad's
 //! state it sees, and that count stands in for XInput's in the counters and
-//! the edge lines ([`super::Packets`]): it rises by more than one between
+//! the edge lines. It rises by more than one between
 //! two polls when the pad changed more than once between them.
 //!
 //! SDL's video subsystem is not started, so SDL makes no window to show;
@@ -26,19 +25,29 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::mpsc::{RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
 };
 
 use super::{
-    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, Motors, PADS, Packets, PadState,
-    RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, Motors, PADS, PadState,
+    RIGHT, RIGHT_SHOULDER, RIGHT_STICK, UP, VIEW, X, Y, host, lock,
 };
+
+/// Whether `LARP_SDL` lets pads come from `SDL3.dll`.
+/// `0`, `off`, `false` or `no` (any case) keep SDL unloaded, so a pad fault
+/// can be ruled in or out of SDL without deleting files. Unset, empty or any
+/// other value keeps SDL.
+pub(super) fn allowed(value: Option<&str>) -> bool {
+    !value.is_some_and(|value| {
+        matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
 /// a snapshot is at most this much older than SDL's state when a poll
@@ -48,6 +57,9 @@ const TICK: Duration = Duration::from_millis(1);
 const IDLE_TICK: Duration = Duration::from_millis(16);
 /// How long the hub's start waits for SDL to start before it gives up on it.
 const START_WAIT: Duration = Duration::from_secs(10);
+/// How long DirectInput may take to list the devices ([`directinput`]). It takes
+/// well under a second, unless a device does not answer: then it never ends.
+const DIRECTINPUT_WAIT: Duration = Duration::from_secs(4);
 /// SDL runs a rumble for a duration; the title, as XInput, sets a speed
 /// that holds until the next. A speed is sent for this long and sent again
 /// after [`RUMBLE_RESEND`] (SDL then only moves its end), so it holds until
@@ -97,6 +109,12 @@ const HINTS: [(&CStr, &CStr); 3] = [
     // focus is the layer's to judge (the keyboard's).
     (c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", c"1"),
 ];
+
+/// Keeps SDL from DirectInput, set when a device does not answer it. SDL holds
+/// its joystick lock while it starts, so a mod that asks SDL for the pads on the
+/// title's thread (NativeQuit does) would wait for ever as well, until the
+/// title's watchdog ends the game.
+const NO_DIRECTINPUT: (&CStr, &CStr) = (c"SDL_JOYSTICK_DIRECTINPUT", c"0");
 
 /// Hints that keep SDL away from Sony's pads (its HIDAPI drivers and its
 /// gamepad list), so the layer's own HID reader (`playstation.rs`) owns them:
@@ -257,32 +275,76 @@ fn is_playstation_name(name: &str) -> bool {
 
 /// A slot's pad as the poll reads it.
 #[derive(Clone, Copy)]
-struct Snapshot {
-    id: u32,
-    state: PadState,
-    /// What is down, in [`Packets`]' layout.
-    down: u32,
+pub(super) struct Snapshot {
+    pub(super) id: u32,
+    pub(super) state: PadState,
+    /// What is down, in Normal's packet layout.
+    pub(super) down: u32,
     /// The changes of the slot's state the thread has seen.
-    changes: u32,
+    pub(super) changes: u32,
     /// Whether this pad is a PlayStation controller (DualSense / DualShock 4).
-    is_playstation: bool,
+    pub(super) is_playstation: bool,
 }
 
 /// Between the thread and the source.
+#[derive(Default)]
 pub(super) struct Shared {
     pads: Mutex<[Option<Snapshot>; PADS]>,
-    /// A slot can be reused before the next tick. Bind each request to the
-    /// SDL instance that was connected when the worker enqueued it.
-    rumble: Mutex<[Option<(u32, Motors)>; PADS]>,
+    rumble: Mutex<Requests>,
+    stopped: Condvar,
 }
 
-fn request_for(id: u32, pending: Option<(u32, Motors)>) -> Option<Motors> {
+#[derive(Default)]
+struct Requests {
+    // Bind each request to the SDL instance, not just the reusable slot.
+    pending: [Option<(u32, Motors)>; PADS],
+    // Native can move Sony output between HID and SDL. Serialize that
+    // transition on SDL's own thread, alongside the pending motor requests.
+    transfer: Option<(bool, fn(bool))>,
+    closing: bool,
+    closed: bool,
+}
+
+pub(super) fn request_for(id: u32, pending: Option<(u32, Motors)>) -> Option<Motors> {
     pending.and_then(|(target, request)| (target == id).then_some(request))
 }
 
 impl Shared {
-    pub(super) fn source(self: &Arc<Self>) -> Box<dyn Source> {
-        Box::new(Sdl { shared: self.clone(), packets: Packets::default() })
+    pub(super) fn slots(&self) -> std::sync::MutexGuard<'_, [Option<Snapshot>; PADS]> {
+        lock(&self.pads)
+    }
+
+    pub(super) fn request(&self, slot: usize, id: u32, motors: Motors) {
+        let mut requests = lock(&self.rumble);
+        if !requests.closing {
+            requests.pending[slot] = Some((id, motors));
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn select_output(&self, hid: bool, transfer: fn(bool)) {
+        lock(&self.rumble).transfer = Some((hid, transfer));
+    }
+
+    /// Native's exit path may terminate the process before the next tick.
+    #[allow(dead_code)]
+    pub(super) fn shutdown(&self, bound: Duration) -> bool {
+        let mut requests = lock(&self.rumble);
+        requests.closing = true;
+        requests.pending.fill(None);
+        let (requests, _) = self.stopped.wait_timeout_while(requests, bound, |r| !r.closed)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        requests.closed
+    }
+
+    fn finish(&self, stop: impl FnOnce()) -> bool {
+        if !lock(&self.rumble).closing {
+            return false;
+        }
+        stop();
+        lock(&self.rumble).closed = true;
+        self.stopped.notify_all();
+        true
     }
 
     pub(super) fn prompt_pad(&self) -> Option<super::LastInput> {
@@ -299,62 +361,23 @@ impl Shared {
     }
 }
 
-/// The source: SDL's pads, the keyboard as with XInput.
-pub(super) struct Sdl {
-    shared: Arc<Shared>,
-    packets: Packets,
-}
-
-impl Source for Sdl {
-    fn pad(&mut self, slot: usize) -> Option<(PadState, u32)> {
-        let Some(pad) = lock(&self.shared.pads)[slot] else {
-            self.packets.gone(slot);
-            return None;
-        };
-        self.packets.read(slot, pad.changes, pad.down);
-        Some((pad.state, pad.id))
-    }
-
-    fn pad_is_playstation(&self, slot: usize) -> bool {
-        lock(&self.shared.pads)[slot].is_some_and(|p| p.is_playstation)
-    }
-
-    fn keys(&mut self) -> Vec<KeyState> {
-        host::keys()
-    }
-
-    fn focused(&self) -> bool {
-        host::focused()
-    }
-
-    fn trigger_rumble(&self) -> bool {
-        true
-    }
-
-    /// Leaves the speeds for the thread, which owns SDL.
-    fn rumbler(&self) -> Rumbler {
-        let shared = self.shared.clone();
-        Box::new(move |slot, request| {
-            let target = lock(&shared.pads)[slot].map(|pad| pad.id);
-            lock(&shared.rumble)[slot] = target.map(|id| (id, request));
-        })
-    }
-}
+type TriggerLevels = fn(Motors) -> (u16, u16);
 
 /// Return the shared snapshots after SDL's first enumeration on its own thread.
-pub(super) fn start() -> Result<Arc<Shared>, String> {
-    let shared = Arc::new(Shared {
-        pads: Mutex::new([None; PADS]),
-        rumble: Mutex::new([None; PADS]),
-    });
+/// Only Normal receives independent GameInput trigger motor levels.
+pub(super) fn start(
+    name_thread: impl FnOnce() + Send + 'static,
+    triggers: Option<TriggerLevels>,
+) -> Result<Arc<Shared>, String> {
+    let shared = Arc::new(Shared::default());
     // Unbuffered: a thread that starts after the wait gave up finds no one
     // to tell, and stops SDL.
     let (ready, started) = std::sync::mpsc::sync_channel(0);
     let theirs = shared.clone();
-    std::thread::spawn(move || {
-        larp_tracy::thread_name("gameinput: sdl");
-        run(ready, &theirs);
-    });
+    std::thread::Builder::new().name("gameinput: sdl".into()).spawn(move || {
+        name_thread();
+        run(ready, &theirs, triggers);
+    }).map_err(|e| format!("SDL thread unavailable ({e})"))?;
     match started.recv_timeout(START_WAIT) {
         Ok(Ok(what)) => {
             tracing::info!("host pads: from {what}");
@@ -369,9 +392,126 @@ pub(super) fn start() -> Result<Arc<Shared>, String> {
     }
 }
 
+/// Something asked on a thread of its own, which stays behind if it never ends.
+struct Question {
+    at: Instant,
+    answer: Receiver<()>,
+}
+
+impl Question {
+    fn ask(ask: impl FnOnce() + Send + 'static) -> Self {
+        let (done, answer) = std::sync::mpsc::channel();
+        // Without the thread, `done` is dropped, which counts as an answer.
+        let _ = std::thread::Builder::new().name("gameinput: directinput".into()).spawn(move || {
+            ask();
+            let _ = done.send(());
+        });
+        Self { at: Instant::now(), answer }
+    }
+
+    /// Whether it ended within `wait` of being asked.
+    fn answered(self, wait: Duration) -> bool {
+        let left = wait.saturating_sub(self.at.elapsed());
+        !matches!(self.answer.recv_timeout(left), Err(RecvTimeoutError::Timeout))
+    }
+}
+
+static ASKED: Mutex<Option<Question>> = Mutex::new(None);
+
+/// Asks DirectInput ahead of SDL's start, which then need not wait for it: the
+/// answer takes about as long as SDL's own start.
+pub(super) fn ask_early() {
+    *lock(&ASKED) = Some(ask_directinput());
+}
+
+fn ask_directinput() -> Question {
+    Question::ask(|| {
+        directinput();
+    })
+}
+
+/// Has DirectInput list the game controllers, as SDL does when it starts, and
+/// returns how that went (an `HRESULT`). It talks to every HID device, and
+/// Windows waits without a limit for one that does not answer.
+fn directinput() -> i32 {
+    use windows_sys::core::GUID;
+    // Declared here: another windows-sys feature would give this crate a new
+    // identity, and the release's recorded speed profile would not match it.
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *const c_void, flags: u32) -> i32;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            class: *const GUID,
+            outer: *mut c_void,
+            context: u32,
+            interface: *const GUID,
+            object: *mut *mut c_void,
+        ) -> i32;
+    }
+    const APARTMENT_WITHOUT_OLE1: u32 = 2 | 4; // COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE
+    const IN_PROCESS: u32 = 1; // CLSCTX_INPROC_SERVER
+    const CLSID_DIRECT_INPUT8: GUID = GUID::from_u128(0x25e609e4_b259_11cf_bfc7_444553540000);
+    const IID_IDIRECT_INPUT8W: GUID = GUID::from_u128(0xbf798031_483a_4da2_aa99_5d64ed369700);
+    const VERSION: u32 = 0x0800;
+    const GAME_CONTROLLERS: u32 = 4; // DI8DEVCLASS_GAMECTRL
+    const ATTACHED_ONLY: u32 = 1; // DIEDFL_ATTACHEDONLY
+    /// `IDirectInput8W` as far as it is called here (`dinput.h`).
+    #[repr(C)]
+    struct Methods {
+        query_interface: usize,
+        add_ref: usize,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        create_device: usize,
+        enum_devices: unsafe extern "system" fn(*mut c_void, u32, Listed, *mut c_void, u32) -> i32,
+        get_device_status: usize,
+        run_control_panel: usize,
+        initialize: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) -> i32,
+    }
+    type Listed = unsafe extern "system" fn(*const c_void, *mut c_void) -> i32;
+    unsafe extern "system" fn next(_: *const c_void, _: *mut c_void) -> i32 {
+        1 // DIENUM_CONTINUE
+    }
+    // SAFETY: COM started and ended on this thread, around the one object made
+    // here, which is called through its interface's own table and released once.
+    unsafe {
+        let com = CoInitializeEx(std::ptr::null(), APARTMENT_WITHOUT_OLE1);
+        let mut object: *mut c_void = std::ptr::null_mut();
+        let mut result = CoCreateInstance(
+            &CLSID_DIRECT_INPUT8,
+            std::ptr::null_mut(),
+            IN_PROCESS,
+            &IID_IDIRECT_INPUT8W,
+            &mut object,
+        );
+        if result >= 0 && !object.is_null() {
+            let methods = &**object.cast::<*const Methods>();
+            result = (methods.initialize)(object, GetModuleHandleW(std::ptr::null()), VERSION);
+            if result >= 0 {
+                result = (methods.enum_devices)(object, GAME_CONTROLLERS, next, std::ptr::null_mut(), ATTACHED_ONLY);
+            }
+            (methods.release)(object);
+        }
+        if com >= 0 {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
 /// SDL loaded, its hints set and its gamepads started.
 fn sdl() -> Result<(Api, String), String> {
     let (api, path) = Api::load()?;
+    // Before SDL starts, which cannot be stopped once it waits.
+    let asked = lock(&ASKED).take();
+    let directinput = asked.unwrap_or_else(ask_directinput).answered(DIRECTINPUT_WAIT);
+    if !directinput {
+        tracing::warn!(
+            "host pads: a USB or Bluetooth device does not answer DirectInput: SDL starts without it after {} s. \
+             A controller that only DirectInput knows is missing this time. Restart the PC, or unplug the device",
+            DIRECTINPUT_WAIT.as_secs()
+        );
+    }
     // SAFETY: SDL's functions, called on the one thread that calls SDL, with
     // terminated strings.
     unsafe {
@@ -379,6 +519,9 @@ fn sdl() -> Result<(Api, String), String> {
         (api.set_main_ready)();
         for (name, value) in HINTS {
             (api.set_hint)(name.as_ptr(), value.as_ptr());
+        }
+        if !directinput {
+            (api.set_hint)(NO_DIRECTINPUT.0.as_ptr(), NO_DIRECTINPUT.1.as_ptr());
         }
         if ps_pads_to_hid() {
             for (name, value) in PS_TO_HID_HINTS {
@@ -414,10 +557,25 @@ struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
+    is_playstation: bool,
     raw: Raw,
     triggers: TriggerRumble,
     /// The speeds being held, and when they were last sent.
     rumble: Option<(Motors, Instant)>,
+}
+
+impl Pad {
+    fn silence(&mut self, api: &Api) {
+        if self.rumble.take().is_some() {
+            // SAFETY: both calls use an open pad on the SDL owner thread.
+            send_rumble((0, 0), |low, high, ms| unsafe {
+                (api.rumble_gamepad)(self.gamepad, low, high, ms)
+            });
+            self.triggers.update((0, 0), |left, right, ms| unsafe {
+                (api.rumble_triggers)(self.gamepad, left, right, ms)
+            });
+        }
+    }
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -469,7 +627,7 @@ impl Raw {
         }
     }
 
-    /// What is down, in [`Packets`]' layout: XInput's button bits, the
+    /// What is down in Normal's packet layout: XInput's button bits, the
     /// triggers past half way above them.
     fn down(&self) -> u32 {
         u32::from(host::xinput_buttons(self.buttons))
@@ -510,7 +668,9 @@ impl TriggerRumble {
 struct Thread<'a> {
     api: Api,
     shared: &'a Shared,
+    trigger_levels: Option<TriggerLevels>,
     pads: [Option<Pad>; PADS],
+    sony_on_hid: bool,
     /// Per slot, the changes of its state seen, a pad coming counting as
     /// one: it only rises, whichever pad is in the slot.
     changes: [u32; PADS],
@@ -527,7 +687,7 @@ fn period<T>(pads: &[Option<T>]) -> Duration {
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
 /// ticks for as long as the process runs.
-fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
+fn run(ready: SyncSender<Result<String, String>>, shared: &Shared, trigger_levels: Option<TriggerLevels>) {
     let (api, what) = match sdl() {
         Ok(started) => started,
         Err(why) => {
@@ -538,7 +698,9 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
     let mut thread = Thread {
         api,
         shared,
+        trigger_levels,
         pads: [const { None }; PADS],
+        sony_on_hid: false,
         changes: [0; PADS],
         refused: Vec::new(),
         rumble_refused: false,
@@ -552,6 +714,9 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
     }
     loop {
         std::thread::sleep(period(&thread.pads));
+        if shared.finish(|| thread.stop()) {
+            return;
+        }
         thread.tick();
     }
 }
@@ -572,7 +737,7 @@ impl Thread<'_> {
             return;
         };
         for slot in 0..PADS {
-            let Some(pad) = &self.pads[slot] else {
+            let Some(pad) = &mut self.pads[slot] else {
                 continue;
             };
             // SAFETY: an open gamepad.
@@ -580,6 +745,7 @@ impl Thread<'_> {
                 continue;
             }
             tracing::info!(slot, "host pads: disconnected: {}", pad.name);
+            pad.silence(&self.api);
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
@@ -610,7 +776,7 @@ impl Thread<'_> {
             // SDL_PROP_GAMEPAD_CAP_TRIGGER_RUMBLE_BOOLEAN. Probe each new pad,
             // including a replacement that reuses the same slot.
             // SAFETY: an open gamepad and a terminated property name.
-            let trigger_rumble = unsafe {
+            let trigger_rumble = self.trigger_levels.is_some() && unsafe {
                 let props = (self.api.gamepad_properties)(gamepad);
                 props != 0
                     && (self.api.boolean_property)(
@@ -625,6 +791,7 @@ impl Thread<'_> {
                 id,
                 gamepad,
                 name,
+                is_playstation,
                 raw,
                 triggers: if trigger_rumble { TriggerRumble::Idle } else { TriggerRumble::Unsupported },
                 rumble: None,
@@ -656,7 +823,7 @@ impl Thread<'_> {
                     state: raw.state(),
                     down: raw.down(),
                     changes: self.changes[slot],
-                    is_playstation: is_playstation_name(&pad.name),
+                    is_playstation: pad.is_playstation,
                 });
             }
         }
@@ -673,16 +840,37 @@ impl Thread<'_> {
     /// Sends the speeds the title asked for, and again those held (a request
     /// for an empty slot is dropped, as XInput's fails); each pair stops independently.
     fn rumble(&mut self) {
-        let asked = std::mem::take(&mut *lock(&self.shared.rumble));
+        let (asked, transfer) = {
+            let mut requests = lock(&self.shared.rumble);
+            if requests.closing {
+                return;
+            }
+            (std::mem::take(&mut requests.pending), requests.transfer.take())
+        };
+        if let Some((hid, change)) = transfer {
+            // Finish the old owner's stop before the other can send. A delayed
+            // SDL stop is discarded below, even if queued after the handback.
+            if hid {
+                for pad in self.pads.iter_mut().flatten().filter(|p| p.is_playstation) {
+                    pad.silence(&self.api);
+                }
+            }
+            change(hid);
+            self.sony_on_hid = hid;
+        }
+        let triggers = |request: Motors| self.trigger_levels.map_or((0, 0), |levels| levels(request));
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
                 continue;
             };
+            if self.sony_on_hid && pad.is_playstation {
+                continue;
+            }
             let held = pad
                 .rumble
                 .filter(|(request, sent)| {
                     sent.elapsed() >= RUMBLE_RESEND
-                        || (request.speeds() == (0, 0) && request.triggers() == (0, 0))
+                        || (request.speeds() == (0, 0) && triggers(*request) == (0, 0))
                 })
                 .map(|(request, _)| request);
             let Some(request) = request_for(pad.id, asked[slot]).or(held) else {
@@ -703,7 +891,7 @@ impl Thread<'_> {
                 );
             }
             // Recheck mute after the potentially blocking body rumble call.
-            let sent = pad.triggers.update(request.triggers(), |left, right, duration| {
+            let sent = pad.triggers.update(triggers(request), |left, right, duration| {
                 // SAFETY: an open gamepad on the SDL thread.
                 unsafe { (self.api.rumble_triggers)(pad.gamepad, left, right, duration) }
             });
@@ -718,7 +906,8 @@ impl Thread<'_> {
 
     /// Closes the pads and stops SDL.
     fn stop(&mut self) {
-        for pad in self.pads.iter_mut().filter_map(Option::take) {
+        for mut pad in self.pads.iter_mut().filter_map(Option::take) {
+            pad.silence(&self.api);
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
         }
@@ -745,12 +934,136 @@ mod tests {
     use super::*;
 
     #[test]
-    fn trigger_rumble_does_not_follow_a_reused_slot() {
-        let request = super::super::Feedback::default().rumble([0.0, 0.0, 1.0, 0.5]);
-        let queued = Some((42, request));
-        assert_eq!(request_for(42, queued), Some(request));
-        assert_eq!(request_for(43, queued), None);
-        assert_eq!(request_for(43, None), None);
+    fn a_device_that_never_answers_is_left_behind() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let start = Instant::now();
+        let stuck = Question::ask(move || {
+            let _ = held.recv();
+        });
+        assert!(!stuck.answered(Duration::from_millis(50)));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        drop(release);
+        assert!(Question::ask(|| ()).answered(Duration::from_secs(30)));
+        // Asked early and answered since: nothing is left to wait for, not even
+        // when the time is over.
+        let early = Question::ask(|| ());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(early.answered(Duration::from_millis(1)));
+    }
+
+    #[test]
+    #[ignore = "asks the devices of this PC"]
+    fn directinput_lists_the_devices_as_sdl_does() {
+        let start = Instant::now();
+        assert_eq!(directinput(), 0);
+        println!("took {:?}", start.elapsed());
+    }
+
+    /// Run alone, with `LARP_SDL_PATH`: SDL starts, and only without the hint
+    /// does it reach DirectInput.
+    #[test]
+    #[ignore = "needs SDL3.dll, and a process of its own"]
+    fn without_directinput_sdl_starts_and_never_asks_it() {
+        let loaded = || {
+            let name: Vec<u16> = "dinput8.dll\0".encode_utf16().collect();
+            // SAFETY: a terminated name; only asks whether it is loaded.
+            unsafe { !GetModuleHandleW(name.as_ptr()).is_null() }
+        };
+        let (api, _) = Api::load().unwrap();
+        assert!(!loaded());
+        // SAFETY: SDL's functions on one thread, with terminated strings.
+        unsafe {
+            (api.set_main_ready)();
+            (api.set_hint)(NO_DIRECTINPUT.0.as_ptr(), NO_DIRECTINPUT.1.as_ptr());
+            assert!((api.init)(SDL_INIT_GAMEPAD), "{}", api.error());
+            assert!(!loaded(), "SDL reached DirectInput");
+            (api.quit)();
+            (api.set_hint)(NO_DIRECTINPUT.0.as_ptr(), c"1".as_ptr());
+            assert!((api.init)(SDL_INIT_GAMEPAD), "{}", api.error());
+            assert!(loaded(), "the hint is what keeps it away");
+            (api.quit)();
+        }
+    }
+
+    /// Run alone, with `LARP_SDL_PATH`; `ASK_EARLY` is how many ms before SDL's
+    /// start DirectInput was asked.
+    #[test]
+    #[ignore = "needs SDL3.dll, and a process of its own"]
+    fn how_long_sdl_takes_to_start() {
+        if let Some(ms) = std::env::var("ASK_EARLY").ok().and_then(|ms| ms.parse().ok()) {
+            ask_early();
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+        let start = Instant::now();
+        let (api, _) = sdl().unwrap();
+        println!("took {:?}", start.elapsed());
+        // SAFETY: SDL's function on the thread that started it.
+        unsafe { (api.quit)() };
+    }
+
+    #[test]
+    fn a_delayed_sdl_stop_cannot_cancel_the_first_hid_effect() {
+        static ORDER: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+        unsafe extern "system" fn unused() -> isize { unreachable!() }
+        unsafe extern "C" fn body(_: Gamepad, _: u16, _: u16, ms: u32) -> bool {
+            lock(&ORDER).push(if ms == 0 { "stop SDL" } else { "play SDL" });
+            true
+        }
+        fn transfer(hid: bool) {
+            lock(&ORDER).push(if hid { "start HID" } else { "release HID" });
+        }
+
+        // No loader or device calls. Only the two typed rumble exports can
+        // run during these ticks. Both always succeed.
+        let mut api = Api::bind(|_| Ok(unused)).unwrap();
+        api.rumble_gamepad = body;
+        api.rumble_triggers = body;
+        let shared = Shared::default();
+        let mut thread = Thread {
+            api, shared: &shared, trigger_levels: None,
+            pads: [const { None }; PADS], sony_on_hid: false, changes: [0; PADS],
+            refused: Vec::new(), rumble_refused: false, triggers_refused: false,
+        };
+        thread.pads[1] = Some(Pad {
+            id: 9, gamepad: std::ptr::null_mut(), name: "DualSense".into(),
+            is_playstation: true, raw: Raw::default(), triggers: TriggerRumble::Unsupported,
+            rumble: Some((Motors::default(), Instant::now())),
+        });
+        shared.select_output(true, transfer);
+        shared.request(1, 9, Motors::default());
+        assert!(lock(&ORDER).is_empty());
+        thread.rumble();
+        shared.request(1, 9, Motors::default());
+        thread.rumble();
+        assert_eq!(*lock(&ORDER), ["stop SDL", "start HID"]);
+        shared.select_output(false, transfer);
+        shared.request(1, 9, Motors::default());
+        thread.rumble();
+        assert_eq!(*lock(&ORDER), ["stop SDL", "start HID", "release HID", "stop SDL"]);
+    }
+
+    #[test]
+    fn shutdown_between_ticks_waits_for_the_owner_and_rejects_late_requests() {
+        let shared = Shared::default();
+        shared.request(0, 12, Motors::default());
+        assert!(!shared.finish(|| panic!("still playing")));
+        assert!(!shared.shutdown(Duration::ZERO));
+        let mut sent = Vec::new();
+        std::thread::scope(|scope| {
+            let exit = scope.spawn(|| shared.shutdown(Duration::from_secs(2)));
+            assert!(shared.finish(|| {
+                shared.request(0, 12, Motors::default());
+                assert_eq!(lock(&shared.rumble).pending[0], None);
+                assert!(!lock(&shared.rumble).closed);
+                send_rumble((0, 0), |left, right, ms| {
+                    sent.push((left, right, ms));
+                    true
+                });
+            }));
+            assert!(exit.join().unwrap());
+        });
+        assert_eq!(sent, [(0, 0, 0)]);
+        assert!(shared.shutdown(Duration::ZERO));
     }
 
     #[test]
@@ -802,30 +1115,6 @@ mod tests {
             assert_eq!(prefer_hid(Mode::Auto, sdl), !sdl);
             assert_eq!(prefer_hid(Mode::Both, sdl), !sdl);
         }
-    }
-
-    #[test]
-    fn mapped_pads_are_visible_at_rest_and_follow_hotplug() {
-        use super::super::LastInput;
-        let shared = Arc::new(Shared {
-            pads: Mutex::new([None; PADS]),
-            rumble: Mutex::new([None; PADS]),
-        });
-        let idle = Snapshot { id: 7, state: PadState::default(), down: 0, changes: 1, is_playstation: false };
-        assert_eq!(shared.prompt_pad(), None);
-        lock(&shared.pads)[2] = Some(idle);
-        assert_eq!(shared.prompt_pad(), Some(LastInput::Pad));
-        let mut source = shared.source();
-        let (pad, id) = source.pad(2).unwrap();
-        assert_eq!(id, 7);
-        assert!(!pad.pressed());
-        lock(&shared.pads)[3] = Some(Snapshot { id: 8, is_playstation: true, ..idle });
-        assert_eq!(shared.prompt_pad(), Some(LastInput::PlayStationPad));
-        lock(&shared.pads)[3] = None;
-        assert_eq!(shared.prompt_pad(), Some(LastInput::Pad));
-        lock(&shared.pads)[2] = None;
-        assert_eq!(shared.prompt_pad(), None);
-        assert!(source.pad(2).is_none());
     }
 
     #[test]

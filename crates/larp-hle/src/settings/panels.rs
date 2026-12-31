@@ -1,27 +1,9 @@
+// VODKA Continued, 2026-12-28. Share the overlay size definition with Native.
 //! Host-only overlay settings. Launcher-visible definitions live in larp-game.
 
-use super::{Setting, Target, When, layer_default};
-use larp_game::settings::{Choice, Page};
+use super::{Setting, layer_default};
+pub(super) use larp_game::settings::MENU_SETTINGS as EXTRA;
 use larp_gpu::overlay::{self, PanelPosition};
-
-macro_rules! percentages {
-    ($($n:literal),+) => {
-        &[$(Choice { text: concat!(stringify!($n), "%"), value: $n as f64 / 100.0 }),+]
-    };
-}
-
-pub(super) const EXTRA: &[Setting] = &[
-    Setting {
-        key: "menu_scale",
-        page: Page::Picture,
-        label: "Settings menu size",
-        about: "Resize the F10 menu and its text. The menu stays centered.",
-        target: Target::PanelScale,
-        choices: percentages!(75, 80, 85, 90, 95, 100, 105, 110, 115),
-        when: When::Now,
-        env: Some("LARP_MENU_SCALE"),
-    },
-];
 
 pub(super) fn apply(def: &Setting, value: Option<f64>) {
     let value = value.unwrap_or_else(|| {

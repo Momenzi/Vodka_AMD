@@ -1,3 +1,5 @@
+// VODKA Continued, 2026-12-29. Share the offline runtime object layout and result codes with Native.
+// VODKA Continued, 2026-12-29. Share the queue and call registry with direct Native operations.
 //! XTaskQueue and XAsync: the runtime's callback queues and async-call
 //! blocks, served as the task-queue provider's object from `QueryApiImpl`.
 //!
@@ -19,6 +21,11 @@ use std::time::{Duration, Instant};
 
 use super::xgameruntime::{Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing};
 
+// Only Native has direct entry points with typed, non-byte results.
+#[allow(dead_code)]
+#[path = "xasync/direct.rs"]
+pub(super) mod direct;
+
 /// The task-queue provider; it is also the interface id titles ask for.
 pub const PROVIDER: Guid = Guid {
     data1: 0x073b_7dcb,
@@ -30,9 +37,7 @@ pub const PROVIDER: Guid = Guid {
 pub const E_PENDING: HRESULT = 0x8000_000A_u32 as i32;
 pub const E_ABORT: HRESULT = 0x8000_4004_u32 as i32;
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
-pub const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
-pub const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
-pub const E_NOT_SUFFICIENT_BUFFER: HRESULT = 0x8007_007A_u32 as i32;
+pub use super::xgameruntime::{E_INVALIDARG, E_NOT_SUFFICIENT_BUFFER, E_NOTIMPL};
 pub const E_ILLEGAL_METHOD_CALL: HRESULT = 0x8000_000E_u32 as i32;
 
 const WORK: u32 = 0;
@@ -72,6 +77,7 @@ enum TaskCallback {
     Completion(CompletionRoutine), // Captured before status publication (larp #5490).
     // Adapted from s3lverd's larp #4913. Dropping a rejected or discarded task releases its call.
     AsyncWork(Arc<Call>),
+    Direct(Box<dyn FnOnce(bool) + Send>),
     Background(Background),
 }
 
@@ -145,6 +151,18 @@ impl QueueAccounting {
     fn try_acquire_work(self: &Arc<Self>) -> Option<WorkGuard> {
         let mut term = lock(&self.term);
         if term.terminated {
+            return None;
+        }
+        term.outstanding += 1;
+        Some(WorkGuard(Some(Arc::clone(self))))
+    }
+
+    // A provider can publish inside DoWork while the scheduled task still
+    // owns its reservation. Count the serialized callback before that task
+    // can return. Never reopen an already drained queue.
+    fn continue_work(self: &Arc<Self>) -> Option<WorkGuard> {
+        let mut term = lock(&self.term);
+        if term.outstanding == 0 {
             return None;
         }
         term.outstanding += 1;
@@ -271,6 +289,7 @@ impl ScheduledTask {
             TaskCallback::Queue(callback) => callback(task.context as *mut c_void, canceled),
             TaskCallback::Completion(routine) => routine(task.context as *mut AsyncBlock),
             TaskCallback::Background(run) => run(),
+            TaskCallback::Direct(run) => run(canceled),
             TaskCallback::AsyncWork(call) => call.run_work(canceled, work),
         });
     }
@@ -312,6 +331,7 @@ impl Port {
             std::thread::spawn(move || {
                 larp_tracy::thread_name("xasync: serialized port");
                 super::placement::title_thread();
+                SERIAL_PORT.set(Arc::as_ptr(&worker));
                 loop {
                     match worker.take(1000, || false) {
                         Some(task) => {
@@ -480,6 +500,8 @@ struct CallbackFrame {
 
 thread_local! {
     static CALLBACK_STACK: RefCell<Vec<CallbackFrame>> = const { RefCell::new(Vec::new()) };
+    // A worker belongs to one port for its whole lifetime. Composite queues can share it.
+    static SERIAL_PORT: std::cell::Cell<*const Port> = const { std::cell::Cell::new(std::ptr::null()) };
 }
 
 fn in_callback<T>(queue: *const QueueAccounting, call: *const Call, run: impl FnOnce() -> T) -> T {
@@ -567,7 +589,11 @@ impl Queue {
             if port.mode == Mode::ThreadPool {
                 uses_pool = true;
             }
-            pending.extend(port.drain_for(&self.accounting));
+            // Its single worker drains a serialized port in submission order.
+            // A second drainer could overtake a callback already in progress.
+            if port.mode != Mode::Serialized {
+                pending.extend(port.drain_for(&self.accounting));
+            }
         }
         if uses_pool {
             pending.extend(POOL.drain_for(&self.accounting));
@@ -748,19 +774,32 @@ pub fn XTaskQueueTerminate(
     context: *mut c_void,
     callback: Option<TerminatedCallback>,
 ) -> HRESULT {
+    terminate(handle, wait, context, callback, false)
+}
+
+fn terminate(
+    handle: *const Queue,
+    wait: bool,
+    context: *mut c_void,
+    callback: Option<TerminatedCallback>,
+    direct: bool,
+) -> HRESULT {
     let Some(queue) = queue(handle) else {
         return E_INVALIDARG;
     };
     let accounting = Arc::clone(&queue.accounting);
-    if wait
+    let reentrant = wait
         && CALLBACK_STACK.with_borrow(|stack| {
             stack
                 .iter()
                 .any(|frame| frame.queue == Arc::as_ptr(&accounting))
-        })
-    {
+        });
+    let own_port = wait && queue.ports.iter().any(|port| Arc::as_ptr(port) == SERIAL_PORT.get());
+    if (reentrant || own_port) && !direct {
         return E_ILLEGAL_METHOD_CALL;
     }
+    // Direct callers may end their own queue. Nothing can wait for its own return.
+    let wait = wait && !reentrant && !own_port;
     let mut term_cb = callback.map(|cb| TermCallback::new(context, cb));
     {
         let mut term = lock(&accounting.term);
@@ -775,7 +814,11 @@ pub fn XTaskQueueTerminate(
     }
     let pending = queue.drain_pending_tasks();
     if !wait {
-        if !pending.is_empty() {
+        if direct {
+            for task in pending {
+                task.run(true);
+            }
+        } else if !pending.is_empty() {
             background_or_inline(Box::new(move || {
                 for task in pending {
                     task.run(true);
@@ -893,6 +936,7 @@ unsafe impl Sync for ProviderBlock {}
 
 #[derive(Default)]
 struct CallState {
+    direct: Option<direct::State>,
     active: usize,
     canceling: bool,
     claimed: Option<(HRESULT, usize)>,
@@ -913,6 +957,8 @@ struct Call {
     block: ProviderBlock,
     routine: Option<CompletionRoutine>,
     provider: Provider,
+    // Only providers registered by Begin accept Schedule and Complete.
+    accepts_work: bool,
     context: usize,
     identity: usize,
     state: Mutex<CallState>,
@@ -1052,6 +1098,8 @@ enum Registration {
     Provider(Provider),
     Background(Provider),
     HostStatus,
+    Direct,
+    DirectRun,
 }
 
 fn register(
@@ -1063,10 +1111,19 @@ fn register(
     if block.is_null() {
         return Err(E_INVALIDARG);
     }
+    // Drop an abandoned typed outcome only after unlocking the registry.
+    let _abandoned;
     let mut calls = lock(&CALLS);
-    let std::collections::hash_map::Entry::Vacant(slot) = calls.entry(block as usize) else {
-        return Err(E_INVALIDARG);
-    };
+    if let Some(previous) = calls.get(&(block as usize)) {
+        let state = lock(&previous.state);
+        if state.result.is_none() || !matches!(state.direct, Some(direct::State::Value(_))) {
+            return Err(if matches!(registration, Registration::Direct | Registration::DirectRun) {
+                E_ILLEGAL_METHOD_CALL
+            } else {
+                E_INVALIDARG
+            });
+        }
+    }
     // SAFETY: the caller supplies a live block and handle at registration.
     let (handle, user_context, routine) =
         unsafe { ((*block).queue, (*block).context, (*block).callback) };
@@ -1074,6 +1131,15 @@ fn register(
         queue: queue(handle),
         ..CallState::default()
     };
+    // Host work is not itself a queued task. Keep termination waiting for
+    // completion delivery, including delivery by cancellation. Direct Run
+    // still owes an abort callback on a queue that has already ended.
+    if !matches!(registration, Registration::Provider(_)) {
+        state.work = state.queue.as_ref().and_then(|q| q.accounting.try_acquire_work());
+        if state.work.is_none() && !matches!(registration, Registration::DirectRun) {
+            return Err(if state.queue.is_none() { E_INVALIDARG } else { E_ABORT });
+        }
+    }
     let provider = match registration {
         Registration::Provider(provider) => {
             // Admit Begin before cancellation can observe the new call.
@@ -1081,15 +1147,13 @@ fn register(
             provider
         }
         Registration::Background(provider) => provider,
-        Registration::HostStatus => {
+        Registration::HostStatus | Registration::Direct | Registration::DirectRun => {
             extern "system" fn noop(_: u32, _: *const ProviderData) -> HRESULT {
                 S_OK
             }
-            // Reserve before publishing the call to cancellation or waiters.
-            // Admission can hold the save order lock: refusal must leave the
-            // block untouched and must never call title code inline.
-            let queue = state.queue.as_ref().ok_or(E_INVALIDARG)?;
-            state.work = Some(queue.accounting.try_acquire_work().ok_or(E_ABORT)?);
+            if !matches!(registration, Registration::HostStatus) {
+                state.direct = Some(direct::State::Waiting);
+            }
             noop
         }
     };
@@ -1103,6 +1167,7 @@ fn register(
         })),
         routine,
         provider,
+        accepts_work: matches!(registration, Registration::Provider(_)),
         context: context as usize,
         identity: identity as usize,
         state: Mutex::new(state),
@@ -1111,7 +1176,7 @@ fn register(
     let (status, size) = words(block);
     size.store(0, Ordering::Release);
     status.store(E_PENDING as u32 as usize, Ordering::Release);
-    slot.insert(call.clone());
+    _abandoned = calls.insert(block as usize, call.clone());
     calls.insert(call.block.0.get() as usize, call.clone());
     Ok(call)
 }
@@ -1146,6 +1211,9 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
     let Some(call) = call(block) else {
         return E_INVALIDARG;
     };
+    if !call.accepts_work {
+        return E_INVALIDARG;
+    }
     let state = lock(&call.state);
     if state.claimed.is_some() || state.canceling {
         return E_ABORT;
@@ -1164,7 +1232,7 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
 /// Records the result (the first one wins), wakes waiters and queues the
 /// completion routine on the block's completion port.
 pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
-    if let Some(call) = call(block) {
+    if let Some(call) = call(block).filter(|call| call.accepts_work) {
         complete_call(&call, result, required_size);
     }
 }
@@ -1183,7 +1251,7 @@ struct Completion {
 }
 
 impl Completion {
-    fn deliver(self) {
+    fn deliver(mut self) {
         if let Some(routine) = self.routine {
             let block = self.address as *mut AsyncBlock;
             let task = Task::completion(block, routine);
@@ -1191,6 +1259,17 @@ impl Completion {
             // reference through the inline callback on queue refusal.
             if let Some(queue) = &self.queue {
                 if queue.submit(COMPLETION, 0, task) != S_OK {
+                    let port = &queue.ports[COMPLETION as usize];
+                    if port.mode == Mode::Serialized
+                        && let Some(work) = self.work.take().or_else(|| queue.accounting.continue_work())
+                    {
+                        // This call was accepted before termination. Hand its reservation
+                        // to the one worker instead of overtaking an earlier completion.
+                        let task = Task::completion(block, routine);
+                        lock(&port.tasks).push_back(ScheduledTask { task, work });
+                        port.ready.notify_one();
+                        return;
+                    }
                     in_callback(Arc::as_ptr(&queue.accounting), std::ptr::null(), || {
                         routine(block)
                     });
@@ -1226,7 +1305,7 @@ fn publish_call(call: &Call, result: HRESULT, required_size: usize) -> Option<Co
             return None;
         }
     }
-    let cleanup_now = status_only && !state.consumed;
+    let cleanup_now = state.direct.is_some() || (status_only && !state.consumed);
     drop(state);
     Some(call.publish(result, required_size, cleanup_now))
 }
@@ -1244,7 +1323,7 @@ impl Call {
         // Publish the caller's status last: it may immediately free the block.
         let mut calls = lock(&CALLS);
         let mut state = lock(&self.state);
-        if release_now {
+        if release_now && !matches!(state.direct, Some(direct::State::Value(_))) {
             calls.remove(&self.caller);
         }
         for block in [self.block.0.get(), self.caller as *mut AsyncBlock] {
@@ -1310,7 +1389,10 @@ pub fn XAsyncCancel(block: *mut AsyncBlock) {
     if let Some(call) = call(block) {
         {
             let mut state = lock(&call.state);
-            if state.claimed.is_some() || state.canceling {
+            if state.claimed.is_some()
+                || state.canceling
+                || matches!(state.direct, Some(direct::State::Running | direct::State::Value(_)))
+            {
                 return;
             }
             state.canceling = true;
@@ -1348,7 +1430,7 @@ pub fn XAsyncGetResult(
     let Some(call) = calls.get(&(block as usize)).cloned() else {
         return E_ILLEGAL_METHOD_CALL;
     };
-    if call.identity != identity as usize {
+    if call.identity != identity as usize || lock(&call.state).direct.is_some() {
         return E_INVALIDARG;
     }
     if buffer_size < size || buffer.is_null() {
@@ -1451,7 +1533,7 @@ pub fn pending_with(
 
 // Adapted from pLexiiCoGrapher's VODKA #1391. Cancellation can release the
 // provider's reference and recycle the block while the dialog is still open.
-fn spawn_pending_with(
+pub(super) fn spawn_pending_with(
     block: *mut AsyncBlock,
     identity: *const c_void,
     bytes: Arc<Mutex<Vec<u8>>>,
@@ -1491,6 +1573,14 @@ fn spawn_pending_with(
     };
     let worker_call = Arc::clone(&call);
     let launched = spawn(Box::new(move || {
+        // Cancellation before dispatch must not open a dialog. Release the
+        // lock before work so cancellation during a dialog remains possible.
+        {
+            let state = lock(&worker_call.state);
+            if state.claimed.is_some() || state.canceling {
+                return;
+            }
+        }
         larp_tracy::thread_name("xasync: asynchronous work");
         // Its completion can run the title's callback on this thread.
         super::placement::title_thread();
@@ -1728,6 +1818,7 @@ static VTABLE: Methods<31> = Methods([
 ]);
 
 #[cfg(test)]
+#[path = "xasync/tests"]
 mod tests {
     use super::*;
     use std::sync::Barrier;
@@ -1814,6 +1905,107 @@ mod tests {
             probe
         }
     }
+
+    #[test]
+    fn reentrant_completion_cannot_overtake_a_serialized_callback_during_termination() {
+        use std::ptr::{null, null_mut};
+        use std::sync::mpsc::{channel, Receiver, Sender};
+        struct Gate(Sender<()>, Mutex<Receiver<()>>);
+        impl Gate {
+            fn pause(&self) {
+                let _ = self.0.send(());
+                let _ = lock(&self.1).recv_timeout(Duration::from_secs(5));
+            }
+        }
+        extern "system" fn first(context: *mut c_void, _: bool) {
+            // SAFETY: the fixture owns both gates through termination.
+            unsafe { &*context.cast::<Gate>() }.pause();
+        }
+        extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+            // SAFETY: the runtime owns the provider block and the test owns its gate.
+            let data = unsafe { &*data };
+            if op == OP_DO_WORK {
+                // SAFETY: the gate stays live until both callbacks return.
+                let gate = unsafe { &*data.context.cast::<Gate>() };
+                gate.pause();
+                XAsyncComplete(data.block, S_OK, 1);
+                let _ = gate.0.send(());
+                return E_PENDING;
+            }
+            S_OK
+        }
+        let mut block = AsyncBlock { queue: null(), context: null_mut(), callback: None, internal: [0; 4] };
+        assert_eq!(XTaskQueueCreate(1, 2, &mut block.queue), S_OK);
+        let probe = StatusProbe::attach(&mut block);
+        let (a, entered) = channel();
+        let (release_a, resume_a) = channel();
+        let earlier = Gate(a, Mutex::new(resume_a));
+        let (b, stage) = channel();
+        let (release_b, resume_b) = channel();
+        let next = Gate(b, Mutex::new(resume_b));
+        let limit = Duration::from_secs(5);
+        let q = block.queue;
+        assert_eq!(XTaskQueueSubmitDelayedCallback(q, COMPLETION, 0, (&raw const earlier).cast_mut().cast(), Some(first)), S_OK);
+        entered.recv_timeout(limit).unwrap();
+        assert_eq!(XAsyncBegin(&mut block, (&raw const next).cast_mut().cast(), null(), null(), Some(provider)), S_OK);
+        assert_eq!(XAsyncSchedule(&mut block, 0), S_OK);
+        stage.recv_timeout(limit).unwrap();
+        assert_eq!(XTaskQueueTerminate(q, false, null_mut(), None), S_OK);
+        release_b.send(()).unwrap();
+        stage.recv_timeout(limit).unwrap();
+        let early = lock(&probe.completions).len();
+        release_a.send(()).unwrap();
+        assert_eq!(XTaskQueueTerminate(q, true, null_mut(), None), S_OK);
+        assert_eq!(early, 0);
+        assert_eq!(*lock(&probe.completions), [(S_OK, true)]);
+        assert_eq!(result(&mut block, null(), &mut 0u8), S_OK);
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn dialog_reservation_ends_with_the_winning_callback_even_on_cancel() {
+        use std::ptr::{null, null_mut};
+        use std::sync::mpsc::channel;
+        for cancel in [false, true] {
+            let mut block = manual_block();
+            let probe = StatusProbe::attach(&mut block);
+            let accounting = queue(block.queue).unwrap().accounting.clone();
+            let (start, started) = channel();
+            let (release, resume) = channel();
+            let mut thread = None;
+            assert_eq!(spawn_pending_with(&mut block, null(), Arc::default(), move || {
+                start.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(Vec::new())
+            }, |job| {
+                thread = Some(std::thread::spawn(job));
+                Ok(())
+            }), S_OK);
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            let handle = block.queue as usize;
+            let waiter = std::thread::spawn(move || XTaskQueueTerminate(handle as *const Queue, true, null_mut(), None));
+            let (term, _) = accounting.term_cv.wait_timeout_while(
+                lock(&accounting.term), Duration::from_secs(5), |t| !t.terminated,
+            ).unwrap_or_else(|e| e.into_inner());
+            assert!(term.terminated);
+            assert_eq!(term.outstanding, 1);
+            drop(term);
+            assert!(!waiter.is_finished());
+            if cancel {
+                XAsyncCancel(&mut block);
+                assert_eq!(lock(&accounting.term).outstanding, 0);
+            }
+            release.send(()).unwrap();
+            thread.unwrap().join().unwrap();
+            assert_eq!(waiter.join().unwrap(), S_OK);
+            let expected = if cancel { E_ABORT } else { S_OK };
+            assert_eq!(*lock(&probe.completions), [(expected, true)]);
+            assert_eq!(pending_with(&mut block, null(), || unreachable!()), E_ABORT);
+            assert_eq!(XAsyncGetStatus(&mut block, false), expected);
+            XTaskQueueCloseHandle(block.queue);
+        }
+    }
+
 
     #[test]
     fn pending_status_termination_waits_through_refused_manual_completion() {

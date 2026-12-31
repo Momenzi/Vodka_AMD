@@ -402,49 +402,9 @@ fn gb(bytes: u64) -> f64 {
     bytes as f64 / f64::from(1u32 << 30)
 }
 
-fn architecture(adapter: &str) -> &'static str {
-    let lower = adapter.trim_end_matches('\0').to_ascii_lowercase();
-    // Workstation model numbers overlap multiple GeForce generations.
-    if lower.contains("rtx") {
-        for word in lower.split_ascii_whitespace() {
-            match word {
-                "blackwell" => return "blackwell",
-                "ada" => return "ada",
-                "quadro" => return "turing",
-                _ => {}
-            }
-        }
-    }
-    if let Some((_, suffix)) = lower.split_once("rx") {
-        let model = suffix.trim_start().as_bytes();
-        if model.iter().take_while(|b| b.is_ascii_digit()).count() == 4 {
-            return match model[0] {
-                b'6' => "rdna2",
-                b'7' => "rdna3",
-                b'9' => "rdna4",
-                _ => "unknown",
-            };
-        }
-    }
-    let name = lower.replace(' ', "");
-    for (model, arch) in [
-        ("titanrtx", "turing"),
-        ("rtxa", "ampere"),
-        ("rtx2050", "ampere"),
-        ("rtx20", "turing"),
-        ("gtx16", "turing"),
-        ("rtx30", "ampere"),
-        ("rtx40", "ada"),
-        ("rtx50", "blackwell"),
-        ("intel(r)arc", "arc"),
-        ("intelarc", "arc"),
-    ] {
-        if name.contains(model) {
-            return arch;
-        }
-    }
-    "unknown"
-}
+#[path = "adapter.rs"]
+mod adapter;
+use adapter::architecture;
 
 // Keep both classifications and the logged numbers on a single sample.
 #[derive(Debug, PartialEq)]
@@ -592,7 +552,7 @@ fn current_arch() -> &'static str {
 /// Whether the card is not one known to have FP8, which DLSS presets L and M are made for: an RTX
 /// 20 or 30 has none.
 pub(crate) fn without_fp8() -> bool {
-    !matches!(current_arch(), "ada" | "blackwell")
+    adapter::without_fp8(current_arch())
 }
 
 // Let frame generation, neural rendering and the in-world budget settle.
@@ -607,8 +567,13 @@ impl Diagnosis {
             Self::Measuring => return None,
             Self::VramFull { usage, fix } => ("VRAM is full".into(), usage.map(Usage::figure), fix.advice()),
             Self::LowMemory { left, shared } => {
-                let what = if shared { "Shared GPU memory is low" } else { "System memory is low" };
-                (what.into(), Some(format!("{:.1} GB left", gb(left))), "Close background apps")
+                // The limit is for RAM and pagefile together: RAM alone can have plenty of room.
+                let (what, tip) = if shared {
+                    ("Shared GPU memory is low", "Close background apps")
+                } else {
+                    ("Windows memory limit nearly reached", "Close apps, or see PC recommendations in the launcher")
+                };
+                (what.into(), Some(format!("{:.1} GB left", gb(left))), tip)
             }
             Self::CompilingShaders { left } => (
                 "Preparing shaders".into(),
@@ -865,8 +830,8 @@ impl Cause {
                 (headline, detail)
             }
             Self::LowCommit { left } => (
-                format!("System memory is low, {:.1} GB left", gb(left)),
-                "The game may stutter or crash. Close background apps or free up disk space.".into(),
+                format!("Windows memory limit nearly reached, {:.1} GB left", gb(left)),
+                "The game may crash even if memory looks free. Close apps, or see PC recommendations in the launcher.".into(),
             ),
             Self::SharedFull { usage } => (
                 format!("Shared GPU memory nearly full, {}", usage.figure()),
@@ -1879,7 +1844,7 @@ mod tests {
             assert!(text.chars().any(|ch| ch.is_ascii_lowercase()), "{text:?}");
             for word in text.split(|c: char| !c.is_ascii_alphabetic()).filter(|word| word.len() > 1) {
                 assert!(
-                    matches!(word, "CPU" | "GPU" | "VRAM" | "FPS" | "GB") || word != word.to_ascii_uppercase(),
+                    matches!(word, "CPU" | "GPU" | "VRAM" | "FPS" | "GB" | "PC") || word != word.to_ascii_uppercase(),
                     "{text}"
                 );
             }

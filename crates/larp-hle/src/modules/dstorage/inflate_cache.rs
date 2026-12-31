@@ -563,7 +563,11 @@ pub(super) fn recover(request: &Request, source: &[u8], out: &mut [u8]) -> Resul
     retry_archive(
         source,
         out,
-        entry.id.as_ref().and_then(super::store::FileId::basename),
+        entry
+            .id
+            .as_ref()
+            .map(super::store::FileId::archive_name)
+            .as_deref(),
         request.offset,
         entry.length.or_else(|| entry.file.metadata().ok().map(|m| m.len())),
         |buf, at| read_retry(&entry.file, buf, at),

@@ -39,11 +39,33 @@ fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     larp_core::logging::flush();
     larp_loader::print_crash(&gpu_failure(what));
-    super::gameinput::shutdown();
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
+    shutdown_before_gpu_terminate();
     // SAFETY: ends our own process.
     unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };
     unreachable!("the process has ended")
+}
+
+// Save drainage adapted from iTwiixZ / vodka-rdna 42a9b9f7 (GPL-3.0-or-later).
+fn shutdown_before_gpu_terminate() {
+    super::gameinput::shutdown();
+    super::xgamesave::shutdown();
+}
+
+#[test]
+fn gpu_shutdown_drains_idle_saves() {
+    // Shutdown permanently closes the process-wide save queue.
+    const CHILD: &str = "LARP_TEST_GPU_SHUTDOWN_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        shutdown_before_gpu_terminate();
+        return;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("gpu_shutdown_drains_idle_saves")
+        .env(CHILD, "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
 
 /// Keeps the host's translations of the title's shaders in `dir` (a

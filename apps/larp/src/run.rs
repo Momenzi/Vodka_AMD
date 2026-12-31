@@ -349,12 +349,17 @@ pub fn run(
     }
     // On unless 0. The handler only counts; the stall observer's thread asks for what to log.
     if std::env::var("LARP_SCRIPT_GUARD").is_ok_and(|value| value.trim() == "0") {
-        tracing::info!("script guard off");
-    } else if larp_loader::enable_script_guard(&hash, image.base()) {
-        larp_hle::modules::d3d12x::notices_from(larp_loader::script_guard_notice);
-        tracing::info!("script guard on");
+        tracing::info!("script guard off (LARP_SCRIPT_GUARD=0)");
     } else {
-        tracing::info!("script guard off: not the title image it knows");
+        if larp_loader::enable_script_guard(&hash, image.base()) {
+            larp_hle::modules::d3d12x::notices_from(larp_loader::script_guard_notice);
+            tracing::info!("script guard on");
+        } else {
+            tracing::info!("script guard off: not the title image it knows");
+        }
+        if larp_loader::enable_script_list_guard(&hash, image.base()) {
+            tracing::info!("script missing-list guard on");
+        }
     }
     larp_loader::report_script_faults(&hash, image.base(), larp_gpu::list::dstorage_backlog);
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
@@ -425,7 +430,8 @@ pub fn run(
     crate::hooks::letterbox(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);
-    crate::record_room::install(&hash, image.base());
+    // SAFETY: the hash is of this mapped image and the title has not started.
+    unsafe { crate::record_room::install(&hash, image.base()) }.map_err(anyhow::Error::msg)?;
     crate::weather::install(&hash, image.base());
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;

@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-28. Use Normal's seven F10 tabs, layout and controls in Native.
 //! The title's graphics settings the layer offers the player (the
 //! settings file and the menu over the game, `larp_hle::settings`):
 //! where each lies in the title's settings block, its type, the values
@@ -8,6 +9,9 @@
 //! +0x450, whose graphics part is at +0x460, its advanced graphics part
 //! at +0x4E0 and its video part at +0x628. Offsets here are of the
 //! block, as read in the title's code.
+
+/// The title's own 30 FPS cap stays overridden even without an explicit preference.
+pub const DEFAULT_FRAME_RATE: u32 = 60;
 
 /// The size of a settings block.
 pub const BLOCK_SIZE: usize = 0x6F8;
@@ -510,6 +514,36 @@ pub fn size_of(v: f64) -> (u32, u32) {
     ((n >> 16) as u32, (n & 0xFFFF) as u32)
 }
 
+// VODKA Continued, 2026-12-28. Adapt Sinkleberg's Native resolution support from #446.
+// https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/2b9d225b324ad83f509d78e513712018cde08bbd
+/// Output presets understood by both renderers and their launchers.
+pub const RESOLUTIONS: &[Choice] = &[
+    c("5120x2160", size(5120, 2160)),
+    c("5120x1440", size(5120, 1440)),
+    c("3840x2400", size(3840, 2400)),
+    c("3840x2160", size(3840, 2160)),
+    c("3840x1600", size(3840, 1600)),
+    c("3840x1080", size(3840, 1080)),
+    c("3440x1440", size(3440, 1440)),
+    c("2880x1920", size(2880, 1920)),
+    c("2880x1800", size(2880, 1800)),
+    c("2560x1600", size(2560, 1600)),
+    c("2560x1440", size(2560, 1440)),
+    c("2560x1080", size(2560, 1080)),
+    c("2160x1440", size(2160, 1440)),
+    c("1920x1200", size(1920, 1200)),
+    c("1920x1080", size(1920, 1080)),
+    c("1680x1050", size(1680, 1050)),
+    c("1664x936", size(1664, 936)),
+    c("1600x1200", size(1600, 1200)),
+    c("1600x900", size(1600, 900)),
+    c("1440x1080", size(1440, 1080)),
+    c("1440x900", size(1440, 900)),
+    c("1280x960", size(1280, 960)),
+    c("1280x800", size(1280, 800)),
+    c("1280x720", size(1280, 720)),
+];
+
 /// The output sizes in the title's own fixed mode list (all 16:9). Any
 /// other size of the Resolution option needs `larp-ultrawide`'s
 /// any-resolution patches to be shown at that size.
@@ -986,32 +1020,7 @@ pub const SETTINGS: &[Setting] = &[
         // patches for them, which put the size in the list and give the
         // camera, the UI and the render pools its aspect.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
-        choices: &[
-            c("5120x2160", size(5120, 2160)),
-            c("5120x1440", size(5120, 1440)),
-            c("3840x2400", size(3840, 2400)),
-            c("3840x2160", size(3840, 2160)),
-            c("3840x1600", size(3840, 1600)),
-            c("3840x1080", size(3840, 1080)),
-            c("3440x1440", size(3440, 1440)),
-            c("2880x1920", size(2880, 1920)),
-            c("2880x1800", size(2880, 1800)),
-            c("2560x1600", size(2560, 1600)),
-            c("2560x1440", size(2560, 1440)),
-            c("2560x1080", size(2560, 1080)),
-            c("2160x1440", size(2160, 1440)),
-            c("1920x1200", size(1920, 1200)),
-            c("1920x1080", size(1920, 1080)),
-            c("1680x1050", size(1680, 1050)),
-            c("1664x936", size(1664, 936)),
-            c("1600x1200", size(1600, 1200)),
-            c("1600x900", size(1600, 900)),
-            c("1440x1080", size(1440, 1080)),
-            c("1440x900", size(1440, 900)),
-            c("1280x960", size(1280, 960)),
-            c("1280x800", size(1280, 800)),
-            c("1280x720", size(1280, 720)),
-        ],
+        choices: RESOLUTIONS,
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
         env: Some("LARP_RESOLUTION"),
     },
@@ -2985,6 +2994,33 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
 ];
+
+/// Interpret LARP_RAIN_FIX the same way at hook installation and in F10.
+pub fn rain_fix_default(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| {
+        v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
+    })
+}
+
+macro_rules! percentages {
+    ($($n:literal),+) => {
+        &[$(Choice { text: concat!(stringify!($n), "%"), value: $n as f64 / 100.0 }),+]
+    };
+}
+
+/// Shared in-game definitions outside the desktop launcher's settings list.
+pub const MENU_SCALE: Setting = Setting {
+    key: "menu_scale",
+    page: Page::Picture,
+    label: "Settings menu size",
+    about: "Resize the F10 menu and its text. The menu stays centered.",
+    target: Target::PanelScale,
+    choices: percentages!(75, 80, 85, 90, 95, 100, 105, 110, 115),
+    when: When::Now,
+    env: Some("LARP_MENU_SCALE"),
+};
+
+pub const MENU_SETTINGS: &[Setting] = &[MENU_SCALE];
 
 #[cfg(test)]
 mod tests {

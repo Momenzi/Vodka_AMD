@@ -37,11 +37,12 @@
 //! carry ([`crate::reflex`]), so the constants and the present match.
 
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
 use windows::core::Interface;
 
@@ -78,6 +79,12 @@ const BUFFER_MOTION_VECTORS: u32 = 1;
 const BUFFER_HUDLESS: u32 = 2;
 /// Streamline 2.14.16 sl_core_types.h, kBufferTypeBidirectionalDistortionField.
 const BUFFER_DISTORTION: u32 = 50;
+/// Streamline 2.14.16 sl_core_types.h, kBufferTypeBackbuffer.
+const BUFFER_BACKBUFFER: u32 = 53;
+
+/// Bounded wait for Streamline's DLSS-G inputs-processing completion fence
+/// before switching DLSS-G from async (`eOn`) to synchronous (`eOff`) present.
+const QUIESCE_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// `ResourceLifecycle::eOnlyValidNow`: Streamline copies the resource on
 /// the list it is tagged with.
@@ -143,12 +150,26 @@ struct Viewport {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Extent {
     pub top: u32,
     pub left: u32,
     pub width: u32,
     pub height: u32,
+}
+
+impl Extent {
+    #[inline]
+    pub(crate) const fn is_valid(self) -> bool {
+        self.width > 0 && self.height > 0
+    }
+
+    #[inline]
+    pub(crate) const fn fits_within(self, tex_width: u32, tex_height: u32) -> bool {
+        self.is_valid()
+            && self.left.saturating_add(self.width) <= tex_width
+            && self.top.saturating_add(self.height) <= tex_height
+    }
 }
 
 #[repr(C)]
@@ -1081,6 +1102,7 @@ pub(crate) fn set_constants(frame: u64, constants: &Constants) -> bool {
     let Some(api) = api() else { return false };
     let Some(token) = token(api, frame) else { return false };
     let viewport = viewport();
+    let _sync = dlssg_sync();
     // SAFETY: constants of the SDK's layout and a token Streamline gave.
     let result = unsafe { (api.set_constants)(constants, token, &viewport) };
     said("slSetConstants", result);
@@ -1095,24 +1117,55 @@ pub(crate) struct Tag<'a> {
     pub extent: Extent,
 }
 
+const RESOURCE_TAG_GUID: Guid = Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]);
+
+fn empty_tag() -> ResourceTag {
+    ResourceTag {
+        base: Base::new(RESOURCE_TAG_GUID, 1),
+        resource: std::ptr::null_mut(),
+        kind: 0,
+        lifecycle: ONLY_VALID_NOW,
+        extent: Extent::default(),
+    }
+}
+
+/// Optional `kBufferTypeBackbuffer` tag carrying the active backbuffer extent
+/// (null resource pointer per Streamline 2.14.16 ProgrammingGuideDLSS_G.md §5.2)
+/// so `dlfgPresent.cpp:sanitizeResourceExtent` never receives a `0 x 0` extent.
+fn backbuffer_tag(extent: Extent) -> Option<ResourceTag> {
+    extent.is_valid().then(|| ResourceTag {
+        base: Base::new(RESOURCE_TAG_GUID, 1),
+        resource: std::ptr::null_mut(),
+        kind: BUFFER_BACKBUFFER,
+        lifecycle: ONLY_VALID_NOW,
+        extent,
+    })
+}
+
 /// Tags frame `frame`'s depth, motion vectors and (if there is one) its
 /// HUD-less picture on `list`, which runs before its present: Streamline
-/// copies each there.
+/// copies each there. Rejects zero or out-of-bounds extents before calling
+/// into Streamline.
 pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>, distortion: Option<Tag>) -> bool {
     let Some(api) = api() else { return false };
     let Some(token) = token(api, frame) else { return false };
-    let resource = |t: &Tag| {
+    let resource = |t: &Tag| -> Option<Resource> {
         // SAFETY: a live texture of ours.
         let desc = unsafe { t.texture.GetDesc() };
-        Resource {
+        let width = u32::try_from(desc.Width).ok()?;
+        let height = desc.Height;
+        if !t.extent.fits_within(width, height) {
+            return None;
+        }
+        Some(Resource {
             base: Base::new(Guid(0x3a9d70cf, 0x2418, 0x4b72, [0x83, 0x91, 0x13, 0xf8, 0x72, 0x1c, 0x72, 0x61]), 1),
             kind: 0,
             native: t.texture.as_raw(),
             memory: std::ptr::null_mut(),
             view: std::ptr::null_mut(),
             state: t.state,
-            width: desc.Width as u32,
-            height: desc.Height,
+            width,
+            height,
             native_format: desc.Format.0 as u32,
             mip_levels: u32::from(desc.MipLevels),
             array_layers: u32::from(desc.DepthOrArraySize),
@@ -1121,25 +1174,33 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
             usage: 0,
             internal_flags: 0,
             reserved: 0,
-        }
+        })
     };
+    let (Some(depth_res), Some(vectors_res)) = (resource(&depth), resource(&vectors)) else {
+        static SAID_INVALID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID_INVALID.swap(true, Relaxed) {
+            tracing::warn!(
+                depth = ?depth.extent,
+                vectors = ?vectors.extent,
+                "Streamline: skipping tag with invalid/zero resource extent (said once)"
+            );
+        }
+        return false;
+    };
+    let hudless_res = hudless.as_ref().and_then(|h| resource(h).map(|r| (r, h.extent)));
+    let distortion_res = distortion.as_ref().and_then(|d| resource(d).map(|r| (r, d.extent)));
+    let backbuffer = hudless_res.as_ref().and_then(|(_, ext)| backbuffer_tag(*ext));
     let mut inputs = [
-        Some((resource(&depth), BUFFER_DEPTH, depth.extent)),
-        Some((resource(&vectors), BUFFER_MOTION_VECTORS, vectors.extent)),
-        hudless.as_ref().map(|h| (resource(h), BUFFER_HUDLESS, h.extent)),
-        distortion.as_ref().map(|d| (resource(d), BUFFER_DISTORTION, d.extent)),
+        Some((depth_res, BUFFER_DEPTH, depth.extent)),
+        Some((vectors_res, BUFFER_MOTION_VECTORS, vectors.extent)),
+        hudless_res.map(|(r, ext)| (r, BUFFER_HUDLESS, ext)),
+        distortion_res.map(|(r, ext)| (r, BUFFER_DISTORTION, ext)),
     ];
-    let mut tags = std::array::from_fn::<ResourceTag, 4, _>(|_| ResourceTag {
-        base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
-        resource: std::ptr::null_mut(),
-        kind: 0,
-        lifecycle: ONLY_VALID_NOW,
-        extent: Extent::default(),
-    });
+    let mut tags = std::array::from_fn::<ResourceTag, 5, _>(|_| empty_tag());
     let mut count = 0usize;
     for (r, kind, extent) in inputs.iter_mut().flatten() {
         tags[count] = ResourceTag {
-            base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
+            base: Base::new(RESOURCE_TAG_GUID, 1),
             resource: r,
             kind: *kind,
             lifecycle: ONLY_VALID_NOW,
@@ -1147,12 +1208,60 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
         };
         count += 1;
     }
+    if let Some(bb) = backbuffer {
+        tags[count] = bb;
+        count += 1;
+    }
     let viewport = viewport();
+    let _sync = dlssg_sync();
     // SAFETY: tags of the SDK's layout over stack resources alive for the call;
     // an open list of ours.
     let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count as u32, list.as_raw()) };
     said("slSetTagForFrame", result);
     result == 0
+}
+
+/// Tags only the active backbuffer extent (`kBufferTypeBackbuffer` with a null
+/// resource pointer) when no HUD-less picture was available for `tag()`.
+pub(crate) fn tag_backbuffer(frame: u64, list: &ID3D12GraphicsCommandList, extent: Extent) -> bool {
+    let Some(bb) = backbuffer_tag(extent) else { return false };
+    let Some(api) = api() else { return false };
+    let Some(token) = token(api, frame) else { return false };
+    let viewport = viewport();
+    let _sync = dlssg_sync();
+    // SAFETY: a valid backbuffer extent tag and an open list of ours.
+    let result = unsafe { (api.set_tag_for_frame)(token, &viewport, &bb, 1, list.as_raw()) };
+    said("slSetTagForFrame", result);
+    result == 0
+}
+
+/// Clears Streamline's DLSS-G resource tags (null resource pointers, per
+/// ProgrammingGuideDLSS_G.md §5.2 / §17.0) when pausing or disabling DLSS-G.
+pub(crate) fn clear_tags(frame: u64) {
+    if frame == 0 {
+        return;
+    }
+    let Some(api) = api() else { return };
+    let Some(token) = token(api, frame) else { return };
+    const KINDS: [u32; 5] = [
+        BUFFER_DEPTH,
+        BUFFER_MOTION_VECTORS,
+        BUFFER_HUDLESS,
+        BUFFER_DISTORTION,
+        BUFFER_BACKBUFFER,
+    ];
+    let tags = KINDS.map(|kind| ResourceTag {
+        base: Base::new(RESOURCE_TAG_GUID, 1),
+        resource: std::ptr::null_mut(),
+        kind,
+        lifecycle: ONLY_VALID_NOW,
+        extent: Extent::default(),
+    });
+    let viewport = viewport();
+    let _sync = dlssg_sync();
+    // SAFETY: null resource tags instruct Streamline to release held tag references.
+    let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+    said("slSetTagForFrame", result);
 }
 
 // Adapted from larp-more-better v0.8.0 (b72e757d06, GPL-3.0-or-later).
@@ -1201,12 +1310,189 @@ pub(crate) fn normalize_dlssg_formats(color: DXGI_FORMAT, mvec: DXGI_FORMAT, dep
     }
 }
 
-// Present and resize serialize SDK calls. Snapshot the mode and formats as
-// one value without holding the lock across Streamline callbacks.
-static GIVEN: Mutex<(u32, Option<DlssgFormats>)> = Mutex::new((0, None));
+fn current_thread_token() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    thread_local! {
+        static TOKEN: u64 = NEXT.fetch_add(1, Relaxed);
+    }
+    TOKEN.with(|&id| id)
+}
 
-fn given() -> std::sync::MutexGuard<'static, (u32, Option<DlssgFormats>)> {
-    GIVEN.lock().unwrap_or_else(|e| e.into_inner())
+/// Tracks which OS thread currently owns the presenting critical section
+/// (`Host::present` under `self.presenter`). `slDLSSGGetState` is NOT thread
+/// safe and must be synchronized with the present thread (`sl_dlss_g.h`);
+/// any caller outside the active present scope receives the cached snapshot.
+struct PresentThreadGate {
+    owner: AtomicU64,
+}
+
+impl PresentThreadGate {
+    const fn new() -> Self {
+        Self { owner: AtomicU64::new(0) }
+    }
+
+    fn enter(&self, token: u64) -> u64 {
+        self.owner.swap(token, AcqRel)
+    }
+
+    fn leave(&self, previous: u64) {
+        self.owner.store(previous, Release);
+    }
+
+    fn is_owner(&self, token: u64) -> bool {
+        let owner = self.owner.load(Acquire);
+        owner != 0 && owner == token
+    }
+}
+
+static PRESENT_THREAD: PresentThreadGate = PresentThreadGate::new();
+
+/// RAII scope marking the current thread as the active Streamline presenting
+/// thread while `Host::present` holds `self.presenter`.
+pub(crate) struct PresentThreadScope {
+    previous: u64,
+}
+
+impl Drop for PresentThreadScope {
+    fn drop(&mut self) {
+        PRESENT_THREAD.leave(self.previous);
+    }
+}
+
+pub(crate) fn enter_present_thread() -> PresentThreadScope {
+    PresentThreadScope { previous: PRESENT_THREAD.enter(current_thread_token()) }
+}
+
+#[cfg(test)]
+fn in_present_thread() -> bool {
+    PRESENT_THREAD.is_owner(current_thread_token())
+}
+
+/// Serializes Streamline's non-thread-safe DLSS-G SDK calls (`slDLSSGSetOptions`,
+/// `slDLSSGGetState`, `slSetConstants`, `slSetTagForFrame`) against each other
+/// and against `IDXGISwapChain::Present`. Never held across blocking fence waits
+/// or `host.submitted`.
+struct DlssgSync {
+    given_key: u32,
+    given_formats: Option<DlssgFormats>,
+    last_state: Option<(u32, u32, u32)>,
+    /// Borrowed `ID3D12Fence*` and fence value reported by `slDLSSGGetState`
+    /// (`inputsProcessingCompletionFence`), waited on outside `DLSSG_SYNC`.
+    completion_fence: usize,
+    completion_value: u64,
+    async_active: bool,
+}
+
+impl DlssgSync {
+    const fn new() -> Self {
+        Self {
+            given_key: 0,
+            given_formats: None,
+            last_state: None,
+            completion_fence: 0,
+            completion_value: 0,
+            async_active: false,
+        }
+    }
+}
+
+static DLSSG_SYNC: Mutex<DlssgSync> = Mutex::new(DlssgSync::new());
+
+fn dlssg_sync() -> MutexGuard<'static, DlssgSync> {
+    DLSSG_SYNC.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Runs `f` serialized under `lock`.
+fn run_serialized<T, R>(lock: &Mutex<T>, f: impl FnOnce() -> R) -> R {
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
+/// Runs `f` serialized against Streamline DLSS-G options/state/tag calls when
+/// Streamline owns the proxy swap chain. Zero overhead when Streamline is off.
+pub(crate) fn present_sync<R>(f: impl FnOnce() -> R) -> R {
+    if !active() {
+        return f();
+    }
+    run_serialized(&DLSSG_SYNC, f)
+}
+
+/// Minimum supported backbuffer width/height reported by `slDLSSGGetState`
+/// (`minWidthOrHeight`, 0 until reported).
+static MIN_EXTENT: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn dlssg_min_extent() -> u32 {
+    MIN_EXTENT.load(Relaxed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FenceWaitOutcome {
+    Completed,
+    DeviceRemoved,
+    TimedOut,
+}
+
+fn wait_fence_bounded(
+    target: u64,
+    deadline: Instant,
+    mut now: impl FnMut() -> Instant,
+    mut observe: impl FnMut() -> u64,
+    mut sleep: impl FnMut(Duration),
+) -> FenceWaitOutcome {
+    loop {
+        let at = now();
+        let value = observe();
+        if value == u64::MAX {
+            return FenceWaitOutcome::DeviceRemoved;
+        }
+        if value >= target {
+            return FenceWaitOutcome::Completed;
+        }
+        if at >= deadline {
+            return FenceWaitOutcome::TimedOut;
+        }
+        sleep((deadline - at).min(Duration::from_micros(200)));
+    }
+}
+
+/// Drains Streamline's DLSS-G inputs-processing completion fence (bounded, with
+/// no locks held) and clears stale resource tags before switching DLSS-G from
+/// async (`eOn`) to synchronous (`eOff`) presentation.
+pub(crate) fn quiesce_before_off(frame: u64) {
+    if !active() {
+        return;
+    }
+    let (fence_ptr, fence_val, was_async) = {
+        let mut sync = dlssg_sync();
+        let info = (sync.completion_fence, sync.completion_value, sync.async_active);
+        sync.completion_value = 0;
+        sync.async_active = false;
+        info
+    };
+    if was_async && fence_ptr != 0 && fence_val > 0 {
+        let raw = fence_ptr as *mut c_void;
+        // SAFETY: Streamline owns `inputsProcessingCompletionFence` for the
+        // lifetime of the DLSS-G plugin; borrowing does not affect refcount.
+        if let Some(fence) = unsafe { ID3D12Fence::from_raw_borrowed(&raw) } {
+            let start = Instant::now();
+            let deadline = start.checked_add(QUIESCE_TIMEOUT).unwrap_or(start);
+            let outcome = wait_fence_bounded(
+                fence_val,
+                deadline,
+                Instant::now,
+                // SAFETY: live borrowed D3D12 fence queried on the present thread.
+                || unsafe { fence.GetCompletedValue() },
+                std::thread::sleep,
+            );
+            if outcome == FenceWaitOutcome::TimedOut {
+                tracing::debug!(
+                    target = fence_val,
+                    "Streamline: DLSS-G inputs-processing completion fence wait timed out before eOff"
+                );
+            }
+        }
+    }
+    clear_tags(frame);
 }
 
 /// If Streamline rejected a higher requested `num_frames_to_generate` (e.g.
@@ -1243,10 +1529,10 @@ pub(crate) fn dlssg(formats: Option<DlssgFormats>, count: u32, retain: bool) -> 
         requested
     };
     let key = dlssg_key(on, effective, retain);
-    let (last_key, last_formats) = *given();
-    let formats = formats.or(last_formats)
+    let mut sync = dlssg_sync();
+    let formats = formats.or(sync.given_formats)
         .unwrap_or_else(|| normalize_dlssg_formats(DXGI_FORMAT(0), DXGI_FORMAT(0), DXGI_FORMAT(0)));
-    if last_key == key && last_formats == Some(formats) {
+    if sync.given_key == key && sync.given_formats == Some(formats) {
         return Some(effective);
     }
     let viewport = viewport();
@@ -1275,7 +1561,8 @@ pub(crate) fn dlssg(formats: Option<DlssgFormats>, count: u32, retain: bool) -> 
             enable_user_interface_recomposition: 0,
             dynamic_target_frame_rate: 0.0,
         };
-        // SAFETY: options of the SDK's layout, alive for the call.
+        // SAFETY: options of the SDK's layout, alive for the call, serialized
+        // under `DLSSG_SYNC`.
         let result = unsafe { (api.dlssg_set_options)(&viewport, &options) };
         if dlssg_result_ok(result) {
             if on && try_count < requested {
@@ -1286,7 +1573,9 @@ pub(crate) fn dlssg(formats: Option<DlssgFormats>, count: u32, retain: bool) -> 
                     "Streamline: stepped DLSS-G generated frame count down to what this card supports"
                 );
             }
-            *given() = (dlssg_key(on, try_count, retain), Some(formats));
+            sync.given_key = dlssg_key(on, try_count, retain);
+            sync.given_formats = Some(formats);
+            sync.async_active = on;
             tracing::debug!(on, retain, count = try_count, result, "Streamline: DLSS-G options given");
             return Some(try_count);
         }
@@ -1300,17 +1589,18 @@ pub(crate) fn dlssg(formats: Option<DlssgFormats>, count: u32, retain: bool) -> 
 }
 
 /// Schedules a clean two-frame off -> on `slDLSSGSetOptions` cycle regardless
-/// of `GIVEN`, recovering DLSS-G after window focus loss (Alt-Tab) or stuck
-/// retries without calling `slDLSSGSetOptions` twice on the same frame (#227).
+/// of cached options, recovering DLSS-G after window focus loss (Alt-Tab) or
+/// stuck retries without calling `slDLSSGSetOptions` twice on the same frame (#227).
 ///
-/// This frame calls `slDLSSGSetOptions(Off)` once and leaves `GIVEN` in the off
-/// state; the next present's `dlssg(Some(formats), count, true)` call sees `GIVEN != on` and
-/// re-enables DLSS-G cleanly on frame N+1. Returns the count for that next
-/// request, or `None` if Streamline is unavailable or refused the off call.
+/// This frame calls `slDLSSGSetOptions(Off)` once and leaves cached options in
+/// the off state; the next present's `dlssg(Some(formats), count, true)` call
+/// sees the off state and re-enables DLSS-G cleanly on frame N+1. Returns the
+/// count for that next request, or `None` if Streamline is unavailable or
+/// refused the off call.
 pub(crate) fn dlssg_rearm(count: u32) -> Option<u32> {
     // A failed off call must also invalidate the cached on state so the
     // next present retries instead of reporting a cache hit.
-    given().0 = 0;
+    dlssg_sync().given_key = 0;
     dlssg(None, 1, true)?;
     let requested = count.clamp(1, 3);
     let cap = STEPPED_DOWN_MAX.load(Relaxed);
@@ -1319,13 +1609,18 @@ pub(crate) fn dlssg_rearm(count: u32) -> Option<u32> {
 
 /// Turns DLSS-G off cleanly before `IDXGISwapChain::ResizeBuffers` so
 /// Streamline releases its swap-chain references before resize, and resets
-/// `GIVEN` so the next present re-applies options.
+/// cached options so the next present re-applies them.
 pub(crate) fn resizing() {
     if !active() {
         return;
     }
+    quiesce_before_off(crate::reflex::presenting_frame());
     let _ = dlssg(None, 1, true);
-    given().0 = 0;
+    let mut sync = dlssg_sync();
+    sync.given_key = 0;
+    sync.completion_fence = 0;
+    sync.completion_value = 0;
+    sync.async_active = false;
 }
 
 /// Whether Streamline reported DLSS-G VSync support (`is_vsync_support_available`):
@@ -1341,53 +1636,99 @@ pub(crate) fn dlssg_vsync_supported() -> Option<bool> {
     }
 }
 
+/// Executes `query` only when `gate` authorizes `caller` as the presenting
+/// thread, updating `cached`. Off-thread callers never invoke the
+/// non-thread-safe `slDLSSGGetState` FFI and instead receive `cached`.
+fn query_dlssg_state_guarded<S: Copy>(
+    gate: &PresentThreadGate,
+    caller: u64,
+    cached: &mut Option<S>,
+    query: impl FnOnce() -> Option<S>,
+) -> Option<S> {
+    if !gate.is_owner(caller) {
+        return *cached;
+    }
+    let fresh = query();
+    if let Some(state) = fresh {
+        *cached = Some(state);
+    }
+    fresh
+}
+
 /// DLSS-G's state: its status bits (`DLSSGStatus`, 0 fine), the frames it
 /// presented to each of the title's since the last ask, and the most it
 /// can generate to one.
+///
+/// Queries `slDLSSGGetState` only on the active presenting thread (serialized
+/// with `Present` and `slDLSSGSetOptions` via `DLSSG_SYNC`); callers outside
+/// `enter_present_thread()` receive the last cached snapshot instead of
+/// invoking the non-thread-safe SDK call off-thread.
 pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
     let api = api()?;
-    let mut state = DlssgState {
-        base: Base::new(Guid(0xcc8ac8e1, 0xa179, 0x44f5, [0x97, 0xfa, 0xe7, 0x41, 0x12, 0xf9, 0xbc, 0x61]), 4),
-        estimated_vram_usage_in_bytes: 0,
-        status: 0,
-        min_width_or_height: 0,
-        num_frames_actually_presented: 0,
-        num_frames_to_generate_max: 0,
-        reserved4: 0,
-        is_vsync_support_available: 0,
-        inputs_processing_completion_fence: std::ptr::null_mut(),
-        last_present_inputs_processing_completion_fence_value: 0,
-        is_dynamic_mfg_supported: 0,
-    };
-    let viewport = viewport();
-    // SAFETY: a state of the SDK's layout for it to write; no options.
-    let result = unsafe { (api.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
-    if dlssg_result_ok(result) {
-        if result == RESULT_WARN_OUT_OF_VRAM {
-            static WARNED_VRAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !WARNED_VRAM.swap(true, Relaxed) {
-                tracing::info!(
-                    estimated_vram_mb = state.estimated_vram_usage_in_bytes >> 20,
-                    status = format_args!("{:#x}", state.status),
-                    presented = state.num_frames_actually_presented,
-                    "Streamline: slDLSSGGetState returned eWarnOutOfVRAM (39); keeping DLSS-G active with reported state"
-                );
+    let mut sync = dlssg_sync();
+    let mut completion = None;
+    let snapshot = query_dlssg_state_guarded(
+        &PRESENT_THREAD,
+        current_thread_token(),
+        &mut sync.last_state,
+        || {
+            let mut state = DlssgState {
+                base: Base::new(Guid(0xcc8ac8e1, 0xa179, 0x44f5, [0x97, 0xfa, 0xe7, 0x41, 0x12, 0xf9, 0xbc, 0x61]), 4),
+                estimated_vram_usage_in_bytes: 0,
+                status: 0,
+                min_width_or_height: 0,
+                num_frames_actually_presented: 0,
+                num_frames_to_generate_max: 0,
+                reserved4: 0,
+                is_vsync_support_available: 0,
+                inputs_processing_completion_fence: std::ptr::null_mut(),
+                last_present_inputs_processing_completion_fence_value: 0,
+                is_dynamic_mfg_supported: 0,
+            };
+            let viewport = viewport();
+            // SAFETY: a state of the SDK's layout for it to write; no options;
+            // invoked on the presenting thread under `DLSSG_SYNC`.
+            let result = unsafe { (api.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
+            if dlssg_result_ok(result) {
+                if result == RESULT_WARN_OUT_OF_VRAM {
+                    static WARNED_VRAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !WARNED_VRAM.swap(true, Relaxed) {
+                        tracing::info!(
+                            estimated_vram_mb = state.estimated_vram_usage_in_bytes >> 20,
+                            status = format_args!("{:#x}", state.status),
+                            presented = state.num_frames_actually_presented,
+                            "Streamline: slDLSSGGetState returned eWarnOutOfVRAM (39); keeping DLSS-G active with reported state"
+                        );
+                    }
+                }
+                let vsync_ok = state.is_vsync_support_available != 0;
+                let encoded = if vsync_ok { 2 } else { 1 };
+                if VSYNC_SUPPORTED.swap(encoded, Relaxed) != encoded {
+                    tracing::info!(
+                        dlssg_vsync_supported = vsync_ok,
+                        vsync_requested = crate::host::vsync_requested(),
+                        "Streamline: DLSS-G VSync support reported"
+                    );
+                }
+                if state.min_width_or_height > 0 {
+                    MIN_EXTENT.store(state.min_width_or_height, Relaxed);
+                }
+                completion = Some((
+                    state.inputs_processing_completion_fence as usize,
+                    state.last_present_inputs_processing_completion_fence_value,
+                ));
+                Some((state.status, state.num_frames_actually_presented, state.num_frames_to_generate_max))
+            } else {
+                said("slDLSSGGetState", result);
+                None
             }
-        }
-        let vsync_ok = state.is_vsync_support_available != 0;
-        let encoded = if vsync_ok { 2 } else { 1 };
-        if VSYNC_SUPPORTED.swap(encoded, Relaxed) != encoded {
-            tracing::info!(
-                dlssg_vsync_supported = vsync_ok,
-                vsync_requested = crate::host::vsync_requested(),
-                "Streamline: DLSS-G VSync support reported"
-            );
-        }
-        Some((state.status, state.num_frames_actually_presented, state.num_frames_to_generate_max))
-    } else {
-        said("slDLSSGGetState", result);
-        None
+        },
+    );
+    if let Some((fence, value)) = completion {
+        sync.completion_fence = fence;
+        sync.completion_value = value;
     }
+    snapshot
 }
 
 #[cfg(test)]
@@ -1571,5 +1912,183 @@ mod tests {
     fn dlssg_rearm_fails_without_streamline() {
         assert!(super::api().is_none());
         assert_eq!(super::dlssg_rearm(2), None);
+    }
+
+    #[test]
+    fn extent_validation_rejects_zero_and_out_of_bounds_rects() {
+        use super::{BUFFER_BACKBUFFER, Extent, backbuffer_tag};
+        for invalid in [
+            Extent { top: 0, left: 0, width: 0, height: 0 },
+            Extent { top: 0, left: 0, width: 0, height: 1440 },
+            Extent { top: 0, left: 0, width: 2560, height: 0 },
+        ] {
+            assert!(!invalid.is_valid(), "{invalid:?}");
+            assert!(!invalid.fits_within(2560, 1440), "{invalid:?}");
+            assert!(backbuffer_tag(invalid).is_none(), "{invalid:?}");
+        }
+        let full = Extent { top: 0, left: 0, width: 2560, height: 1440 };
+        assert!(full.is_valid());
+        assert!(full.fits_within(2560, 1440));
+        assert!(!full.fits_within(1920, 1080));
+        assert!(!Extent { top: 100, left: 100, width: 2560, height: 1440 }.fits_within(2560, 1440));
+        assert!(!Extent { top: 0, left: u32::MAX, width: 1, height: 1 }.fits_within(2560, 1440));
+        let bb = backbuffer_tag(full).expect("valid backbuffer extent");
+        assert_eq!(bb.kind, BUFFER_BACKBUFFER);
+        assert!(bb.resource.is_null());
+        assert_eq!(bb.extent, full);
+    }
+
+    #[test]
+    fn dlssg_state_query_is_restricted_to_present_thread_and_caches_off_thread() {
+        use super::{PresentThreadGate, current_thread_token, query_dlssg_state_guarded};
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+        let gate = PresentThreadGate::new();
+        let cached: Mutex<Option<(u32, u32, u32)>> = Mutex::new(None);
+        let ffi_calls = AtomicU32::new(0);
+        let main_token = current_thread_token();
+
+        // Startup / before any present thread binds: must NOT invoke FFI.
+        let before = query_dlssg_state_guarded(&gate, main_token, &mut cached.lock().unwrap(), || {
+            ffi_calls.fetch_add(1, Relaxed);
+            Some((0, 1, 3))
+        });
+        assert_eq!(before, None);
+        assert_eq!(ffi_calls.load(Relaxed), 0);
+
+        // Bind present thread: FFI runs and populates cache.
+        let prev = gate.enter(main_token);
+        let live = query_dlssg_state_guarded(&gate, main_token, &mut cached.lock().unwrap(), || {
+            ffi_calls.fetch_add(1, Relaxed);
+            Some((0, 4, 3))
+        });
+        assert_eq!(live, Some((0, 4, 3)));
+        assert_eq!(ffi_calls.load(Relaxed), 1);
+
+        // Concurrent non-present thread receives cached snapshot without invoking FFI.
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let other_token = current_thread_token();
+                assert_ne!(other_token, main_token);
+                query_dlssg_state_guarded(&gate, other_token, &mut cached.lock().unwrap(), || {
+                    ffi_calls.fetch_add(1, Relaxed);
+                    Some((0, 99, 3))
+                })
+            });
+            assert_eq!(worker.join().unwrap(), Some((0, 4, 3)));
+        });
+        assert_eq!(ffi_calls.load(Relaxed), 1);
+
+        // Leaving present scope returns cached snapshot without invoking FFI.
+        gate.leave(prev);
+        let after = query_dlssg_state_guarded(&gate, main_token, &mut cached.lock().unwrap(), || {
+            ffi_calls.fetch_add(1, Relaxed);
+            Some((0, 2, 3))
+        });
+        assert_eq!(after, Some((0, 4, 3)));
+        assert_eq!(ffi_calls.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn present_and_state_query_serialize_without_overlap() {
+        use super::run_serialized;
+        use std::sync::{Barrier, Mutex};
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+        let lock = Mutex::new(());
+        let active = AtomicU32::new(0);
+        let max_active = AtomicU32::new(0);
+        let barrier = Barrier::new(2);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    for _ in 0..200 {
+                        run_serialized(&lock, || {
+                            let cur = active.fetch_add(1, SeqCst) + 1;
+                            max_active.fetch_max(cur, SeqCst);
+                            std::thread::yield_now();
+                            active.fetch_sub(1, SeqCst);
+                        });
+                    }
+                });
+            }
+        });
+        assert_eq!(max_active.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn present_thread_scope_binds_nests_and_unbinds_cleanly() {
+        use super::{enter_present_thread, in_present_thread};
+        assert!(!in_present_thread());
+        {
+            let _outer = enter_present_thread();
+            assert!(in_present_thread());
+            std::thread::scope(|scope| {
+                assert!(!scope.spawn(in_present_thread).join().unwrap());
+            });
+            {
+                let _inner = enter_present_thread();
+                assert!(in_present_thread());
+            }
+            assert!(in_present_thread());
+        }
+        assert!(!in_present_thread());
+    }
+
+    #[test]
+    fn bounded_fence_quiesce_handles_completion_removal_and_timeout() {
+        use super::{Duration, FenceWaitOutcome, Instant, wait_fence_bounded};
+        use std::cell::Cell;
+
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_micros(450);
+
+        // Immediate completion performs zero sleeps.
+        assert_eq!(
+            wait_fence_bounded(7, deadline, || t0, || 7, |_| panic!("unexpected sleep")),
+            FenceWaitOutcome::Completed
+        );
+        // Device removed exits immediately without sleeping.
+        assert_eq!(
+            wait_fence_bounded(7, deadline, || t0, || u64::MAX, |_| panic!("unexpected sleep")),
+            FenceWaitOutcome::DeviceRemoved
+        );
+        // Delayed completion polls in bounded 200 us steps.
+        let now = Cell::new(t0);
+        let mut sleeps = Vec::new();
+        assert_eq!(
+            wait_fence_bounded(
+                7,
+                deadline,
+                || now.get(),
+                || if now.get() >= t0 + Duration::from_micros(400) { 7 } else { 6 },
+                |d| {
+                    sleeps.push(d.as_micros());
+                    now.set(now.get() + d);
+                },
+            ),
+            FenceWaitOutcome::Completed
+        );
+        assert_eq!(sleeps, [200, 200]);
+
+        // Unsignaled fence times out cleanly at the deadline.
+        let now = Cell::new(t0);
+        let mut sleeps = Vec::new();
+        assert_eq!(
+            wait_fence_bounded(
+                7,
+                deadline,
+                || now.get(),
+                || 6,
+                |d| {
+                    sleeps.push(d.as_micros());
+                    now.set(now.get() + d);
+                },
+            ),
+            FenceWaitOutcome::TimedOut
+        );
+        assert_eq!(sleeps, [200, 200, 50]);
     }
 }

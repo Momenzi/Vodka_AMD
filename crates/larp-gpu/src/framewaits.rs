@@ -31,8 +31,8 @@
 
 use std::cell::Cell;
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
 
 /// A call of the title's into the layer that its frame's threads make.
 #[derive(Clone, Copy)]
@@ -204,46 +204,7 @@ pub(crate) fn reached(fence: usize, value: u64) {
     });
 }
 
-/// The places in the title that call `Sleep`, at most, and one more that
-/// sums the calls of any further place (its `at` stays 0).
-const PLACES: usize = 256;
-
-/// A place in the title that calls `Sleep` (its offset in the title's
-/// image plus one; 0: none yet), and since the last report: its calls,
-/// their nanoseconds asleep, the nanoseconds between one call's return
-/// and the next from the same place where that was a loop ([`LOOP_GAP`]),
-/// and the most milliseconds it asked for.
-struct Place {
-    at: AtomicUsize,
-    sums: [AtomicU64; 4],
-}
-
-static SLEEPS: [Place; PLACES + 1] =
-    [const { Place { at: AtomicUsize::new(0), sums: [const { AtomicU64::new(0) }; 4] } }; PLACES + 1];
-
-/// The sums of the place `key`, which takes a free one the first time.
-fn place(key: usize) -> &'static [AtomicU64; 4] {
-    for place in &SLEEPS[..PLACES] {
-        let at = match place.at.load(Relaxed) {
-            0 => place.at.compare_exchange(0, key, Relaxed, Relaxed).err().unwrap_or(key),
-            at => at,
-        };
-        if at == key {
-            return &place.sums;
-        }
-    }
-    &SLEEPS[PLACES].sums
-}
-
-/// Two `Sleep` calls from one place on one thread are passes of one loop
-/// when the second comes this soon after the first returned: the title's
-/// polls test a word and sleep again.
-const LOOP_GAP: Duration = Duration::from_micros(100);
-
-thread_local! {
-    /// This thread's last `Sleep` counted: the place, and when it returned.
-    static LAST_SLEEP: Cell<Option<(usize, Instant)>> = const { Cell::new(None) };
-}
+mod sleeps;
 
 /// The title called `Sleep(ms)` from `at` (the return address's offset in
 /// its image; 0: from below it), and `sleep` makes the call.
@@ -251,69 +212,13 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
     if !crate::cardzones::times() {
         return sleep();
     }
-    let key = at + 1;
-    let sums = place(key);
-    let began = Instant::now();
-    if let Some((last, returned)) = LAST_SLEEP.get()
-        && last == key
-    {
-        let gap = began.duration_since(returned);
-        if gap < LOOP_GAP {
-            sums[2].fetch_add(gap.as_nanos() as u64, Relaxed);
-        }
-    }
-    sleep();
-    let returned = Instant::now();
-    sums[0].fetch_add(1, Relaxed);
-    sums[1].fetch_add(returned.duration_since(began).as_nanos() as u64, Relaxed);
-    sums[3].fetch_max(u64::from(ms), Relaxed);
-    LAST_SLEEP.set(Some((key, returned)));
-}
-
-/// The report's line for the title's `Sleep` calls.
-fn sleeps(frames: f64) {
-    let mut places: Vec<(usize, [u64; 4])> = SLEEPS
-        .iter()
-        .filter_map(|p| {
-            let sums = p.sums.each_ref().map(|c| c.swap(0, Relaxed));
-            (sums[0] > 0).then(|| (p.at.load(Relaxed), sums))
-        })
-        .collect();
-    if places.is_empty() {
-        return;
-    }
-    places.sort_by_key(|p| std::cmp::Reverse(p.1[1] + p.1[2]));
-    let ms = |ns: u64| ns as f64 / 1e6 / frames;
-    let all: u64 = places.iter().map(|p| p.1[1] + p.1[2]).sum();
-    let named: Vec<String> = places
-        .iter()
-        .take(12)
-        .map(|&(at, [calls, asleep, between, most])| {
-            let place = match at {
-                0 => "further places".to_owned(),
-                1 => "below the title's image".to_owned(),
-                at => format!("+{:#x}", at - 1),
-            };
-            format!(
-                "{place} Sleep({most}) {:.1} calls, {:.3} ms asleep, {:.3} ms between the calls of a loop",
-                calls as f64 / frames,
-                ms(asleep),
-                ms(between)
-            )
-        })
-        .collect();
-    tracing::info!(
-        "the title's own Sleep calls (LARP_CARD_TIMES), per frame over {frames:.0} frames, by the place in the title's image that called (the return address; the heaviest of {} places, {:.2} ms in all of them, threads added up): {}",
-        places.len(),
-        ms(all),
-        named.join("; "),
-    );
+    sleeps::record(at, ms, sleep);
 }
 
 /// Behind the report of the card's time: the sums here since the last
 /// report, `frames` being the frames of that time.
 pub(crate) fn report(frames: f64) {
-    sleeps(frames);
+    sleeps::report(frames);
     // A frame's count in each millisecond, as far as the last that has one.
     let by_ms = |what: Then, decimals: usize| {
         let mut counts: Vec<u64> = AFTER_PRESENT[what as usize].iter().map(|c| c.swap(0, Relaxed)).collect();

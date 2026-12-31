@@ -90,10 +90,11 @@ pub(crate) fn record_chain<'a>(
     let water = water
         .map(|water| water::plan(water, targets, render, camera))
         .transpose()?;
-    let reflector = glass.as_ref().map(|_| glass::output(render)).transpose()?;
+    let reflector = (glass.is_some() && motion.is_some())
+        .then(|| glass::output(render))
+        .transpose()?;
     let glass = glass
-        .zip(reflector.as_ref())
-        .map(|(glass, output)| glass::plan_into(glass, targets, render, camera, output))
+        .map(|glass| glass::plan_into(glass, targets, render, camera, reflector.as_ref()))
         .transpose()?;
     let motion_out = motion
         .as_ref()
@@ -274,51 +275,13 @@ fn make_target(render: [u32; 2], format: DXGI_FORMAT) -> Result<ID3D12Resource, 
     Ok(resource)
 }
 
-const SURFACE: &str = r#"
-float3 env_brdf(float3 f0, float alpha, float ndotv) {
-    ndotv = abs(ndotv);
-    float4 x = float4(1.0, ndotv, ndotv * ndotv, ndotv * ndotv * ndotv);
-    float4 y = float4(1.0, alpha, alpha * alpha, alpha * alpha * alpha);
-    float2x2 m1 = float2x2(0.99044, -1.28514, 1.29678, -0.755907);
-    float3x3 m2 = float3x3(1.0, 2.92338, 59.4188, 20.3225, -27.0302, 222.592, 121.563, 626.13, 316.627);
-    float2x2 m3 = float2x2(0.0365463, 3.32707, 9.0632, -9.04756);
-    float3x3 m4 = float3x3(1.0, 3.59685, -1.36772, 9.04401, -16.3174, 9.22949, 5.56589, 19.7886, -20.2123);
-    float bias = dot(mul(m1, x.xy), y.xy) * rcp(dot(mul(m2, x.xyw), y.xyw));
-    float scale = dot(mul(m3, x.xy), y.xy) * rcp(dot(mul(m4, x.xzw), y.xyw));
-    bias *= saturate(f0.g * 50.0);
-    return mad(f0, max(0.0, scale), max(0.0, bias));
-}
-
-float3 unpack_normal(uint word, bool x_high) {
-    uint low = word & 0xfffu;
-    uint high = (word >> 12u) & 0xfffu;
-    float2 enc = float2(x_high ? uint2(high, low) : uint2(low, high)) / 2047.5 - 1.0;
-    float3 n = float3(enc, 1.0 - abs(enc.x) - abs(enc.y));
-    float fold = saturate(-n.z);
-    n.x -= n.x >= 0.0 ? fold : -fold;
-    n.y -= n.y >= 0.0 ? fold : -fold;
-    return normalize(n);
-}
-
-float guide_distance(float distance) {
-    return !isfinite(distance) ? 0.0 : (distance < 0.0 ? 65504.0 : distance);
-}
-
-static const int2 neighbors[24] = {
-    int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
-    int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1),
-    int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2),
-    int2(-2, -1), int2(-2, 1), int2(2, -1), int2(2, 1),
-    int2(-1, -2), int2(1, -2), int2(-1, 2), int2(1, 2),
-    int2(-2, -2), int2(2, -2), int2(-2, 2), int2(2, 2)
-};
-"#;
+const SURFACE: &str = include_str!("surface.hlsl");
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The reflector and the motion are asked for at every frame.
+    /// Active guide targets can be requested every frame.
     #[test]
     fn a_target_that_could_not_be_made_is_tried_once_a_size_until_they_start_over() {
         if !super::super::state::tests::alone("LARP_TEST_RR_RAW_TARGETS", &[]) {
@@ -415,7 +378,7 @@ mod tests {
             normals: &normals,
             hit: &hit,
         };
-        for rejected in ["water", "glass", "motion"] {
+        let record = |rejected: &str, with_glass: bool, with_motion: bool| {
             let water = water::Inputs {
                 surface: &surface,
                 surface_depth: &depth,
@@ -443,7 +406,7 @@ mod tests {
                 },
                 hit_binding: specular_motion::HitBinding::Keep,
             };
-            let outcome = record_chain(
+            record_chain(
                 &list,
                 Chain {
                     trace: &trace,
@@ -453,10 +416,13 @@ mod tests {
                     jitter: [0.0; 2],
                     serial: 30,
                     water: Some(water),
-                    glass: Some(glass),
-                    motion: Some(motion),
+                    glass: with_glass.then_some(glass),
+                    motion: with_motion.then_some(motion),
                 },
-            );
+            )
+        };
+        for (rejected, motion) in [("water", true), ("glass", false), ("glass", true), ("motion", true)] {
+            let outcome = record(rejected, true, motion);
             let expected = match rejected {
                 "water" => "raw reflection guide ray grid is neither full nor half size",
                 "glass" => "raw reflection glass layer format is invalid",
@@ -464,6 +430,17 @@ mod tests {
             };
             assert_eq!(outcome.err(), Some(expected));
             assert!(list.untouched(), "{rejected} preflight recorded GPU work");
+        }
+        for (glass, motion) in [(true, false), (false, true), (true, true)] {
+            let output = record("", glass, motion).unwrap();
+            assert_eq!(output.reflector.is_some(), glass && motion);
+            assert_eq!(output.motion.is_some(), motion);
+            if let Some(reflector) = output.reflector {
+                // SAFETY: the returned texture is alive for the query.
+                let desc = unsafe { reflector.GetDesc() };
+                assert_eq!(desc.Format, DXGI_FORMAT_R32_FLOAT);
+                assert_eq!([desc.Width as u32, desc.Height], render);
+            }
         }
         list.close();
     }
@@ -529,10 +506,9 @@ mod tests {
             normals: &normals,
             hit: &hit,
         };
-        let reflector = glass::output(render).unwrap();
         let water = water.map(|water| water::plan(water, targets, render, &camera).unwrap());
         let glass = glass
-            .map(|glass| glass::plan_into(glass, targets, render, &camera, &reflector).unwrap());
+            .map(|glass| glass::plan_into(glass, targets, render, &camera, None).unwrap());
         record_layers(&list, water, glass);
         let upload = std::mem::replace(&mut f.list, list.list.clone());
         let read = [

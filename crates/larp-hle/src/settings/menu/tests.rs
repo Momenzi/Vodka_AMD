@@ -10,7 +10,7 @@ use pointer::Pointer;
 
 // Run tests that touch the camera, GPU settings or live controls in a fresh
 // process. Never let a test initialize the player's bindings store.
-fn isolated(extra: &[(&str, &str)]) -> bool {
+pub(super) fn isolated(extra: &[(&str, &str)]) -> bool {
     const CHILD: &str = "LARP_TEST_MENU_CHILD";
     let current = std::thread::current();
     let name = current.name().unwrap();
@@ -42,6 +42,10 @@ fn open_menu() -> State {
         live: false,
         applied: None,
     }
+}
+
+pub(super) fn closed_menu() -> State {
+    State { menu: Menu::default(), ..open_menu() }
 }
 
 fn select(s: &mut State, tab: Tab, item: Item) {
@@ -1046,7 +1050,7 @@ fn tabs_wrap_and_remember_the_selection_and_scroll() {
     let mut s = menu_with_options();
     s.menu.shown = Some(view::build(&mut s));
     let mut positions = Vec::new();
-    for tab in Tab::ALL {
+    for &tab in Tab::shown() {
         assert_eq!(Tab::ALL[s.menu.page], tab);
         press(&mut s, UP);
         let view = s.menu.shown.as_ref().unwrap();
@@ -1820,5 +1824,124 @@ fn a_pinned_generator_still_warns_when_it_is_not_loaded() {
         assert_eq!(row.control, Control::Fixed(label.into()));
         assert_eq!(row.tag.as_ref().unwrap().text, "Not installed");
         assert!(v.info.notice.as_ref().unwrap().contains("not installed"));
+    }
+}
+
+/// Whether a run has path tracing is settled when it starts.
+#[test]
+fn path_tracing_has_no_tab_in_a_run_without_it() {
+    if !isolated(&[]) { return }
+    let mut s = menu_with_options();
+    let view = view::build(&mut s);
+    assert_eq!(view.tabs, ["Graphics", "Display", "Controls", "Key bindings", "Controller", "DualSense", "Advanced"]);
+    assert!(larp_gpu::path_tracing::takes("ray_reconstruction").is_none());
+}
+
+#[test]
+fn the_path_tracing_tab_does_what_f1_does() {
+    use larp_gpu::path_tracing::{PROFILES, TAKEN, status};
+    use tracing_tab::{Line, words};
+    let launcher = std::env::current_exe().unwrap();
+    if !isolated(&[("VODKA_PT_FULL", "1"), ("VODKA_PT_LAUNCHER", launcher.to_str().unwrap()), ("VODKA_PT_SETTINGS", "pathtracing")]) { return }
+    let mut s = menu_with_options();
+    assert_eq!(Tab::shown(), Tab::ALL);
+    let now = Instant::now();
+    let on = |s: &mut State, line| select(s, Tab::PathTracing, Item::Tracing(line));
+
+    // Every row is there once, with words that fit.
+    let mut labels = std::collections::HashSet::new();
+    let lines: Vec<Item> = catalog::groups(Tab::PathTracing).iter().flat_map(|g| g.items).copied().collect();
+    for (i, &item) in lines.iter().enumerate() {
+        let Item::Tracing(line) = item else { panic!("{item:?}") };
+        // What belongs to VIPT's own launcher is not offered, whatever the environment says.
+        let ours = !matches!(line, Line::Look | Line::Relaunch | Line::Once);
+        assert!(!lines[..i].contains(&item) && tracing_tab::visible(&s, line) == ours, "{line:?}");
+        let (label, about) = words(line);
+        assert!((1..=34).contains(&label.chars().count()) && labels.insert(label), "{label}");
+        assert!(about.chars().count() <= 200, "{label}: {}", about.chars().count());
+    }
+    for i in 0..TAKEN.len() {
+        assert!(lines.contains(&Item::Tracing(Line::Taken(i as u8))) && option(&s, TAKEN[i].0).is_some(), "{}", TAKEN[i].0);
+    }
+
+    on(&mut s, Line::Power);
+    assert!(status().unwrap().on);
+    assert!(act(&mut s, Action::Press, now) && !status().unwrap().on);
+    on(&mut s, Line::Taken(0));
+    assert_eq!(view::build(&mut s).info.facts[0].0, "Your setting");
+    assert!(larp_gpu::path_tracing::takes("ray_reconstruction").is_none());
+    on(&mut s, Line::Power);
+    assert!(act(&mut s, Action::Press, now) && status().unwrap().on);
+    assert_eq!(larp_gpu::path_tracing::takes("ray_reconstruction"), Some("Forced on"));
+    // Paused here, as nothing runs: only what is forced counts otherwise.
+    assert!(larp_gpu::path_tracing::takes("reflection_quality").is_none());
+    assert!(larp_gpu::path_tracing::takes("frame_generation").is_none());
+    on(&mut s, Line::Split);
+    assert!(act(&mut s, Action::Step(1), now) && status().unwrap().split);
+    assert!(!act(&mut s, Action::Step(1), now));
+
+    // A profile is taken once the arrows rest, or when the row is left.
+    on(&mut s, Line::Profile);
+    assert_eq!(status().unwrap().profile, Some(1));
+    act(&mut s, Action::Step(1), now);
+    act(&mut s, Action::Step(1), now);
+    assert_eq!(status().unwrap().profile, Some(1));
+    act(&mut s, Action::Select(Item::Tracing(Line::Picture)), now);
+    assert_eq!(status().unwrap().profile.map(|i| PROFILES[i].0), Some("Max"));
+    on(&mut s, Line::Profile);
+    assert!(act(&mut s, Action::Reset, now) && status().unwrap().profile == Some(1));
+
+    // No menu of ours starts a program: the picture is a setting like the others.
+    assert!(pathtracing::launcher().is_none() && pathtracing::look().is_none());
+    assert!(pathtracing::relaunch("normal", "quality", None).is_err());
+    on(&mut s, Line::Picture);
+    assert!(view::build(&mut s).info.notice.is_some_and(|n| n.contains("Upscaling mode")));
+    assert!(!act(&mut s, Action::Step(1), now) && !act(&mut s, Action::Press, now));
+    // Nothing of all this went into VODKA's own settings.
+    assert!(s.opts.iter().all(|o| o.wanted.is_none()));
+
+    // The figures cannot be changed.
+    for line in [Line::Rendered, Line::Paths, Line::Taken(1)] {
+        on(&mut s, line);
+        for action in [Action::Press, Action::Step(1), Action::Reset] {
+            assert!(!act(&mut s, action, now), "{line:?}");
+        }
+    }
+    draw_tracing(&mut s);
+}
+
+/// The tab as the game draws it, with figures of a real run in place of none:
+/// `VODKA_PT_DRAW=folder`.
+fn draw_tracing(s: &mut State) {
+    let Some(folder) = std::env::var_os("VODKA_PT_DRAW").map(std::path::PathBuf::from) else { return };
+    use tracing_tab::Line;
+    larp_gpu::path_tracing::side_by_side(false);
+    (s.menu.picture, s.menu.status) = (None, None);
+    for (name, line) in [("tab", Line::Power), ("tab-forced", Line::Taken(2)), ("tab-dlaa", Line::Picture), ("tab-mirrors", Line::Taken(3))] {
+        s.menu.picture = (line == Line::Picture).then_some(3);
+        s.menu.look = (line == Line::Look).then_some(1);
+        select(s, Tab::PathTracing, Item::Tracing(line));
+        let mut view = view::build(s);
+        for row in &mut view.rows {
+            let Row::Setting(row) = row else { continue };
+            row.tag = None;
+            let value = match row.label.as_str() {
+                "Rendered at" => "1712×960 to 2560×1440",
+                "Upscaled with" => "DLSS Quality",
+                "Denoiser" => "Ray Reconstruction",
+                "Graphics card" => "98 % busy",
+                _ => continue,
+            };
+            row.control = Control::Fixed(value.into());
+        }
+        // Paused here, as nothing runs.
+        if line == Line::Power {
+            view.info.notice = None;
+        }
+        (view.status, view.fps) = (None, Some(24.6));
+        let picture = view.draw(&larp_overlay::Theme::parse(""), 1.25);
+        let mut bytes = format!("P6 {} {} 255\n", picture.width, picture.height).into_bytes();
+        bytes.extend(picture.pixels.as_flattened());
+        std::fs::write(folder.join(format!("{name}.ppm")), bytes).unwrap();
     }
 }

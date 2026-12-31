@@ -239,10 +239,10 @@ void main(uint2 p : SV_DispatchThreadID)
 
 #elif PASS == 2 || PASS == 3
 
-// One line per group, 4 pixels a thread. A run's start is the prefix maximum
+// One line per group, sized for this axis. A run's start is the prefix maximum
 // of run starts; a marked pixel flags its run, and the whole run is marked.
-static const uint LineThreads = 1024;
-static const uint PerThread = 4;
+static const uint LineThreads = LINE_THREADS;
+static const uint PerThread = PER_THREAD;
 groupshared int Carry[LineThreads];
 groupshared uint Runs[LineThreads * PerThread / 32];
 
@@ -255,7 +255,7 @@ int2 LinePixel(uint lineIndex, uint i)
 #endif
 }
 
-[numthreads(1024, 1, 1)]
+[numthreads(LINE_THREADS, 1, 1)]
 void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
 {
     const uint lineIndex = group.x;

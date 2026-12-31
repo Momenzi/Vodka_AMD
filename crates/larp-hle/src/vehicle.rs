@@ -172,6 +172,18 @@ pub fn auto_center_hook_active() -> bool {
     AC_HOOKED.load(Ordering::Relaxed)
 }
 
+/// Whether FasterMP is in this game. Its F8 opens the servers, so ours must not
+/// turn the vehicle camera's centering off with the same key.
+pub fn fastermp_takes_f8() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+    }
+    let name: Vec<u16> = "sixm_host.dll\0".encode_utf16().collect();
+    // SAFETY: a lookup by a NUL-terminated name that takes no reference.
+    !unsafe { GetModuleHandleW(name.as_ptr()) }.is_null()
+}
+
 fn should_bypass_auto_center_at(mode: AutoCenterMode, last_move_us: u64, now: u64) -> bool {
     match mode {
         AutoCenterMode::Off => true,

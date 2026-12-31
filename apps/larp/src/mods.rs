@@ -17,6 +17,14 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+/// Set by the launcher's Play online button, the only start that loads FasterMP.
+const PLAY_ONLINE: &str = "VODKA_PLAY_ONLINE";
+
+/// Whether `path` is FasterMP, a multiplayer mod.
+fn is_fastermp(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| ["sixm.dll", "sixm_host.dll"].iter().any(|own| name.eq_ignore_ascii_case(own)))
+}
+
 /// Plugin hosts that load the `.asi` files beside them themselves.
 const ASI_HOSTS: &[&str] = &["vicehook.dll"];
 
@@ -230,6 +238,7 @@ pub fn load_mods() {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
         return;
     }
+    let online = std::env::var(PLAY_ONLINE).is_ok_and(|v| v == "1");
     let folders: Vec<Vec<PathBuf>> = mod_dirs()
         .iter()
         .filter_map(|dir| std::fs::read_dir(dir).ok())
@@ -238,6 +247,7 @@ pub fn load_mods() {
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
+                .filter(|p| online || !is_fastermp(p))
                 .collect()
         })
         .collect();
@@ -263,8 +273,14 @@ pub fn load_mods() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModEvent, load_folders, mod_dirs_from};
-    use std::path::PathBuf;
+    use super::{ModEvent, is_fastermp, load_folders, mod_dirs_from};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn fastermp_is_known_by_its_two_files() {
+        assert!(["mods/Sixm.dll", "sixm_host.DLL"].iter().all(|p| is_fastermp(Path::new(p))));
+        assert!(!["mods/sixm.dll.txt", "sixm/menu.dll", "sixm2.dll"].iter().any(|p| is_fastermp(Path::new(p))));
+    }
 
     #[test]
     fn explicit_resolution_takes_precedence_over_ultrawide_options() {

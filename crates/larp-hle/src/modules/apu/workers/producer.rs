@@ -85,7 +85,7 @@ thread_local! {
     static PRODUCER: Cell<Option<Producer>> = const { Cell::new(None) };
 }
 
-pub(super) fn submitted(sent: Instant) {
+pub(crate) fn submitted(sent: Instant) {
     let mut producer = PRODUCER.get().unwrap_or_else(|| Producer::new(sent));
     let report = producer.submit(sent);
     PRODUCER.set(Some(producer));
@@ -96,7 +96,7 @@ pub(super) fn submitted(sent: Instant) {
     }
 }
 
-pub(crate) fn timed_sleep(place: usize, ms: u32, sleep: impl FnOnce()) {
+pub fn timed_sleep(place: usize, ms: u32, sleep: impl FnOnce()) {
     if !(1..=5).contains(&ms) {
         return sleep();
     }

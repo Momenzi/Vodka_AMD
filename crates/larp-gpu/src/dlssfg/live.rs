@@ -1,3 +1,5 @@
+// VODKA Continued, 2026-12-28. Share skuzadev's frame generation reports (06767b18, e64bf0c1).
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! What frame generation can do in this session, for the F10 menu. Each
 //! generator is settled while the game starts, so a choice made later can be
 //! saved and still have nothing to run on. The menu words what this returns.
@@ -7,35 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use super::{DLSS_MOST_SETTLED, GAVE_UP, Generator, MOST_GENERATED, OFFERED, most_now};
 use crate::streamline::{self, Cause};
 
-/// The generators F10 offers. XeSS is not a [`Generator`]: its swap chain
-/// presents instead of the layer's ([`crate::xefg`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Backend {
-    Dlss,
-    Fsr,
-    Xess,
-}
-
-impl Backend {
-    pub const ALL: [Backend; 3] = [Backend::Dlss, Backend::Fsr, Backend::Xess];
-
-    /// From the setting's number (`frame_generator`).
-    pub fn from_setting(value: f64) -> Option<Backend> {
-        Backend::ALL.into_iter().find(|b| b.setting() == value)
-    }
-
-    pub fn setting(self) -> f64 {
-        self as u8 as f64 + 1.0
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Backend::Dlss => "DLSS",
-            Backend::Fsr => "FSR",
-            Backend::Xess => "XeSS",
-        }
-    }
-}
+pub use larp_overlay::generation::{Backend, Blocked, Cap, DlssStack, Live};
 
 /// What the last presents really showed: the generator and its rate in one
 /// value, so a reader never pairs one generator with another's rate. The
@@ -73,97 +47,11 @@ impl Observed {
     }
 }
 
-/// Why a generator cannot run in this session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Blocked {
-    /// It is installed, but only a start can load it.
-    Startup,
-    /// XeSS was chosen at startup, which keeps the others out.
-    XessChosen,
-    /// RTX 20/30 without the unlocker or the INT8 package's hook.
-    NeedsUnlock,
-    NotInstalled,
-    RequiresNvidia,
-    /// Given up after errors.
-    Stopped,
-    /// The layer did not take over the game's upscaler at startup.
-    NoUpscaler,
-    GameBuild,
-    /// With what the player can do about it.
-    Unsupported(&'static str),
-}
-
-impl Blocked {
-    /// A restart loads it, with the launcher set up for it.
-    pub fn restart(self) -> bool {
-        matches!(self, Blocked::Startup | Blocked::XessChosen | Blocked::NeedsUnlock | Blocked::Stopped)
-    }
-}
-
 /// [`Blocked`] for the menu and the sentence for the log.
 #[derive(Clone, Debug)]
 pub(super) struct Refusal {
     pub blocked: Blocked,
     pub why: String,
-}
-
-/// The highest rate a generator runs at (2 to 4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Cap {
-    pub most: u32,
-    /// False until the generator has run and said so: Streamline can report
-    /// 2x on a 4x card before its first generated frame.
-    pub known: bool,
-}
-
-/// What DLSS frame generation runs on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum DlssStack {
-    #[default]
-    Native,
-    Int8,
-    Unlocker,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Live {
-    /// By [`Backend`].
-    pub generators: [Result<Cap, Blocked>; 3],
-    /// What Auto generates with now.
-    pub auto: Option<Backend>,
-    pub dlss_stack: DlssStack,
-    /// Seen generating at the last present, and the rate ([`Observed`]).
-    pub running: Option<(Backend, u32)>,
-    /// The layer's upscaler is on. Its dispatch feeds every generator, so
-    /// none is [`Live::ready`] without it.
-    pub upscaling: bool,
-}
-
-impl Default for Live {
-    fn default() -> Self {
-        Live {
-            generators: [Err(Blocked::NoUpscaler); 3],
-            auto: None,
-            dlss_stack: DlssStack::Native,
-            running: None,
-            upscaling: false,
-        }
-    }
-}
-
-impl Live {
-    pub fn of(&self, backend: Backend) -> Result<Cap, Blocked> {
-        self.generators[backend as usize]
-    }
-
-    /// Intel's swap chain presents, so XeSS is the only generator until a restart.
-    pub fn xess_presents(&self) -> bool {
-        self.of(Backend::Xess).is_ok()
-    }
-
-    pub fn ready(&self) -> impl Iterator<Item = Backend> + '_ {
-        Backend::ALL.into_iter().filter(move |&b| self.upscaling && self.of(b).is_ok())
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -158,10 +158,14 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     };
     if handle as isize == -1 {
         let error = std::io::Error::last_os_error();
-        tracing::warn!(archive = basename(&name), %error, "dstorage: opening a file failed");
+        tracing::warn!(archive = archive_name(&name), %error, "dstorage: opening a file failed");
         return from_win32(&error);
     }
-    tracing::debug!(archive = basename(&name), iid = iid_text(iid), "dstorage: file opened");
+    tracing::debug!(
+        archive = archive_name(&name),
+        iid = iid_text(iid),
+        "dstorage: file opened"
+    );
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
@@ -2039,6 +2043,34 @@ fn basename(path: &str) -> &str {
     path.rsplit(['/', '\\', ':']).next().unwrap_or_default()
 }
 
+/// The title opens its package on G: or by relative name. Never include
+/// directories from a host path, another drive or a path that can escape.
+fn archive_name(path: &str) -> String {
+    let file = basename(path);
+    if !file
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("rpf") || ext.eq_ignore_ascii_case("ttpf"))
+    {
+        return file.to_owned();
+    }
+    let package = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let relative = package
+        .strip_prefix("G:")
+        .or_else(|| package.strip_prefix("g:"))
+        .and_then(|tail| tail.strip_prefix(['/', '\\']))
+        .unwrap_or(path);
+    if relative.split(['/', '\\']).all(|part| {
+        !matches!(part, "" | "." | "..")
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    }) {
+        relative.replace('\\', "/")
+    } else {
+        file.to_owned()
+    }
+}
+
 /// Says why a request failed; its result.
 #[cold]
 fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
@@ -2052,7 +2084,7 @@ fn fail_with_read(request: &Request, hr: HRESULT, why: &str, read: Option<usize>
         archive = request
             .file_source()
             .and_then(|_| file_id(request))
-            .and_then(store::FileId::basename),
+            .map(store::FileId::archive_name),
         offset = request.offset,
         source_size = request.source_size,
         read,
@@ -4706,6 +4738,31 @@ mod queue_tests {
     }
 
     #[test]
+    fn archive_names_keep_only_package_directories() {
+        assert_eq!(archive_name("data.rpf"), "data.rpf");
+        assert_eq!(archive_name("packs/data.rpf"), "packs/data.rpf");
+        assert_eq!(archive_name(r"G:\UPDATE\DATA.RPF"), "UPDATE/DATA.RPF");
+        assert_eq!(
+            archive_name(r"G:\dlc\pack-1/data.rpf"),
+            "dlc/pack-1/data.rpf"
+        );
+        assert_eq!(archive_name(r"\\?\g:\update\data.rpf"), "update/data.rpf");
+        assert_eq!(archive_name(r"g:\terrain\base.ttpf"), "terrain/base.ttpf");
+        assert_eq!(archive_name(r"G:\other\file.bin"), "file.bin");
+        for path in [
+            r"X:\private\folder\data.rpf",
+            r"\\?\X:\private\data.rpf",
+            r"\\server\share\data.rpf",
+            "/private/folder/data.rpf",
+            r"G:\..\private\data.rpf",
+            "packs/../data.rpf",
+            r"G:\X:\private\data.rpf",
+        ] {
+            assert_eq!(archive_name(path), "data.rpf");
+        }
+    }
+
+    #[test]
     fn short_reread_counts_only_the_prefix_and_preserves_the_decode_error() {
         let path = std::env::temp_dir().join(format!("larp-dstorage-retry-{}.rpf", std::process::id()));
         std::fs::write(&path, b"hello").unwrap();
@@ -4716,7 +4773,9 @@ mod queue_tests {
         let name = r"X:\private/folder\TEST.RPF";
         assert_eq!(basename(name), "TEST.RPF");
         let id = store::FileId::of(name, &handle).unwrap();
-        assert_eq!(id.basename(), Some("test.rpf"));
+        assert_eq!(id.archive_name(), "test.rpf");
+        let package = store::FileId::of(r"G:\UPDATE\DATA.RPF", &handle).unwrap();
+        assert_eq!(package.archive_name(), "update/data.rpf");
         let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(handle, Some(id)));
         let request = Request {
             source: file.cast_const(),

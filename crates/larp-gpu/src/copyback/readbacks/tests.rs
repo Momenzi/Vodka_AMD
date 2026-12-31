@@ -181,6 +181,83 @@ fn run_writes(
     lists.last().unwrap().land_readbacks_for_test();
 }
 
+#[test]
+fn partial_baseline_keeps_edits_visible_until_upload() {
+    let mut bytes = [0x11u8; 16];
+    let start = bytes.as_mut_ptr() as usize;
+    created(start, bytes.len(), true);
+    let rb = at(start).unwrap();
+    assert!(released(start));
+    sent_up(&rb, &bytes);
+    locked(&rb, true);
+    locked(&rb, false);
+    bytes[8] = 0x7e;
+    {
+        let mut open = rb.open.lock().unwrap();
+        open.end();
+        let expected = open.expected.as_mut().unwrap();
+        expected[..4].copy_from_slice(&HEADWORD);
+        bytes[..4].copy_from_slice(&HEADWORD);
+        assert_eq!(expected[8], 0x11);
+        assert_ne!(expected.as_slice(), bytes);
+    }
+    sent_up(&rb, &bytes);
+    let mut open = rb.open.lock().unwrap();
+    assert_eq!(open.expected.as_deref(), Some(bytes.as_slice()));
+    open.end();
+    assert!(open.expected.is_none());
+}
+
+#[test]
+#[ignore = "requires a hardware D3D12 adapter with enhanced barriers"]
+fn unlock_after_partial_delivery_on_hardware() {
+    let host = crate::host::host().expect("D3D12 host");
+    let queue = adapter_and_queue(host);
+    for edit in [0..0, 0..4, 4..TAIL] {
+        let survives = edit.start == 4;
+        let mut guest = Guest::new();
+        guest.fill(0..SIZE, 0x11);
+        let shadow = guest.create();
+        let rb = shadow.readback().unwrap();
+        let _initial = shadow::owned_sends(1);
+        run_writes(host, &queue, &shadow, &[&[(0, 4), (TAIL, 4)]], 2, || {
+            locked(rb, true);
+            guest.fill(edit.clone(), 0x7e);
+        });
+        closing(rb);
+        let sends = shadow::owned_sends(3);
+        assert_eq!(sends.len(), usize::from(survives), "CPU edit: {edit:?}");
+        if !survives {
+            continue;
+        }
+        let send = &sends[0];
+        assert!(Arc::ptr_eq(&send.copy, &shadow));
+        assert_eq!(send.len, SIZE as u64);
+        let list = host.new_list().unwrap();
+        // SAFETY: the upload owns the whole object and both buffers outlive the fence.
+        unsafe {
+            list.list.CopyBufferRegion(&shadow.buffer, send.dst_at, &send.upload, send.offset, send.len);
+        }
+        list.close();
+        gpu_finished(host, &queue, &[Some(list.list.cast().unwrap())]);
+        let result = host.read_back_buffer(Pool::ReadBack, SIZE as u64).unwrap();
+        let read = host.new_list().unwrap();
+        // SAFETY: both buffers hold SIZE bytes. Read only after the copy completes.
+        unsafe {
+            read.list.CopyBufferRegion(&result, 0, &shadow.buffer, send.dst_at, send.len);
+            read.close();
+            gpu_finished(host, &queue, &[Some(read.list.cast().unwrap())]);
+            let mut data = std::ptr::null_mut();
+            result.Map(0, None, Some(&mut data)).unwrap();
+            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), SIZE);
+            assert_eq!(bytes[..4], HEADWORD);
+            assert!(bytes[4..TAIL].iter().all(|&v| v == 0x7e));
+            assert_eq!(bytes[TAIL..], TAILWORD);
+            result.Unmap(0, Some(&D3D12_RANGE::default()));
+        }
+    }
+}
+
 const COUNTERS: [usize; 6] = [COPY_BYTES, LANDED_BYTES, BUFFERS, COPIES, LANDED, GONE];
 
 fn counts() -> [u64; 6] {

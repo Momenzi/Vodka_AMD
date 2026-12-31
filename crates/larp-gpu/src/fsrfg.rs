@@ -232,6 +232,7 @@ fn unfit_frame(
     vectors: [u32; 2],
     picture: [u32; 2],
     output: [u32; 2],
+    flags: u32,
 ) -> Option<String> {
     let fits = |inner: [u32; 2], outer: [u32; 2]| inner[0] <= outer[0] && inner[1] <= outer[1];
     let text = |s: [u32; 2]| format!("{}x{}", s[0], s[1]);
@@ -247,11 +248,15 @@ fn unfit_frame(
     if render[0] == 0 || render[1] == 0 || !fits(render, max_render) {
         return Some(format!("inputs of {} given to a context made for {} at most", text(render), text(max_render)));
     }
-    if !fits(render, depth) || !fits(render, vectors) {
+    // Depth stays at render resolution even when the context samples
+    // motion vectors across the full output picture.
+    let required_vectors = if flags & MOTION_VECTORS_AT_OUTPUT != 0 { size } else { render };
+    if !fits(render, depth) || !fits(required_vectors, vectors) {
         return Some(format!(
-            "inputs of {} in a depth texture of {} and a motion vector texture of {}",
+            "depth needs {} in a texture of {}, motion vectors need {} in a texture of {}",
             text(render),
             text(depth),
+            text(required_vectors),
             text(vectors)
         ));
     }
@@ -271,6 +276,7 @@ pub(crate) struct Context {
     /// The pictures' size and the largest inputs it was made for.
     size: [u32; 2],
     max_render: [u32; 2],
+    flags: u32,
     /// The number of the next frame given to it.
     next: AtomicU64,
     /// The version the runtime runs for it, as it names it.
@@ -399,7 +405,7 @@ impl Context {
                 }
             }
         }
-        Ok(Context { handle, size, max_render: render, next: AtomicU64::new(0), provider, memory, patched: swapped })
+        Ok(Context { handle, size, max_render: render, flags, next: AtomicU64::new(0), provider, memory, patched: swapped })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
@@ -418,6 +424,7 @@ impl Context {
             dims(f.vectors),
             dims(f.picture),
             dims(f.output),
+            self.flags,
         );
         if let Some(why) = unfit {
             return Err(format!("the frame is not given to the context: {why}"));
@@ -525,18 +532,79 @@ mod tests {
         let (size, render) = ([2560, 1440], [1712, 960]);
         // Inputs in textures of the render size or larger (the part the
         // frame uses at their top left), motion vectors at either size.
-        assert_eq!(unfit_frame(size, render, size, render, render, render, size, size), None);
-        assert_eq!(unfit_frame(size, render, size, render, size, size, size, size), None);
-        assert_eq!(unfit_frame(size, render, size, [1280, 720], render, render, size, size), None);
+        assert_eq!(unfit_frame(size, render, size, render, render, render, size, size, 0), None);
+        assert_eq!(unfit_frame(size, render, size, render, size, size, size, size, 0), None);
+        assert_eq!(unfit_frame(size, render, size, [1280, 720], render, render, size, size, 0), None);
         // Pictures of another size than the context's, or ours not of it.
-        assert!(unfit_frame(size, render, [3840, 2160], render, render, render, size, size).is_some());
-        assert!(unfit_frame(size, render, size, render, render, render, [3840, 2160], size).is_some());
-        assert!(unfit_frame(size, render, size, render, render, render, size, render).is_some());
+        assert!(unfit_frame(size, render, [3840, 2160], render, render, render, size, size, 0).is_some());
+        assert!(unfit_frame(size, render, size, render, render, render, [3840, 2160], size, 0).is_some());
+        assert!(unfit_frame(size, render, size, render, render, render, size, render, 0).is_some());
         // Inputs past the most the context was made for, or of nothing.
-        assert!(unfit_frame(size, render, size, [1968, 1104], size, size, size, size).is_some());
-        assert!(unfit_frame(size, render, size, [0, 960], render, render, size, size).is_some());
+        assert!(unfit_frame(size, render, size, [1968, 1104], size, size, size, size, 0).is_some());
+        assert!(unfit_frame(size, render, size, [0, 960], render, render, size, size, 0).is_some());
         // A depth or motion vector texture smaller than the part used.
-        assert!(unfit_frame(size, render, size, render, [1280, 720], render, size, size).is_some());
-        assert!(unfit_frame(size, render, size, render, render, [1712, 720], size, size).is_some());
+        assert!(unfit_frame(size, render, size, render, [1280, 720], render, size, size, 0).is_some());
+        assert!(unfit_frame(size, render, size, render, render, [1712, 720], size, size, 0).is_some());
+    }
+
+    fn check_vector_sizes(size: [u32; 2], render: [u32; 2], short: [u32; 2], full: [u32; 2]) {
+        let check = |vectors, at_output| {
+            let flags = super::flags(false, false, at_output, super::DXGI_FORMAT_R16G16B16A16_FLOAT);
+            unfit_frame(size, render, size, render, render, vectors, size, size, flags)
+        };
+        assert_eq!(check(short, false), None);
+        assert_eq!(check(full, true), None);
+        assert!(check(short, true).is_some(), "output vectors must cover the picture");
+    }
+
+    #[test]
+    fn output_vectors_cover_both_picture_axes() {
+        for short in [[128, 72], [192, 107], [191, 108]] {
+            check_vector_sizes([192, 108], [128, 72], short, [192, 108]);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires hardware D3D12"]
+    fn output_vectors_use_actual_d3d12_extents() -> windows::core::Result<()> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16_FLOAT, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::*;
+
+        // SAFETY: all descriptors and output slots live through their calls.
+        unsafe {
+            let factory = CreateDXGIFactory1::<IDXGIFactory6>()?;
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)?;
+            assert_eq!(adapter.GetDesc1()?.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            let device = device.unwrap();
+            let vectors = |width, height| -> windows::core::Result<ID3D12Resource> {
+                let mut resource = None;
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: width,
+                        Height: height,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_R16G16_FLOAT,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    None,
+                    &mut resource,
+                )?;
+                Ok(resource.unwrap())
+            };
+            let short = vectors(128, 72)?;
+            let full = vectors(192, 108)?;
+            check_vector_sizes([192, 108], [128, 72], super::dims(&short), super::dims(&full));
+            device.GetDeviceRemovedReason()
+        }
     }
 }

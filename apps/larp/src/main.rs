@@ -14,6 +14,7 @@ mod hooks;
 mod inspect;
 mod mips;
 mod mods;
+mod op98;
 mod pieces;
 mod rain;
 mod record_room;
@@ -358,6 +359,7 @@ enum Console {
 mod native_bridge;
 
 fn main() -> Result<()> {
+    op98::register();
     #[cfg(windows)]
     tune_allocator();
     #[cfg(windows)]
@@ -523,6 +525,7 @@ fn main() -> Result<()> {
                 run::remember_window(&exe);
                 mods::start_ultrawide(exe.parent());
                 mods::load_mods();
+                larp_hle::modules::gameinput::ask_devices_early();
             }
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
         }

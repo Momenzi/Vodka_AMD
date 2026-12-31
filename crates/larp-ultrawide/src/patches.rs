@@ -1,3 +1,5 @@
+// VODKA Continued, 2026-12-28. Adapt Sinkleberg's Native resolution support from #446.
+// https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/2b9d225b324ad83f509d78e513712018cde08bbd
 //! The game build 1.0.2.1 patches. Each group is one function returning (rva, expected bytes, new bytes) edits;
 //! `patch_list` collects the groups the options ask for and checks every expected byte first (a different
 //! game build, or an exe that is already patched, changes nothing). To add a fix: write a group function,
@@ -1183,6 +1185,11 @@ impl Gate {
         self.0.store(Self::IN, std::sync::atomic::Ordering::Release);
     }
 
+    // The writer gave up before changing a byte. Wake any waiting host.
+    fn cancel(&self) {
+        self.0.store(Self::CLOSED, std::sync::atomic::Ordering::Release);
+    }
+
     pub(crate) fn closed(&self) -> bool {
         self.0.load(std::sync::atomic::Ordering::Acquire) == Self::CLOSED
     }
@@ -1208,6 +1215,149 @@ impl Gate {
 
 /// The gate of this process's patcher.
 pub(crate) static GATE: Gate = Gate::new();
+
+// The native host has verified the original file hash and kept its image
+// size. Never scan other modules or let ini overrides relax this check.
+fn native_build(original: (u32, u32), mapped: (u32, u32)) -> bool {
+    mapped.0 == original.0 && mapped.1 > original.1 && BUILDS.iter().any(|b| (b.0, b.1) == original)
+}
+
+pub(super) fn native_image(o: &Options, original: (u32, u32)) -> bool {
+    let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+    patch_native_at(base, o, original)
+}
+
+fn patch_native_at(base: usize, o: &Options, original: (u32, u32)) -> bool {
+    let read = |at: usize, n| peek(base.wrapping_add(at), n);
+    if !image_id(&read).is_some_and(|id| native_build(original, id)) {
+        eprintln!("uw: unexpected native image, leaving the title unchanged");
+        return false;
+    }
+    // Native replaces the page allocator and owns the heap and buffer
+    // sites. A second allocator or pool patch would invalidate those hooks.
+    if !o.hosted || !host_covers(o) {
+        eprintln!("uw: options exceed native render pool support, leaving the title unchanged");
+        return false;
+    }
+    let mut list = match patch_list(o, &read) {
+        Ok(list) => list,
+        Err(bad) => {
+            eprintln!("uw: native code differs at {}, no patches made", offsets(&bad));
+            return false;
+        }
+    };
+    let hud = if hud_k(o).is_some() {
+        let Some(addr) = alloc_near(base, &read, HUD_MEM) else {
+            eprintln!("uw: no space for the native HUD, no patches made");
+            return false;
+        };
+        Some(addr.wrapping_sub(base))
+    } else {
+        None
+    };
+    let extra = memory_only(o, hud, None);
+    let bad = differing(&extra, &read);
+    if !bad.is_empty() {
+        eprintln!("uw: native UI code differs at {}, no patches made", offsets(&bad));
+        return false;
+    }
+    list.extend(extra);
+    write_patches(base, &list, hud.filter(|_| plane_requested(o)))
+}
+
+// Windows x64 uses 4 KiB pages. A single edit can straddle two pages
+// with different permissions, and several edits may share a page.
+const PAGE: usize = 4096;
+
+fn pages(base: usize, list: &[Patch]) -> Vec<usize> {
+    let mut pages = Vec::new();
+    for (at, _, new) in list {
+        if new.is_empty() {
+            continue;
+        }
+        let first = base.wrapping_add(*at);
+        let last = first + (new.len() - 1);
+        pages.extend(((first & !(PAGE - 1))..=last).step_by(PAGE));
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    pages
+}
+
+/// Ok(false) means no bytes changed. A restoration or cache failure
+/// cannot safely fall back to running with the stock settings.
+fn with_write_access(
+    pages: &[usize],
+    mut protect: impl FnMut(usize, u32) -> Option<u32>,
+    write: impl FnOnce() -> bool,
+) -> Result<bool, &'static str> {
+    let mut original = Vec::with_capacity(pages.len());
+    for &page in pages {
+        let Some(old) = protect(page, 0x40) else { break };
+        original.push((page, old));
+    }
+    let ready = original.len() == pages.len();
+    let flushed = !ready || write();
+    let mut restored = true;
+    for (page, old) in original.into_iter().rev() {
+        if protect(page, old).is_none() && protect(page, old).is_none() {
+            restored = false;
+        }
+    }
+    if !restored {
+        return Err("could not restore the original page permissions");
+    }
+    if !flushed {
+        return Err("could not flush the instruction cache");
+    }
+    Ok(ready)
+}
+
+fn write_patches(base: usize, list: &[Patch], plane: Option<usize>) -> bool {
+    let pages = pages(base, list);
+    if !GATE.begin() {
+        eprintln!("uw: the host went on without the patches; none made");
+        return false;
+    }
+    let protect = |page, permissions| {
+        let mut old = 0;
+        // SAFETY: these are whole pages covering only previously validated sites.
+        let ok = unsafe { VirtualProtect(page as *mut c_void, PAGE, permissions, &mut old) };
+        (ok != 0).then_some(old)
+    };
+    let result = with_write_access(&pages, protect, || {
+        for (at, _, new) in list {
+            let to = base.wrapping_add(*at);
+            // SAFETY: every destination page is writable and the input lives in a separate vector.
+            unsafe { std::ptr::copy_nonoverlapping(new.as_ptr(), to as *mut u8, new.len()) };
+        }
+        // SAFETY: the current process and its entire instruction cache.
+        unsafe { FlushInstructionCache(GetCurrentProcess(), std::ptr::null(), 0) != 0 }
+    });
+    match result {
+        Ok(true) => {}
+        Ok(false) => {
+            GATE.cancel();
+            eprintln!("uw: could not make all required pages writable, no patches made");
+            return false;
+        }
+        Err(reason) => {
+            // Returning would allow startup with unsafe permissions or an incoherent image.
+            eprintln!("uw: {reason}, stopping before the game starts");
+            std::process::abort();
+        }
+    }
+    if let Some(at) = plane {
+        // SAFETY: alloc_near owns this writable page for the process
+        // lifetime. The patch list just initialized its header.
+        // Only the generated byte comparisons read this flag.
+        let ptr = (base.wrapping_add(at) + PLANE_FLAG) as *mut u8;
+        let _ = PLANE.set(unsafe { std::sync::atomic::AtomicU8::from_ptr(ptr) });
+    }
+    GATE.finish();
+    eprintln!("uw: patched the game in memory at {base:#x} ({} patches)", list.len());
+    true
+}
 
 pub fn memory_patcher(o: Options) {
     let start = std::time::Instant::now();
@@ -1323,6 +1473,89 @@ pub fn memory_patcher(o: Options) {
 #[cfg(test)]
 mod tests {
     use super::Gate;
+
+    #[test]
+    fn access_failure_restores_pages_without_partial_writes() {
+        let pages = super::pages(0, &[
+            (super::PAGE - 1, vec![], vec![0; 2]),
+            (1, vec![], vec![0]),
+            (2 * super::PAGE, vec![], vec![0]),
+        ]);
+        assert_eq!(pages, [0, super::PAGE, 2 * super::PAGE]);
+        let mut changes = vec![];
+        let result = super::with_write_access(&pages, |at, protection| {
+            changes.push((at, protection));
+            (at < 2 * super::PAGE).then_some(if at == 0 { 2 } else { 32 })
+        }, || panic!("access failed"));
+        assert_eq!(result, Ok(false));
+        assert_eq!(&changes[3..], &[(super::PAGE, 32), (0, 2)]);
+        let gate = super::Gate::new();
+        assert!(gate.begin());
+        gate.cancel();
+        assert!(gate.closed() && !gate.settle() && !gate.begin());
+    }
+
+    #[test]
+    fn restore_and_flush_failures_cannot_claim_a_clean_fallback() {
+        let mut restored = Vec::new();
+        let result = super::with_write_access(&[0, super::PAGE], |at, mode| {
+            if mode == 0x40 {
+                return Some(32);
+            }
+            restored.push(at);
+            (at == 0).then_some(0x40)
+        }, || true);
+        assert!(result.is_err());
+        assert_eq!(restored, [super::PAGE, super::PAGE, 0]);
+        assert!(super::with_write_access(&[0], |_, _| Some(32), || false).is_err());
+    }
+
+    #[test]
+    fn only_the_supported_original_with_the_native_sections_qualifies() {
+        let (stamp, size, _) = super::BUILDS[0];
+        let original = (stamp, size);
+        let mapped = (stamp, size + 0x2000);
+        assert!(super::native_build(original, mapped));
+        assert!(!super::native_build(original, original));
+        assert!(!super::native_build((stamp, size - 1), mapped));
+        assert!(!super::native_build(original, (stamp + 1, mapped.1)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_image_requires_matching_sites_before_publishing_the_output() {
+        use super::*;
+        // A synthetic mapped image with only the header and expected sites.
+        // Nothing in this allocation is executed.
+        let (stamp, size, _) = BUILDS[0];
+        let mapped = size + 0x2000;
+        let mut image = vec![0u8; mapped as usize];
+        image[0x3c] = 0x80;
+        image[0x80..0x84].copy_from_slice(b"PE\0\0");
+        image[0x88..0x8c].copy_from_slice(&stamp.to_le_bytes());
+        image[0xd0..0xd4].copy_from_slice(&mapped.to_le_bytes());
+        let res = (3440, 1440);
+        let o = Options { hosted: true, res: Some(res), ..Default::default() };
+        let ui = ui_size(&o).unwrap();
+        let stock = resolution(res, ui, None, true, &|_, n| Some(vec![0; n])).unwrap();
+        let extras = memory_only(&o, Some(mapped as usize), None);
+        for (at, old, _) in stock.iter().chain(&extras) {
+            if *at < image.len() {
+                image[*at..*at + old.len()].copy_from_slice(old);
+            }
+        }
+        let base = image.as_mut_ptr() as usize;
+        let slot = PRESET_TABLE + 4 * 16;
+        image[HOOK] ^= 1;
+        assert!(!patch_native_at(base, &o, (stamp, size)));
+        assert_eq!(&image[slot..slot + 8], &[0; 8]);
+        image[HOOK] ^= 1;
+        assert!(patch_native_at(base, &o, (stamp, size)));
+        assert!(crate::settle());
+        assert_eq!(&image[slot..slot + 4], &res.0.to_le_bytes());
+        assert_eq!(&image[slot + 4..slot + 8], &res.1.to_le_bytes());
+        assert_eq!(&image[0x247ad45..0x247ad45 + 10], &[0; 10], "native owns the budget");
+    }
 
     #[test]
     fn the_gate_answers_what_went_in_and_stops_late_patches() {

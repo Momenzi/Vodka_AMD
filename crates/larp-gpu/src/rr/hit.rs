@@ -41,6 +41,29 @@ impl Key {
     fn new(size: [u32; 2], format: DXGI_FORMAT) -> Self {
         Self { size, format, heap: convert::DEFAULT_HEAP }
     }
+
+    // Match convert::create_texture. The guides have different texel
+    // widths, and the device also charges for layout and alignment.
+    fn spare_fits(
+        self, memory: crate::cardmem::Figures, allocation: impl FnOnce(&D3D12_RESOURCE_DESC) -> u64,
+    ) -> bool {
+        let room = memory.target().saturating_sub(memory.used);
+        if room == 0 {
+            return false;
+        }
+        let bytes = allocation(&D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(self.size[0]),
+            Height: self.size[1],
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: self.format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        });
+        bytes != 0 && bytes != u64::MAX && bytes <= room
+    }
 }
 
 struct Slot {
@@ -99,9 +122,13 @@ impl Pool {
         }
         let Key { size, format, .. } = key;
         if !can_grow(self.0.len(), pressure, || {
-            let bytes = u64::from(size[0]) * u64::from(size[1]) * 8;
-            crate::cardmem::pressure_figures(crate::cardmem::figures())
-                .is_none_or(|m| m.used.saturating_add(bytes) <= m.target())
+            crate::cardmem::pressure_figures(crate::cardmem::figures()).is_none_or(|m| {
+                key.spare_fits(m, |desc| {
+                    let Some(host) = crate::host::host() else { return u64::MAX };
+                    // SAFETY: query a single complete texture description on the live device.
+                    unsafe { host.device.GetResourceAllocationInfo(0, std::slice::from_ref(desc)).SizeInBytes }
+                })
+            })
         }) {
             BUSY.fetch_add(1, Relaxed);
             return None;
@@ -610,6 +637,56 @@ mod tests {
             slots.push(Arc::new(key));
             assert_eq!(*reuse(&mut slots, 3, |s| *s == key).unwrap(), key);
         }
+    }
+
+    fn with_room(room: u64) -> crate::cardmem::Figures {
+        let mut memory = crate::cardmem::Figures { budget: 8 << 30, system: 8 << 30, used: 0 };
+        memory.used = memory.target() - room;
+        memory
+    }
+
+    #[test]
+    fn spare_budget_uses_allocation_size_including_padding() {
+        let key = Key::new([1279, 713], DXGI_FORMAT_R16G16_FLOAT);
+        let bytes = 4 << 20;
+        assert!(key.spare_fits(with_room(bytes), |_| bytes));
+        assert!(!key.spare_fits(with_room(bytes - 1), |_| bytes));
+        assert!(!key.spare_fits(with_room(bytes), |_| u64::MAX));
+        assert!(!key.spare_fits(with_room(bytes), |_| 0));
+    }
+
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter"]
+    fn spare_budget_matches_committed_d3d12_guides() -> windows::core::Result<()> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::*;
+
+        // SAFETY: standalone hardware device and live committed textures.
+        let device: ID3D12Device = unsafe {
+            let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let adapter: IDXGIAdapter1 =
+                factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)?;
+            assert_eq!(adapter.GetDesc1()?.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
+            let mut device = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            device.unwrap()
+        };
+        for format in [DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16_FLOAT,
+            DXGI_FORMAT_R16G16B16A16_FLOAT]
+        {
+            let key = Key::new([1279, 713], format);
+            let texture = convert::create_texture(&device, key.size, format)?;
+            // SAFETY: compare the proposed allocation to the actual committed description.
+            let allocation = |d: &D3D12_RESOURCE_DESC| unsafe {
+                device.GetResourceAllocationInfo(0, std::slice::from_ref(d)).SizeInBytes
+            };
+            let bytes = allocation(&unsafe { texture.GetDesc() });
+            assert!((1..u64::MAX).contains(&bytes));
+            eprintln!("{format:?} uses {bytes} bytes");
+            assert!(key.spare_fits(with_room(bytes), allocation), "{format:?} should fit");
+            assert!(!key.spare_fits(with_room(bytes - 1), allocation), "{format:?} over target");
+        }
+        Ok(())
     }
 
     #[test]

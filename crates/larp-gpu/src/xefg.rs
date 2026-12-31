@@ -382,6 +382,8 @@ struct Running {
     tagged: bool,
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
+    live_at_start: u32,
+    follows_live: bool,
     meter: Meter,
 }
 
@@ -588,7 +590,10 @@ fn build(
     );
     let running = Running {
         fg: generation.transfer(), xell: latency.transfer(), id: 0, flags, enabled: false,
-        tagged: false, slept: None, meter: Meter::new(),
+        tagged: false, slept: None,
+        live_at_start: crate::dlssfg::asked(),
+        follows_live: false,
+        meter: Meter::new(),
     };
     Ok((swap_chain, running, most))
 }
@@ -605,7 +610,7 @@ const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1
 
 /// Tags the frame about to be presented, on `list` (the one that copies it into the back buffer): its depth and
 /// motion vectors, `hudless` (the picture before the interface planes, in `hudless_state`, `size`) and constants.
-/// Without inputs (no dispatch of the layer's upscaler this frame) generation pauses.
+/// Generation pauses without upscaler inputs or when F10 turns it off.
 ///
 /// Returns the depth and motion vector copies tagged: the caller holds them on the list until it has run. Intel's
 /// swap chain records its reads of them into `list` (valid only now), and the copies' other holders (the layer's
@@ -631,11 +636,16 @@ pub(crate) fn tag(
         }
     }
     r.tagged = false;
+    let generate = follows_live(r.live_at_start, crate::dlssfg::asked(), &mut r.follows_live);
     let Some(input) = crate::dlssfg::take_for_xefg() else {
         r.meter.untagged += 1;
         set_enabled(api, r, false);
         return None;
     };
+    if !generate {
+        set_enabled(api, r, false);
+        return None;
+    }
     let want = (if input.depth_inverted { INIT_INVERTED_DEPTH } else { 0 })
         | (if input.vectors_jittered { INIT_JITTERED_MV } else { 0 })
         | (if input.vectors_at_output { INIT_HIGH_RES_MV } else { 0 });
@@ -693,6 +703,14 @@ pub(crate) fn tag(
     r.tagged = true;
     set_enabled(api, r, true);
     Some([input.depth, input.vectors])
+}
+
+// Adapted from hombx / vodka-rdna 56b14f0a (GPL-3.0-or-later).
+/// Allow `LARP_XESS_FG` to start with the menu off. After the first change,
+/// F10 controls generation while the startup multiplier stays fixed.
+fn follows_live(start: u32, live: u32, follows: &mut bool) -> bool {
+    *follows |= live != start;
+    !*follows || live > 0
 }
 
 fn claim_sleep(slept: &mut Option<u32>, id: u32) -> bool {
@@ -795,6 +813,24 @@ pub(crate) fn after_present() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_off_pauses_and_on_resumes() {
+        let mut follows = false;
+        assert!(follows_live(1, 1, &mut follows));
+        assert!(!follows_live(1, 0, &mut follows));
+        assert!(follows_live(1, 2, &mut follows));
+        assert!(!follows_live(1, 0, &mut follows));
+        assert!(follows_live(1, 1, &mut follows));
+    }
+
+    #[test]
+    fn variable_only_run_generates_until_the_menu_changes() {
+        let mut follows = false;
+        assert!(follows_live(0, 0, &mut follows));
+        assert!(follows_live(0, 1, &mut follows));
+        assert!(!follows_live(0, 0, &mut follows));
+    }
 
     #[test]
     fn last_multiplier_clears_on_plain_disabled_and_failed_presents_then_recovers() {

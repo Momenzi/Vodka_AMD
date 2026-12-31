@@ -7,7 +7,7 @@ use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, add_ref, missing, put, text,
+    Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, add_ref, missing, put,
 };
 
 /// HDR mode; asked for with this interface id since 2020.
@@ -63,13 +63,18 @@ type This = *const Object;
 /// 2: disabled (SDR), also once the swap chain refused HDR10 for a 10-bit picture
 /// (`larp_gpu::hdr::title_display_info`), so a title asking again renders SDR instead of PQ into an
 /// SDR swap chain. Its asks before the first swap chain are answered by the display alone.
-extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
-    if let Some([min, max, max_full]) = larp_gpu::hdr::title_display_info() {
+pub(crate) extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+    hdr_result(preference, info.cast(), super::display_info(preference))
+}
+
+pub(crate) fn hdr_result(preference: u32, info: *mut [f32; 3], answer: Result<Option<[f32; 3]>, ()>) -> u32 {
+    let Ok(answer) = answer else { return 0 };
+    if let Some([min, max, max_full]) = answer {
         if !info.is_null() {
             // XDisplayHdrModeInfo: { f32 minToneMapLuminance, maxToneMapLuminance, maxFullFrameToneMapLuminance }
             // SAFETY: title-provided out struct of 3 f32s.
             unsafe {
-                info.cast::<[f32; 3]>().write([min, max, max_full]);
+                info.write_unaligned([min, max, max_full]);
             }
         }
         tracing::info!(preference, min, max, max_full, "HDR mode: enabled (HDR10)");
@@ -81,14 +86,13 @@ extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -
 
 /// Nothing launches URIs for the title: no store, browser or console app
 /// exists here, and the console's are online services.
-extern "system" fn launch_uri(_: This, _user: *const c_void, uri: *const c_char) -> HRESULT {
-    tracing::debug!(uri = text(uri).unwrap_or_default(), "URI: not launched");
+extern "system" fn launch_uri(_: This, _user: *const c_void, _uri: *const c_char) -> HRESULT {
     NOT_SUPPORTED
 }
 
 /// A deferral keeps the host display on, as on the console, through a
 /// power request; the handle is that request.
-extern "system" fn acquire_deferral(_: This, out: *mut *mut c_void) -> HRESULT {
+pub(crate) extern "system" fn acquire_deferral(_: This, out: *mut *mut c_void) -> HRESULT {
     use windows_sys::Win32::System::Power::{
         PowerCreateRequest, PowerRequestDisplayRequired, PowerSetRequest,
     };
@@ -96,7 +100,7 @@ extern "system" fn acquire_deferral(_: This, out: *mut *mut c_void) -> HRESULT {
         POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT,
     };
     if out.is_null() {
-        return super::xasync::E_INVALIDARG;
+        return super::xgameruntime::E_INVALIDARG;
     }
     let mut reason: Vec<u16> = "Title display deferral\0".encode_utf16().collect();
     let mut context = REASON_CONTEXT {
@@ -119,7 +123,7 @@ extern "system" fn acquire_deferral(_: This, out: *mut *mut c_void) -> HRESULT {
     put(out, request)
 }
 
-extern "system" fn close_deferral(_: This, handle: *mut c_void) {
+pub(crate) extern "system" fn close_deferral(_: This, handle: *mut c_void) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Power::{PowerClearRequest, PowerRequestDisplayRequired};
     if !handle.is_null() {
@@ -182,7 +186,7 @@ fn screenshot_with(
     use windows_sys::Win32::Foundation::E_FAIL;
 
     if result.is_null() {
-        return super::xasync::E_INVALIDARG;
+        return super::xgameruntime::E_INVALIDARG;
     }
     match save() {
         Ok(value) => put(result, value),
@@ -196,7 +200,7 @@ fn screenshot_with(
 
 fn save_screenshot() -> Screenshot {
     let folder = larp_core::config::Config::load()?.data_subdir("screenshots")?;
-    let (id, png) = larp_gpu::capture::photo::capture_png()?;
+    let (id, png) = super::capture_png()?;
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -273,7 +277,7 @@ mod tests {
     fn screenshot_writes_only_on_success_and_preserves_guards() {
         assert_eq!(
             take_screenshot(null(), null(), null_mut()),
-            super::super::xasync::E_INVALIDARG
+            super::super::xgameruntime::E_INVALIDARG
         );
         let mut guarded = [0xA5A5u16; 128];
         let out = guarded[1..]

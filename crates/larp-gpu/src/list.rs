@@ -3095,10 +3095,29 @@ fn count_dispatch() {
     count_dispatches(1);
 }
 
+const DISPATCH: u32 = 2;
+
+// Adapted from Rssln-0o0 / vodka-rdna 941f5847 (GPL-3.0-or-later).
+fn indirect_records(
+    spec: (u32, u32, u32),
+    argument_buffer: Option<crate::indirect::Buffer>,
+    counted: bool,
+    count_buffer: Option<crate::indirect::Buffer>,
+    rejected_draw: impl FnOnce(),
+) -> Option<crate::indirect::Records> {
+    let records = argument_buffer
+        .filter(|_| !counted || count_buffer.is_some())
+        .and_then(|src| crate::indirect::records(spec, src, count_buffer));
+    if records.is_none() && spec.0 != DISPATCH {
+        rejected_draw();
+    }
+    records
+}
+
 /// `back`: the list of ours the execution is recorded into (none: it is
 /// only counted as dropped).
 fn execute_indirect_back(
-    back: Option<&mut Recorded>,
+    mut back: Option<&mut Recorded>,
     signature: This,
     max: u32,
     arguments: This,
@@ -3118,33 +3137,57 @@ fn execute_indirect_back(
             offset,
         })
     };
-    let source = buffer(arguments, offset);
-    let counter = buffer(count, count_offset);
+    let argument_buffer = buffer(arguments, offset);
+    let count_buffer = buffer(count, count_offset);
     let mut ran = false;
     if let [[kind, ..]] = args {
-        const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         let spec = (kind, stride, max);
-        let records = source
-            .filter(|_| count.is_null() || counter.is_some())
-            .and_then(|src| crate::indirect::records(spec, src, counter));
-        // A valid zero-count command reads no argument records and cannot
-        // affect a query. In particular, offset == width needs no shadow.
-        if max == 0 && records.is_some() {
-            return;
-        }
-        #[cfg(feature = "diagnostics")]
-        if records.is_none() {
+        let records = indirect_records(
+            spec,
+            argument_buffer,
+            !count.is_null(),
+            count_buffer,
+            || {
+                if let Some(back) = back.as_deref_mut() {
+                    with_back_state(back, |list, s| s.queried(list, false));
+                }
+            },
+        );
+        let Some(records) = records else {
+            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let argument_bytes = u64::from(stride) * u64::from(max);
+                tracing::warn!(
+                    signature = ?args,
+                    stride,
+                    max,
+                    argument_offset = offset,
+                    argument_bytes,
+                    argument_width = ?argument_buffer.map(|b| b.width),
+                    count_offset,
+                    count_width = ?count_buffer.map(|b| b.width),
+                    "ExecuteIndirect rejected an invalid buffer range"
+                );
+            }
+            #[cfg(feature = "diagnostics")]
             crate::pipeline::note_why(format!(
                 "invalid indirect buffers: kind {kind}, stride {stride}, max {max}, offset {offset}, width {:?}, count offset {count_offset}, count width {:?}",
-                source.map(|b| b.width),
-                counter.map(|b| b.width),
+                argument_buffer.map(|b| b.width),
+                count_buffer.map(|b| b.width),
             ));
+            INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        };
+        // A valid zero-count command reads no argument records and cannot
+        // affect a query. In particular, offset == width needs no shadow.
+        if max == 0 {
+            return;
         }
         if let Some(back) = back {
             with_back_state(back, |list, s| {
-                ran = records.is_some_and(|r| s.execute_indirect(list, spec, r, rr_frame));
+                ran = s.execute_indirect(list, spec, records, rr_frame);
                 if kind != DISPATCH {
                     s.queried(list, ran);
                 }
@@ -3152,7 +3195,15 @@ fn execute_indirect_back(
         }
     }
     if !ran {
-        indirect_dropped(signature, stride, args, max, source, offset, !count.is_null());
+        indirect_dropped(
+            signature,
+            stride,
+            args,
+            max,
+            argument_buffer,
+            offset,
+            !count.is_null(),
+        );
     }
 }
 
@@ -3732,6 +3783,34 @@ pub(crate) fn submitted_as(this: This) -> This {
 #[cfg(test)]
 mod legacy_tests {
     use super::*;
+
+    #[test]
+    fn rejected_indirect_ranges_notify_graphics_queries_only() {
+        use crate::indirect::Buffer;
+
+        let args = Buffer {
+            base: 4096,
+            width: 16,
+            offset: 0,
+        };
+        let short = Buffer { width: 8, ..args };
+        let count = Buffer { offset: 16, ..args };
+        for (kind, source, counted, counter, valid, notify) in [
+            (0, short, false, None, false, true),
+            (0, args, true, Some(count), false, true),
+            (0, args, true, None, false, true),
+            (DISPATCH, short, false, None, false, false),
+            (10, short, false, None, false, true),
+            (0, args, false, None, true, false),
+        ] {
+            let mut notified = false;
+            let records = indirect_records((kind, 16, 1), Some(source), counted, counter, || {
+                notified = true
+            });
+            assert_eq!(records.is_some(), valid);
+            assert_eq!(notified, notify);
+        }
+    }
 
     #[test]
     fn alias_resolution_commits_both_owners_or_neither() {

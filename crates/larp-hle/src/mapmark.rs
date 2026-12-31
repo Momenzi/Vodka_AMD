@@ -151,14 +151,23 @@ extern "system" fn ask(viewport: usize, cursor: *const Vec4) -> u32 {
         (id, at.filter(usable))
     };
     tracing::info!(at = ?at.map(|v| v.0), "map: a place is asked for under the cursor (none: the title's own answer is used)");
-    *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = at.map(|at| (viewport, at));
+    remember(viewport, at);
     id
 }
 
+fn remember(viewport: usize, at: Option<Vec4>) {
+    *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = at.map(|at| (viewport, at));
+}
+
+fn take_for(viewport: usize) -> Option<Vec4> {
+    ASKED.lock().unwrap_or_else(|e| e.into_inner())
+        .take_if(|(of, _)| *of == viewport)
+        .map(|(_, at)| at)
+}
+
 extern "system" fn answer(viewport: usize, out: *mut Vec4) -> u8 {
-    let asked = ASKED.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(of, _)| *of == viewport);
-    match asked {
-        Some((_, at)) => {
+    match take_for(viewport) {
+        Some(at) => {
             // SAFETY: the title's own slot for the answer.
             unsafe { *out = at };
             1
@@ -197,6 +206,28 @@ mod tests {
         assert_eq!((PRESS + 0x1c + 5).wrapping_add_signed(by as isize), CAMERA_OF);
         // Nothing caught on this thread, no map hooks: no camera.
         assert_eq!(unsafe { camera_for(0, 1) }, None);
+    }
+
+    #[test]
+    fn only_the_matching_viewport_consumes_the_latest_click_once() {
+        let first = Vec4([23.0, 36.0, 0.0, 1.0]);
+        let next = Vec4([-1.0, 2.0, 3.0, 1.0]);
+        remember(1, Some(first));
+        assert_eq!(take_for(2), None);
+        assert_eq!(take_for(1), Some(first));
+        assert_eq!(take_for(1), None);
+        remember(1, Some(first));
+        remember(1, Some(next));
+        assert_eq!(take_for(1), Some(next));
+        remember(1, Some(first));
+        remember(2, Some(next));
+        assert_eq!(take_for(1), None);
+        assert_eq!(take_for(2), Some(next));
+        for invalid in [f32::NAN, f32::INFINITY, -50_000.0, 50_000.0] {
+            remember(1, Some(first));
+            remember(1, Some(Vec4([invalid, 2.0, 3.0, 1.0])).filter(usable));
+            assert_eq!(take_for(1), None);
+        }
     }
 
     #[test]

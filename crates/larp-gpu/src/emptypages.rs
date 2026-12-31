@@ -22,9 +22,9 @@
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::thread::Thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const KERNEL_PAGE: usize = 4096;
 const BLOCK: usize = 64 << 10;
@@ -34,25 +34,33 @@ const STEP: usize = 1 << 20;
 /// Free RAM under which the walks start, and at which they end.
 const WANT: u64 = 6 << 30;
 const ENOUGH: u64 = 8 << 30;
-/// Between two walks while RAM stays short. Doubles up to [`REST_MOST`] while they find little.
+/// Minimum time after a walk. Doubles up to [`REST_MOST`] while walks find little.
 const REST: Duration = Duration::from_secs(60);
 const REST_MOST: Duration = Duration::from_secs(600);
 const LITTLE: u64 = 32 << 20;
 const BACK_MOST: u8 = 2;
 
-static WANTED: AtomicBool = AtomicBool::new(false);
+// Odd while RAM is short. Counting transitions lets a new shortage cut
+// short the extra backoff even if recovery happened during a walk.
+static PRESSURE: AtomicUsize = AtomicUsize::new(0);
 
 fn wanted(previous: bool, headroom: Option<(u64, u64)>) -> bool {
     headroom.map_or(previous, |(_, physical)| physical < if previous { ENOUGH } else { WANT })
 }
 
+fn update_pressure(pressure: &AtomicUsize, headroom: Option<(u64, u64)>) -> bool {
+    let before = pressure.load(Relaxed) & 1 != 0;
+    let now = wanted(before, headroom);
+    if before != now {
+        pressure.fetch_add(1, Relaxed);
+    }
+    now && !before
+}
+
 /// Once a second, with the second's shared sample. Only wakes the thread.
 pub(crate) fn second(headroom: Option<(u64, u64)>) {
     static THREAD: OnceLock<Option<Thread>> = OnceLock::new();
-    let before = WANTED.load(Relaxed);
-    let now = wanted(before, headroom);
-    WANTED.store(now, Relaxed);
-    if !now || before {
+    if !update_pressure(&PRESSURE, headroom) {
         return;
     }
     let thread = THREAD.get_or_init(|| {
@@ -71,6 +79,29 @@ pub(crate) fn second(headroom: Option<(u64, u64)>) {
     }
 }
 
+fn wait_for_pressure(pressure: &AtomicUsize) -> usize {
+    loop {
+        let current = pressure.load(Relaxed);
+        if current & 1 != 0 {
+            return current;
+        }
+        std::thread::park();
+    }
+}
+
+fn rest_after_walk(pressure: &AtomicUsize, started: usize, minimum: Duration, rest: Duration) {
+    let finished = Instant::now();
+    loop {
+        // A pending startup token or a spurious wake must not skip the minimum.
+        let same_shortage = pressure.load(Relaxed) == started;
+        let deadline = finished + if same_shortage { rest } else { minimum };
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return;
+        };
+        std::thread::park_timeout(remaining);
+    }
+}
+
 fn run() {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE};
     // SAFETY: a plain call on our own thread.
@@ -78,10 +109,7 @@ fn run() {
     let mut walk = Walk::default();
     let mut rest = REST;
     loop {
-        if !WANTED.load(Relaxed) {
-            std::thread::park();
-            continue;
-        }
+        let started = wait_for_pressure(&PRESSURE);
         // The title is still filling its heaps.
         if crate::pipeline::bulk_building() {
             std::thread::sleep(Duration::from_secs(1));
@@ -91,13 +119,12 @@ fn run() {
         for (base, len) in crate::regions::committed_heaps() {
             bytes += walk.heap(base, len, || {
                 std::thread::sleep(Duration::from_millis(1));
-                WANTED.load(Relaxed) && !crate::pipeline::bulk_building()
+                PRESSURE.load(Relaxed) & 1 != 0 && !crate::pipeline::bulk_building()
             });
         }
         crate::ram::gave(crate::ram::Source::EmptyPages, bytes);
         rest = if bytes < LITTLE { (rest * 2).min(REST_MOST) } else { REST };
-        // The next time RAM gets short ends the rest early.
-        std::thread::park_timeout(rest);
+        rest_after_walk(&PRESSURE, started, REST, rest);
     }
 }
 
@@ -295,6 +322,74 @@ mod tests {
         assert_eq!(heap.present(0), 0);
         heap.write(0, 0);
         assert_eq!(walk.heap(heap.0, heap.1, || false), 0, "told to stop");
+    }
+
+    const SHORT_REST: Duration = Duration::from_millis(40);
+
+    #[test]
+    fn startup_notification_cannot_start_a_second_walk_early() {
+        let pressure = AtomicUsize::new(0);
+        assert!(update_pressure(&pressure, Some((0, WANT - 1))));
+        std::thread::spawn(move || {
+            std::thread::current().unpark();
+            let first = wait_for_pressure(&pressure);
+            let finished = Instant::now();
+            rest_after_walk(&pressure, first, SHORT_REST, SHORT_REST);
+            assert_eq!(wait_for_pressure(&pressure), first);
+            assert!(finished.elapsed() >= SHORT_REST);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn notifications_during_walk_and_rest_do_not_skip_backoff() {
+        let pressure = AtomicUsize::new(1);
+        let (ready, walking) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let first = wait_for_pressure(&pressure);
+            ready.send(()).unwrap();
+            std::thread::current().unpark();
+            let finished = Instant::now();
+            rest_after_walk(&pressure, first, SHORT_REST, SHORT_REST * 2);
+            assert!(finished.elapsed() >= SHORT_REST * 2);
+        });
+        walking.recv().unwrap();
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(5));
+            worker.thread().unpark();
+        }
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn recovery_stops_walks_until_pressure_returns() {
+        let pressure = AtomicUsize::new(1);
+        let (next, walks) = std::sync::mpsc::channel();
+        let first = wait_for_pressure(&pressure);
+        assert!(!update_pressure(&pressure, Some((0, ENOUGH))));
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                rest_after_walk(&pressure, first, SHORT_REST, SHORT_REST);
+                next.send(wait_for_pressure(&pressure)).unwrap();
+            });
+            assert!(walks.recv_timeout(SHORT_REST * 2).is_err());
+            assert!(update_pressure(&pressure, Some((0, WANT - 1))));
+            worker.thread().unpark();
+            assert_eq!(walks.recv_timeout(Duration::from_secs(2)).unwrap(), 3);
+        });
+    }
+
+    #[test]
+    fn renewed_pressure_shortens_only_the_extra_backoff() {
+        let pressure = AtomicUsize::new(1);
+        let first = wait_for_pressure(&pressure);
+        assert!(!update_pressure(&pressure, Some((0, ENOUGH))));
+        assert!(update_pressure(&pressure, Some((0, WANT - 1))));
+        let finished = Instant::now();
+        rest_after_walk(&pressure, first, SHORT_REST, Duration::from_secs(2));
+        assert!(finished.elapsed() >= SHORT_REST);
+        assert!(finished.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

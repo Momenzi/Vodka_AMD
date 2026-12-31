@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-27. Reuse skuzadev's controller speaker path (de3a1dfa, d958b287, 6dd7de21, a0bcfc07).
 //! The DualSense's speaker, played as the console version plays it. Ported
 //! from Chris346logo/dualsense-ps5-parity 1.3 (`dualsense/speaker.rs`,
 //! GPL-3.0-or-later) onto VODKA's PadHaptics player (`haptics`) and HID
@@ -1512,7 +1513,7 @@ mod tests {
 
     #[test]
     fn the_volume_is_the_consoles_unless_chosen_and_never_silent_or_louder() {
-        use larp_game::settings::{SETTINGS, Target};
+        use super::super::speaker_settings::{SETTINGS, Target};
         assert_eq!(volume_of(None), 0x64);
         let def = SETTINGS.iter().find(|s| s.target == Target::Controller(ControllerOption::SpeakerVolume)).unwrap();
         let levels: Vec<u8> = def.choices.iter().map(|c| volume_of(Some(c.value as f32))).collect();

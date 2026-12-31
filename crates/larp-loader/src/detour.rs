@@ -219,6 +219,10 @@ pub unsafe fn detour(
 /// to `hook`: to the hook itself where it is in reach, else to a relay
 /// (`jmp [rip+0]; <hook>`) in a page of ours near `target`.
 fn reach(target: usize, hook: usize) -> Result<i32, DetourError> {
+    reach_with(&System, target, hook)
+}
+
+fn reach_with(memory: &impl Memory, target: usize, hook: usize) -> Result<i32, DetourError> {
     let aim = |to: usize| i32::try_from(to as i64 - (target + 5) as i64).ok();
     if let Some(jump) = aim(hook) {
         return Ok(jump);
@@ -239,16 +243,8 @@ fn reach(target: usize, hook: usize) -> Result<i32, DetourError> {
     let mut code = Vec::with_capacity(JUMP_LEN);
     code.extend_from_slice(&JUMP);
     code.extend_from_slice(&(hook as u64).to_le_bytes());
-    // SAFETY: our page, executable whenever a detour in it can run.
-    unsafe {
-        let mut old = 0u32;
-        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-            return Err(DetourError::Protect(page));
-        }
-        std::ptr::copy_nonoverlapping(code.as_ptr(), relay as *mut u8, code.len());
-        VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut old);
-        FlushInstructionCache(GetCurrentProcess(), relay as *const _, code.len());
-    }
+    // SAFETY: our unused slot. Only publish it after protection and cache flush succeed.
+    unsafe { write_code(memory, relay, &code, Some(PAGE_EXECUTE_READ)) }?;
     pages[index].1 = used + SLOT;
     Ok(jump)
 }
@@ -538,6 +534,14 @@ mod tests {
             if !stuck {
                 assert_eq!(left(), PAGE_EXECUTE_READ, "{fail:?}");
             }
+        }
+        // A distant destination requires a relay. A close or flush failure must
+        // be reported before the caller can use its displacement.
+        start();
+        for fail in [&[1][..], &[2]] {
+            let result = reach_with(&Failing::at(fail), page, page ^ (1usize << 40));
+            assert!(matches!(result, Err(DetourError::Finish(_))), "{fail:?}: {result:?}");
+            assert_eq!((bytes(), left()), (OLD, PAGE_EXECUTE_READ));
         }
         // The call of a stub: what fails first is the stub's own room, then the site.
         let stub = [0xb8, 1, 0, 0, 0, 0xc3];

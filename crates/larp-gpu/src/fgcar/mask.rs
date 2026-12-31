@@ -18,12 +18,17 @@ const COLUMNS: usize = 3;
 const FIELD: usize = 4;
 const BOX: usize = 5;
 const UNDER: usize = 6;
-const PASSES: usize = 7;
 
 /// Rounds of spreading the mark along rows, then columns.
 const SPREADS: usize = 4;
-/// The longest line a spread takes (1024 threads of 4 pixels).
-const LONGEST: u32 = 4096;
+/// One group scans a whole line, including runs crossing thread boundaries.
+const SCAN_THREADS: [u32; 3] = [256, 512, 1024];
+const PER_THREAD: u32 = 4;
+const LONGEST: u32 = SCAN_THREADS[SCAN_THREADS.len() - 1] * PER_THREAD;
+
+fn scan_variant(length: u32) -> Option<usize> {
+    SCAN_THREADS.iter().position(|&threads| length <= threads * PER_THREAD)
+}
 
 /// t0-t3: stencil, motion, depth, previous mark; u0-u3: mark, field, nearest seed, box.
 const TABLE: u32 = 8;
@@ -57,9 +62,18 @@ struct Settings {
 const SETTINGS: u32 = (size_of::<Settings>() / 4) as u32;
 const _: () = assert!(size_of::<Settings>() == 56);
 
+type Scans = [OnceLock<Result<ID3D12PipelineState, String>>; SCAN_THREADS.len()];
+
 struct Shared {
     root: ID3D12RootSignature,
-    pipelines: Vec<ID3D12PipelineState>,
+    mark_format: DXGI_FORMAT,
+    nearest: ID3D12PipelineState,
+    mark: ID3D12PipelineState,
+    rows: Scans,
+    columns: Scans,
+    field: ID3D12PipelineState,
+    bounds: ID3D12PipelineState,
+    under: ID3D12PipelineState,
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -75,6 +89,46 @@ unsafe impl Sync for Shared {}
 fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
     static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
     SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
+}
+
+/// The binary marks alternate between SRV loads and typed UAV reads and writes.
+/// Nearest and Box use 32-bit atomics and never take this narrower format.
+fn mark_format(support: Option<D3D12_FEATURE_DATA_FORMAT_SUPPORT>) -> DXGI_FORMAT {
+    if support.is_some_and(|s| {
+        s.Support1.contains(
+            D3D12_FORMAT_SUPPORT1_TEXTURE2D
+                | D3D12_FORMAT_SUPPORT1_SHADER_LOAD
+                | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
+        ) && s.Support2.contains(D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)
+    }) {
+        DXGI_FORMAT_R8_UINT
+    } else {
+        DXGI_FORMAT_R32_UINT
+    }
+}
+
+fn compile(pass: usize, threads: u32) -> Result<Vec<u8>, String> {
+    let source = format!("#define PASS {pass}\n#define LINE_THREADS {threads}\n#define PER_THREAD {PER_THREAD}\n{SOURCE}");
+    crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+        .map_err(|e| format!("its pass {pass} did not compile ({e})"))
+}
+
+fn pipeline(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    pass: usize,
+    threads: u32,
+) -> Result<ID3D12PipelineState, String> {
+    let code = compile(pass, threads)?;
+    // SAFETY: the description points at the live code and root signature through the call.
+    unsafe {
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        })
+    }
+    .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))
 }
 
 impl Shared {
@@ -116,22 +170,12 @@ impl Shared {
             })
         }
         .map_err(|e| format!("its heap ({e})"))?;
-        let mut pipelines = Vec::with_capacity(PASSES);
-        for pass in 0..PASSES {
-            let source = format!("#define PASS {pass}\n{SOURCE}");
-            let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-                .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
-            // SAFETY: the description points at the live code and root signature through the call.
-            let pso = unsafe {
-                device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                    ..Default::default()
-                })
-            }
-            .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))?;
-            pipelines.push(pso);
-        }
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: DXGI_FORMAT_R8_UINT, ..Default::default() };
+        // SAFETY: a plain query into a structure of its size.
+        let queried = unsafe {
+            device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut support).cast(), size_of_val(&support) as u32)
+        };
+        let fixed = |pass| pipeline(device, &root, pass, 0);
         // SAFETY: plain queries of a live heap and device.
         unsafe {
             Ok(Shared {
@@ -139,8 +183,15 @@ impl Shared {
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: device.GetDescriptorHandleIncrementSize(kind),
                 views,
+                mark_format: mark_format(queried.is_ok().then_some(support)),
+                nearest: fixed(NEAREST)?,
+                mark: fixed(MARK)?,
+                rows: Scans::default(),
+                columns: Scans::default(),
+                field: fixed(FIELD)?,
+                bounds: fixed(BOX)?,
+                under: fixed(UNDER)?,
                 root,
-                pipelines,
                 tables: Tables::new(TABLES, TABLE),
             })
         }
@@ -229,6 +280,8 @@ fn zoom(before: f32, now: f32) -> f32 {
 
 pub(crate) struct Mask {
     size: [u32; 2],
+    rows: &'static ID3D12PipelineState,
+    columns: &'static ID3D12PipelineState,
     /// This frame's and the previous frame's, by turns; `next` is written next.
     marks: [ID3D12Resource; 2],
     next: usize,
@@ -262,15 +315,24 @@ fn texture(size: [u32; 2], format: DXGI_FORMAT, state: D3D12_RESOURCE_STATES, wh
 impl Mask {
     pub(crate) fn new(size: [u32; 2]) -> Result<Mask, String> {
         let host = crate::host::host().ok_or("no host device")?;
-        shared(&host.device)?;
-        if size[0] > LONGEST || size[1] > LONGEST {
+        let [Some(x), Some(y)] = size.map(scan_variant) else {
             return Err(format!("render size {}x{} is past the spread's {LONGEST}", size[0], size[1]));
-        }
+        };
+        let shared = shared(&host.device)?;
+        // Compile only the variants used by this extent, once across resizes.
+        let scan = |slots: &'static Scans, pass, index: usize| {
+            slots[index]
+                .get_or_init(|| pipeline(&host.device, &shared.root, pass, SCAN_THREADS[index]))
+                .as_ref()
+                .map_err(Clone::clone)
+        };
         Ok(Mask {
             size,
+            rows: scan(&shared.rows, ROWS, x)?,
+            columns: scan(&shared.columns, COLUMNS, y)?,
             marks: [
-                texture(size, DXGI_FORMAT_R32_UINT, REST, "a mark")?,
-                texture(size, DXGI_FORMAT_R32_UINT, REST, "a mark")?,
+                texture(size, shared.mark_format, REST, "a mark")?,
+                texture(size, shared.mark_format, REST, "a mark")?,
             ],
             next: 0,
             before_valid: false,
@@ -356,8 +418,8 @@ impl Mask {
         srv(f.depth, stencil_format, 1, 0);
         srv(f.vectors, motion_format, 0, 1);
         srv(f.depth, depth_format, 0, 2);
-        srv(&self.marks[before], DXGI_FORMAT_R32_UINT, 0, 3);
-        uav(&self.marks[write], DXGI_FORMAT_R32_UINT, 4);
+        srv(&self.marks[before], shared.mark_format, 0, 3);
+        uav(&self.marks[write], shared.mark_format, 4);
         uav(&self.field, DXGI_FORMAT_R16G16_FLOAT, 5);
         uav(&self.nearest, DXGI_FORMAT_R32_UINT, 6);
         uav(&self.bounds, DXGI_FORMAT_R32_UINT, 7);
@@ -375,20 +437,20 @@ impl Mask {
             list.SetComputeRootSignature(&shared.root);
             list.SetComputeRoot32BitConstants(0, SETTINGS, (&raw const settings).cast(), 0);
             list.SetComputeRootDescriptorTable(1, table);
-            let dispatch = |pass: usize, x: u32, y: u32| {
-                list.SetPipelineState(&shared.pipelines[pass]);
+            let dispatch = |pass: &ID3D12PipelineState, x: u32, y: u32| {
+                list.SetPipelineState(pass);
                 list.Dispatch(x, y, 1);
                 list.ResourceBarrier(std::slice::from_ref(&all_uav));
             };
-            dispatch(NEAREST, groups[0], groups[1]);
-            dispatch(MARK, groups[0], groups[1]);
+            dispatch(&shared.nearest, groups[0], groups[1]);
+            dispatch(&shared.mark, groups[0], groups[1]);
             for _ in 0..SPREADS {
-                dispatch(ROWS, self.size[1], 1);
-                dispatch(COLUMNS, self.size[0], 1);
+                dispatch(self.rows, self.size[1], 1);
+                dispatch(self.columns, self.size[0], 1);
             }
-            dispatch(BOX, groups[0], groups[1]);
-            dispatch(UNDER, groups[0], groups[1]);
-            dispatch(FIELD, groups[0], groups[1]);
+            dispatch(&shared.bounds, groups[0], groups[1]);
+            dispatch(&shared.under, groups[0], groups[1]);
+            dispatch(&shared.field, groups[0], groups[1]);
             list.ResourceBarrier(&[
                 transition(&self.marks[write], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST),
                 transition(&self.field, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST),
@@ -403,6 +465,57 @@ impl Mask {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_marks_require_every_view_operation() {
+        let full = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            Format: DXGI_FORMAT_R8_UINT,
+            Support1: D3D12_FORMAT_SUPPORT1_TEXTURE2D
+                | D3D12_FORMAT_SUPPORT1_SHADER_LOAD
+                | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
+            Support2: D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE,
+        };
+        assert_eq!(mark_format(Some(full)), DXGI_FORMAT_R8_UINT);
+        assert_eq!(mark_format(None), DXGI_FORMAT_R32_UINT);
+        for missing in [
+            D3D12_FORMAT_SUPPORT1_TEXTURE2D,
+            D3D12_FORMAT_SUPPORT1_SHADER_LOAD,
+            D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
+        ] {
+            let partial = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Support1: full.Support1 & !missing, ..full };
+            assert_eq!(mark_format(Some(partial)), DXGI_FORMAT_R32_UINT);
+        }
+        for missing in [D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD, D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE] {
+            let partial = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Support2: full.Support2 & !missing, ..full };
+            assert_eq!(mark_format(Some(partial)), DXGI_FORMAT_R32_UINT);
+        }
+    }
+
+    #[test]
+    fn each_axis_uses_the_smallest_group_covering_the_whole_line() {
+        let threads = |length| scan_variant(length).map(|index| SCAN_THREADS[index]);
+        for length in 1..=4096 {
+            let expected = match length {
+                1..=1024 => 256,
+                1025..=2048 => 512,
+                _ => 1024,
+            };
+            assert_eq!(threads(length), Some(expected));
+        }
+        assert_eq!([2560, 1440].map(threads), [Some(1024), Some(512)]);
+        assert_eq!([720, 1280].map(threads), [Some(256), Some(512)]);
+        assert_eq!(threads(4097), None);
+        assert_eq!(threads(u32::MAX), None);
+    }
+
+    #[test]
+    fn all_row_and_column_variants_compile() {
+        for pass in [ROWS, COLUMNS] {
+            for threads in SCAN_THREADS {
+                compile(pass, threads).expect("line scan shader");
+            }
+        }
+    }
 
     fn tables() -> &'static Tables {
         Box::leak(Box::new(Tables::new(TABLES, TABLE)))

@@ -2,6 +2,7 @@
 //! Run `cargo run -p larp-overlay --example preview -- ember 1.25 output`.
 //! A theme may also be a full launcher theme string. The same scale applies to every view.
 
+use larp_overlay::pathtracing::{Choice, PathTracingView, Target};
 use larp_overlay::perf::{Cpu, FrameGeneration, FrameWarp, Full, Lows, Pipelines};
 use larp_overlay::settings::{Control, Info, Row, Setting, Status, Tag};
 use larp_overlay::{KeyHint, Limiter, Notice, PerfView, Picture, Pool, SettingsView, Theme, Vram};
@@ -26,6 +27,60 @@ fn main() -> Result<(), Box<dyn Error>> {
     let folder = Path::new(folder);
     fs::create_dir_all(folder)?;
     let save = |name: &str, picture: Picture| png(&folder.join(format!("{name}.png")), &picture);
+
+    let choices = |of: &[(&str, &str)]| of.iter().map(|(name, line)| Choice { name: (*name).into(), line: (*line).into() }).collect();
+    let pairs = |of: &[(&str, &str)]| of.iter().map(|(a, b)| ((*a).into(), (*b).into())).collect();
+    let mut traced = PathTracingView {
+        version: "0.3.4 for VODKA 0.9.2".into(),
+        on: true,
+        running: true,
+        hindered: None,
+        split: false,
+        fps: Some(24.6),
+        vram: Some(Vram { used: 6_990_000_000, budget: 7_130_000_000, ..Default::default() }),
+        stats: pairs(&[
+            ("Rendered at", "1712 x 960"), ("Shown at", "2560 x 1440"), ("Upscaling", "DLSS Quality"),
+            ("Denoiser", "Ray Reconstruction"), ("Paths a pixel", "1, up to 6 bounces"),
+            ("Graphics card", "98 % busy"),
+        ]),
+        profiles: choices(&[
+            ("Light", "Fastest, a little more noise"), ("Normal", "Recommended"),
+            ("High", "Two paths a pixel, more reach"), ("Max", "Four paths, eight bounces"),
+        ]),
+        profile: Some(1),
+        pictures: choices(&[
+            ("Performance", "1280 x 720, most FPS"), ("Balanced", "1484 x 835"),
+            ("Quality", "1712 x 960, recommended"), ("DLAA", "2560 x 1440, 12 GB cards"),
+        ]),
+        picture: Some(2),
+        picked: 2,
+        looks: vec!["Optimised".into(), "Your own".into()],
+        about: "Optimised: lights on Low, more FPS. Your own: only to compare. Path tracing goes over both.".into(),
+        launcher: true,
+        takes: pairs(&[
+            ("Forced on", "Ray Reconstruction. Upscaling must be DLSS"),
+            ("Switched off", "The game's own global illumination and reflections: ours take their place"),
+            ("Replaced", "Sun shadows, local light shadows, water lighting near you"),
+            ("Keep off", "Frame generation, Raw reflections, Neural Rendering. Soft shadows: Low"),
+        ]),
+        keys: pairs(&[
+            ("F1", "This menu"), ("F2", "Side by side"), ("F3", "Path tracing on or off"), ("F5", "On-foot controls"),
+            ("F6", "Lock or free the cursor"), ("F7", "First person view"), ("F8", "Camera behind vehicles"),
+            ("F9", "Performance panel"), ("F10", "VODKA settings"),
+        ]),
+        focus: Some(Target::Profile(1)),
+        ..Default::default()
+    };
+    save("f1", traced.draw(scale, 80))?;
+    traced.on = false;
+    traced.split = true;
+    traced.picked = 3;
+    traced.sure = true;
+    traced.look = 1;
+    traced.focus = Some(Target::Relaunch);
+    traced.hover = Some(Target::Profile(2));
+    traced.status = Some(("Path tracing off".into(), false));
+    save("f1-restart", traced.draw(scale, 80))?;
 
     let warning = Notice::Warning {
         headline: "VRAM nearly full, 7.1 of 7.2 GB".into(),
@@ -69,6 +124,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         lows: Some(Lows { one_percent_ms: 38.8, tenth_percent_ms: 41.7, longest_ms: 41.7 }),
         ..Default::default()
     };
+    for (name, all) in [("f9-native-compact", None), ("f9-native-full", Some(Box::new(full())))] {
+        let native = PerfView { version: "1.1.4-beta.2".into(), full: all, ..perf.clone() };
+        save(name, native.draw_native(&theme, scale, 80))?;
+        let generated = PerfView { frame_generation: Some(FrameGeneration { backend: "DLSS".into(), ratio: 4.0, fps: 248.0 }), ..native };
+        save(&format!("{name}-4x"), generated.draw_native(&theme, scale, 80))?;
+    }
     let mut full = full();
     let cluster = PerfView {
         frames_ms: frames(480, &[

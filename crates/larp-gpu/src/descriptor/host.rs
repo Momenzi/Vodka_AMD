@@ -664,6 +664,7 @@ pub(crate) fn probe_view_limit() {
             return;
         }
         let Some(host) = host() else { return };
+        crate::rt::nvapi::warm(&host.device);
         let fits = |count: u32| {
             // SAFETY: plain heap creation; the heap is released at once.
             let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
@@ -2804,6 +2805,38 @@ impl HostHeap {
                 Buffer: D3D12_BUFFER_UAV {
                     NumElements: 1,
                     Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    ..Default::default()
+                },
+            },
+        };
+        // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+        unsafe {
+            host.device.CreateUnorderedAccessView(
+                None::<&ID3D12Resource>,
+                None::<&ID3D12Resource>,
+                Some(&desc),
+                self.write_cpu(index),
+            )
+        };
+        self.publish_slot(index);
+        crate::shows::wrote(self.cpu(index), None, "null");
+    }
+
+    /// Makes slot `index` (a dynamic one) a null 256-byte structured buffer
+    /// UAV for the NVAPI shader-extension fake-UAV slot (`u127, space99`).
+    pub(crate) fn null_nvapi_extn_uav_at(&self, index: u32) {
+        self.keep(index, None);
+        self.set_shift(index, 0);
+        self.set_slot_shape(index, 0);
+        let Some(host) = host() else { return };
+        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    NumElements: 1,
+                    StructureByteStride: 256,
+                    Flags: D3D12_BUFFER_UAV_FLAG_NONE,
                     ..Default::default()
                 },
             },

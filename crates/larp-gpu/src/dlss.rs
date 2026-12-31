@@ -537,12 +537,8 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model's default
-/// for DLAA, Quality and Balanced.
-const PRESET_K: u32 = 11;
-/// `..._L` and `..._M`: NVIDIA's choice for Ultra Performance and for Performance.
-const PRESET_L: u32 = 12;
-const PRESET_M: u32 = 13;
+mod sr;
+use sr::{asked_preset, sr_preset};
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -877,30 +873,6 @@ pub(crate) fn driver_version() -> Option<u32> {
     // SAFETY: both outputs have the sizes declared by NVAPI.
     let status = unsafe { get(&mut version, branch.as_mut_ptr()) };
     (status == 0 && version != 0).then_some(version)
-}
-
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), if any.
-fn asked_preset(value: Option<&str>) -> Option<u32> {
-    let value = value?.trim();
-    // NGX 310.9.16 removed A–D, deprecated E/F and reserves G–I and N/O.
-    match value.to_ascii_uppercase().as_str() {
-        "J" => Some(10),
-        "K" => Some(PRESET_K),
-        "L" => Some(PRESET_L),
-        "M" => Some(PRESET_M),
-        _ => value.parse().ok().filter(|n| matches!(*n, 0 | 10..=13)),
-    }
-}
-
-/// The preset for a perf-quality value: the one asked, else NVIDIA's own choice, K up to Balanced,
-/// M for Performance and L for Ultra Performance. RTX 20 and 30 cards keep K: they compute M and L
-/// without FP8, which costs more than the lower render size gains.
-fn sr_preset(asked: Option<u32>, without_fp8: bool, quality: i32) -> u32 {
-    asked.unwrap_or(match quality {
-        0 if !without_fp8 => PRESET_M,
-        3 if !without_fp8 => PRESET_L,
-        _ => PRESET_K,
-    })
 }
 
 /// The preset of the last Super Resolution feature made; 0 before the first.
@@ -1708,9 +1680,8 @@ struct FeatureRequest {
 
 impl FeatureRequest {
     fn for_sr(self, asked: Option<u32>, without_fp8: bool) -> Self {
-        // Only J and K accept an exposure texture (SR guide §3.9).
-        let manual = matches!(sr_preset(asked, without_fp8, self.quality), 10 | PRESET_K);
-        Self { auto_exposure: self.auto_exposure || !manual, ..self }
+        let preset = sr_preset(asked, without_fp8, self.quality);
+        Self { auto_exposure: self.auto_exposure || sr::needs_auto_exposure(preset), ..self }
     }
 
     fn for_rr(self, packed: bool) -> Self {
@@ -2988,6 +2959,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
                         map.set_resource(c"GBuffer.Roughness", guides.roughness.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
                         map.set_resource(c"DLSSD.SpecularHitDistance", hit_guide.unwrap_or(std::ptr::null_mut()));
                         map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", rr_reactive.unwrap_or(std::ptr::null_mut()));
+                        map.set_resource(c"DLSSD.ResponsivityMask", guides.quick.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
                         map.set_resource(c"GBuffer.SpecularMvec", guides.specular_mv.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
                         map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
                         map.set_pointer(c"ViewToClipMatrix", vtc.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));

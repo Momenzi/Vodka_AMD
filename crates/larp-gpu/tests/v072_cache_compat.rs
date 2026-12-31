@@ -180,7 +180,7 @@ fn pipeline_keys() {
                 "fn folder()",
             )),
         ],
-        "f898119018b38028800a7951dd742cbc17b6c17857f73102f1d034a5672ec294",
+        "18b5649b17556124dfda5434567d1900a2927a08ab86886aaaefea26a1e20734",
     );
     pin(
         "pipeline keys",
@@ -207,7 +207,9 @@ fn pipeline_keys() {
             section(HOST, "fn build(", "let make = |desc:"),
             section(HOST, "fn code_bytes", "\n#[cfg(test)]"),
         ],
-        "37ea12c865c11c3535d3e68d55b3ded42f715a1019eb735f65eace25d4f304be",
+        // With the path tracing's buffer in host.rs: a root parameter that only its passes get,
+        // and only with VODKA_PT_FULL=1 (`full_pt::takes_world`). Without it the keys are the same.
+        "2c2fdc9a7a9f1cd6df42cc4065c16432a8cab403a9c1bf0740b5b19ae16e1464",
     );
     // Include the conversion both to and from sampler words, as well as
     // the ordered table and the places appended to the serialized root.
@@ -264,7 +266,7 @@ fn replacement_inputs() {
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        "70bac9ca053f2973ea5711336d33beb218e157f9310b789a665526f0ac9b36a8",
+        "89c5752cb68e8fca9c2a59e3599588f1746bec2e50be50f17c2efa4aef95fe72",
     );
 }
 

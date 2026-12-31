@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-28. Use the same rain fallback for the game and the menu.
 //! The layer's settings for the title (`larp_game::settings`): the
 //! settings file beside the saves, the values it gives put into the
 //! title's settings blocks at the title's own points, and the menu over
@@ -74,7 +75,7 @@ fn definitions() -> impl Iterator<Item = &'static Setting> {
 }
 
 /// The frame rate limit with none chosen ([`Setting::layer_default`]).
-const DEFAULT_FRAME_RATE: f64 = 60.0;
+const DEFAULT_FRAME_RATE: f64 = larp_game::settings::DEFAULT_FRAME_RATE as f64;
 
 fn layer_default(def: &Setting) -> Option<&'static str> {
     def.layer_default()
@@ -263,12 +264,7 @@ pub fn full_reflections() -> bool {
 static RAIN_FIX: AtomicU8 = AtomicU8::new(0);
 static RAIN_HOOK: AtomicBool = AtomicBool::new(false);
 
-/// Interpret LARP_RAIN_FIX the same way at hook installation and in F10.
-pub fn rain_fix_default(value: Option<&str>) -> bool {
-    !value.map(str::trim).is_some_and(|v| {
-        v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
-    })
-}
+pub use larp_game::settings::rain_fix_default;
 
 /// None follows the launcher, so its environment value never locks F10.
 pub fn rain_fix() -> Option<bool> {

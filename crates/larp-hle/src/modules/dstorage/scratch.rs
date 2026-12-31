@@ -18,6 +18,8 @@ const MIB: usize = 1 << 20;
 
 struct Pool {
     idle: [Vec<u8>; 2],
+    // The next stage's size isn't known yet. Use its last nested request as a hint.
+    nested: [usize; 2],
     live: usize,
     streak: Option<(Slot, usize, u8)>,
 }
@@ -25,6 +27,7 @@ struct Pool {
 thread_local! {
     static POOL: RefCell<Pool> = const { RefCell::new(Pool {
         idle: [Vec::new(), Vec::new()],
+        nested: [0; 2],
         live: 0,
         streak: None,
     }) };
@@ -62,22 +65,29 @@ impl Scratch {
         let mut bytes = POOL.with_borrow_mut(|pool| {
             let previous = pool.streak.take();
             pool.live += 1;
+            let index = slot as usize;
+            if pool.live > 1 {
+                pool.nested[index] = len;
+            }
             if !(1..=RETAIN_CAP).contains(&len) {
                 return Vec::new();
             }
-            let index = slot as usize;
             let other = 1 - index;
-            if len + pool.idle[other].capacity() <= RETAIN_CAP {
-                return std::mem::take(&mut pool.idle[index]);
-            }
-            // The requested slot is too small, but the other idle buffer may
-            // already cover the request. Leave the smaller one for a nested
-            // stage. Reuse interrupts the conflict streak like an ordinary hit.
-            if pool.idle[other].len() >= len {
+            let fits = len + pool.idle[other].capacity() <= RETAIN_CAP;
+            // When both would fit, trade only if the smaller initialized
+            // prefix covered the other stage's most recent nested request.
+            let small = pool.idle[index].len();
+            if small < len
+                && pool.idle[other].len() >= len
+                && (!fits || (pool.live == 1 && (1..=small).contains(&pool.nested[other])))
+            {
                 // Reused bytes may belong to a previous request. Reads must
                 // fill the slice or fail. Both inflate paths truncate to the
                 // number of bytes written before exposing the output.
                 pool.idle.swap(index, other);
+                return std::mem::take(&mut pool.idle[index]);
+            }
+            if fits {
                 return std::mem::take(&mut pool.idle[index]);
             }
             // Nested stages interrupt the streak, even if dropped out of order.
@@ -188,6 +198,54 @@ mod tests {
             assert!(caps.iter().sum::<usize>() <= RETAIN_CAP);
             caps
         })
+    }
+
+    #[test]
+    fn a_warm_pair_can_trade_stages_without_growing_under_the_limit() {
+        let mut small = Scratch::read(MIB).unwrap();
+        let mut large = Scratch::intermediate(4 * MIB).unwrap();
+        small[MIB - 1] = 17;
+        large[2 * MIB - 1] = 42;
+        let addresses = (large.as_ptr(), small.as_ptr());
+        drop((small, large));
+
+        for (first, second) in [(Slot::Read, Slot::Intermediate), (Slot::Intermediate, Slot::Read)] {
+            let take = |slot, len| Scratch::take_with(slot, len, |_, _| panic!("unexpected growth")).unwrap();
+            drop((take(first, MIB), take(second, MIB)));
+            let outer = take(first, 2 * MIB);
+            let inner = take(second, MIB);
+            assert_eq!((outer.as_ptr(), inner.as_ptr()), addresses);
+            assert_eq!((outer[2 * MIB - 1], inner[MIB - 1]), (42, 17));
+            drop((outer, inner));
+            assert_eq!(capacities().iter().sum::<usize>(), 5 * MIB);
+        }
+    }
+
+    #[test]
+    fn an_initialized_prefix_wins_over_spare_capacity() {
+        let small = Scratch::take_with(Slot::Read, 32, |v, _| v.try_reserve_exact(256)).unwrap();
+        let large = Scratch::intermediate(128).unwrap();
+        let addresses = (large.as_ptr(), small.as_ptr());
+        drop((small, large));
+        drop((Scratch::read(32).unwrap(), Scratch::intermediate(32).unwrap()));
+        let read = Scratch::take_with(Slot::Read, 128, |_, _| panic!("unexpected resize")).unwrap();
+        let packed = Scratch::intermediate(32).unwrap();
+        assert_eq!((read.as_ptr(), packed.as_ptr()), addresses);
+        assert_eq!(read.len(), 128);
+        assert_eq!(packed.len(), 32);
+    }
+
+    #[test]
+    fn keep_the_larger_slot_when_the_nested_stage_needed_it() {
+        let small = Scratch::read(MIB).unwrap();
+        let large = Scratch::intermediate(4 * MIB).unwrap();
+        let at = large.as_ptr();
+        drop((small, large));
+        let read = Scratch::read(2 * MIB).unwrap();
+        let packed = Scratch::take_with(Slot::Intermediate, 4 * MIB, |_, _| panic!("lost warm buffer")).unwrap();
+        assert_eq!(packed.as_ptr(), at);
+        drop((read, packed));
+        assert_eq!(capacities(), [2 * MIB, 4 * MIB]);
     }
 
     #[test]

@@ -171,8 +171,20 @@ impl OwnedTable {
         }
     }
 
+    /// Ranges sharing a byte with `[at, end)`, highest start first.
+    fn meeting(&self, at: usize, end: usize) -> impl Iterator<Item = (usize, usize, Owner)> + '_ {
+        // Disjoint ranges guarantee ordered ends. Otherwise a nested
+        // buffer can hide an earlier pool that still reaches past `at`.
+        self.map
+            .range(..end)
+            .rev()
+            .take_while(move |(_, v)| !self.disjoint || v.0 > at)
+            .filter(move |(_, v)| v.0 > at)
+            .map(|(&s, &(e, o))| (s, e, o))
+    }
+
     fn insert_taken(&mut self, start: usize, end: usize) -> bool {
-        if meeting(&self.map, start, end).next().is_some() {
+        if self.meeting(start, end).next().is_some() {
             return false;
         }
         self.map.insert(start, (end, Owner::Taken));
@@ -468,7 +480,7 @@ impl OwnedIndex {
                 return at < p.end;
             }
         }
-        meeting(&self.read().map, at, end).next().is_some()
+        self.read().meeting(at, end).next().is_some()
     }
 
     #[inline]
@@ -491,7 +503,7 @@ impl OwnedIndex {
                 }
             }
         }
-        meeting(&self.read().map, at, end).any(|r| r.2 == Owner::Taken)
+        self.read().meeting(at, end).any(|r| r.2 == Owner::Taken)
     }
 
     #[inline]
@@ -525,7 +537,7 @@ impl OwnedIndex {
                 return vec![snap.taken_min];
             }
         }
-        meeting(&self.read().map, at, end)
+        self.read().meeting(at, end)
             .filter(|r| r.2 == Owner::Taken)
             .map(|r| r.0)
             .collect()
@@ -544,7 +556,7 @@ impl OwnedIndex {
                 return vec![(snap.taken_min, snap.taken_max)];
             }
         }
-        let mut out: Vec<(usize, usize)> = meeting(&self.read().map, at, end)
+        let mut out: Vec<(usize, usize)> = self.read().meeting(at, end)
             .filter(|r| r.2 == Owner::Taken)
             .map(|r| (r.0, r.1))
             .collect();
@@ -559,10 +571,11 @@ impl OwnedIndex {
     /// window of title memory covers it (issue #266).
     fn taken_gap(&self, address: usize, len: usize) -> Option<(usize, usize)> {
         let end = address.saturating_add(len.max(1));
-        let map = &self.read().map;
-        if meeting(map, address, end).any(|r| r.2 == Owner::Taken) {
+        let table = self.read();
+        if table.meeting(address, end).any(|r| r.2 == Owner::Taken) {
             return None;
         }
+        let map = &table.map;
         let lo = map
             .range(..address)
             .rev()
@@ -628,9 +641,8 @@ impl OwnedIndex {
     }
 }
 
-/// The ranges the GPU owns, by start: (end, who made it the GPU's). They do
-/// not overlap, so the range an address lies in is the last one starting
-/// at or below it: a lookup by address, however many buffers are taken.
+/// The ranges the GPU owns, by start. A pool can enclose a taken buffer.
+/// Single-owner lookups use the last start at or below the address.
 /// The alias pool's reservation alive: the title gives a pool back with
 /// `VirtualFree`, which we do not see; its next pool's reservation, or
 /// another reservation over its addresses, is what says it is gone
@@ -656,7 +668,7 @@ fn taken_met(at: usize, len: usize) -> String {
     let frames = TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner());
     let mut total = 0usize;
     let mut met: Vec<String> = Vec::with_capacity(MAX_SHOWN);
-    for r in meeting(&owned.map, at, end).filter(|r| r.2 == Owner::Taken) {
+    for r in owned.meeting(at, end).filter(|r| r.2 == Owner::Taken) {
         total += 1;
         if met.len() < MAX_SHOWN {
             let entry = match frames.get(&r.0) {
@@ -680,11 +692,6 @@ const SAID_EACH: u64 = 16;
 
 fn owned_map() -> std::sync::RwLockReadGuard<'static, OwnedTable> {
     OWNED.read()
-}
-
-/// The ranges of `map` sharing a byte with `[at, end)`, highest first.
-fn meeting(map: &BTreeMap<usize, (usize, Owner)>, at: usize, end: usize) -> impl Iterator<Item = (usize, usize, Owner)> + '_ {
-    map.range(..end).rev().take_while(move |(_, v)| v.0 > at).map(|(&s, &(e, o))| (s, e, o))
 }
 
 /// How the title reserves its write-combined heap: `XMemVirtualAlloc(0,
@@ -1421,7 +1428,7 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
         }
     } else if owned.pool_count > 0 {
         let cut: Vec<(usize, usize)> =
-            meeting(&owned.map, base, end).filter(|r| r.2 == Owner::Pool).map(|r| (r.0, r.1)).collect();
+            owned.meeting(base, end).filter(|r| r.2 == Owner::Pool).map(|r| (r.0, r.1)).collect();
         for (b, e) in cut {
             tracing::debug!(
                 base = format_args!("{b:#x}"),
@@ -2418,15 +2425,16 @@ mod tests {
             for &(at, len) in &probes {
                 let end = at.saturating_add(len.max(1));
                 let ref_owned = reference.range(..=at).next_back().is_some_and(|(_, v)| end <= v.0);
-                let ref_touches_owned = meeting(reference, at, end).next().is_some();
-                let ref_touches_taken = meeting(reference, at, end).any(|r| r.2 == Owner::Taken);
+                let hits = reference.range(..end).rev().filter(|(_, v)| v.0 > at);
+                let ref_touches_owned = hits.clone().next().is_some();
+                let ref_touches_taken = hits.clone().any(|(_, v)| v.1 == Owner::Taken);
                 let ref_in_taken = reference
                     .range(..=at)
                     .next_back()
                     .is_some_and(|(_, v)| end <= v.0 && v.1 == Owner::Taken);
-                let ref_taken_meeting: Vec<usize> = meeting(reference, at, end)
-                    .filter(|r| r.2 == Owner::Taken)
-                    .map(|r| r.0)
+                let ref_taken_meeting: Vec<usize> = hits
+                    .filter(|(_, v)| v.1 == Owner::Taken)
+                    .map(|(&s, _)| s)
                     .collect();
                 let ref_pool_of = reference
                     .range(..=at)
@@ -2532,8 +2540,14 @@ mod tests {
         assert!(idx.fast.snapshot().is_none());
         assert!(!idx.owned(0x2800, 0x1000));
         assert_eq!(idx.pool_range_of(0x2800), None);
+        assert!(idx.touches_owned(0x3100, 0x100));
+        assert!(!idx.touches_taken(0x3100, 0x100));
+        assert!(!idx.touches_owned(0x4000, 0x100));
         {
             let mut table = idx.write();
+            // A reservation cutting the tail meets only the enclosing pool.
+            assert!(table.meeting(0x3100, 0x3200).eq([(0x1000, 0x4000, Owner::Pool)]));
+            assert!(!table.insert_taken(0x3100, 0x3200));
             assert_eq!(table.remove_taken(0x2000), Some(0x3000));
             idx.fast.publish(&table);
         }

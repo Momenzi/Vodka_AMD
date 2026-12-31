@@ -35,7 +35,7 @@ void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
 
 /// Fewer snapshots than this are copied: a dispatch has state to set.
 pub(super) const LEAST: usize = 8;
-/// More runs than this are copied: batches read one heap into a slab or two.
+/// Limit the dispatches even after grouping alternating sources.
 const MOST_RUNS: usize = 8;
 /// The most thread groups of one dispatch along one axis.
 const MOST_GROUPS: u32 = 65_535;
@@ -51,6 +51,34 @@ struct Run {
 }
 
 type Runs = smallvec::SmallVec<[Run; 2]>;
+
+impl Run {
+    fn accepts(&self, copy: &FedSnapshot) -> bool {
+        self.slab == copy.slab_idx
+            && (copy.copy_len == 0 || self.src.is_none() || self.src == Some(copy.src_idx))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Plan {
+    runs: Runs,
+    paired: bool,
+}
+
+impl Plan {
+    fn entries(&self, copies: &[FedSnapshot], mut write: impl FnMut([u32; 4])) {
+        let mut emit = |copy: &FedSnapshot| write(entry(copy).expect("planned snapshot"));
+        if self.paired {
+            // Stable partition, including zero-only slots in the first
+            // compatible bucket. Keep the scratch writes sequential.
+            let first = self.runs[0];
+            copies.iter().filter(|c| first.accepts(c)).for_each(&mut emit);
+            copies.iter().filter(|c| !first.accepts(c)).for_each(emit);
+        } else {
+            copies.iter().for_each(emit);
+        }
+    }
+}
 
 pub(super) struct Table {
     gpu: u64,
@@ -131,7 +159,7 @@ fn entry(copy: &FedSnapshot) -> Option<[u32; 4]> {
 }
 
 /// The dispatches for `copies`, or `None` if they are to be copied.
-fn plan(copies: &[FedSnapshot]) -> Option<Runs> {
+fn plan(copies: &[FedSnapshot]) -> Option<Plan> {
     if copies.len() < LEAST {
         return None;
     }
@@ -140,20 +168,62 @@ fn plan(copies: &[FedSnapshot]) -> Option<Runs> {
         entry(copy)?;
         let src = (copy.copy_len != 0).then_some(copy.src_idx);
         if let Some(run) = runs.last_mut()
-            && run.slab == copy.slab_idx
             && run.count < MOST_GROUPS
-            && (src.is_none() || run.src.is_none() || run.src == src)
+            && run.accepts(copy)
         {
             run.src = run.src.or(src);
             run.count += 1;
             continue;
         }
         if runs.len() == MOST_RUNS {
-            return None;
+            return paired(copies);
         }
         runs.push(Run { src, slab: copy.slab_idx, first: u32::try_from(i).ok()?, count: 1 });
     }
-    Some(runs)
+    Some(Plan { runs, paired: false })
+}
+
+/// Only retry a fragmented batch. Sources are read-only shadows, separate
+/// from the private destination slabs allocated by prelude_card_snapshot.
+/// Check that writes advance past every earlier slot on the same slab,
+/// including its zero tail, before changing the table order.
+fn paired(copies: &[FedSnapshot]) -> Option<Plan> {
+    if copies.len() > MOST_RUNS * MOST_GROUPS as usize {
+        return None;
+    }
+    let mut buckets = smallvec::SmallVec::<[(Run, u32); 2]>::new();
+    for copy in copies {
+        entry(copy)?;
+        if buckets.iter().any(|(b, end)| b.slab == copy.slab_idx && copy.dst_offset < *end) {
+            return None;
+        }
+        let src = (copy.copy_len != 0).then_some(copy.src_idx);
+        let end = copy.dst_offset + copy.copy_len + copy.pad_len;
+        if let Some((bucket, last)) = buckets.iter_mut().find(|(b, _)| b.accepts(copy)) {
+            bucket.src = bucket.src.or(src);
+            bucket.count += 1;
+            *last = end;
+        } else if buckets.len() < 2 {
+            buckets.push((Run { src, slab: copy.slab_idx, first: 0, count: 1 }, end));
+        } else {
+            return None;
+        }
+    }
+    let mut runs = Runs::new();
+    let mut first = 0;
+    for (bucket, _) in buckets {
+        let mut left = bucket.count;
+        while left != 0 {
+            if runs.len() == MOST_RUNS {
+                return None;
+            }
+            let count = left.min(MOST_GROUPS);
+            runs.push(Run { first, count, ..bucket });
+            first += count;
+            left -= count;
+        }
+    }
+    Some(Plan { runs, paired: true })
 }
 
 /// The table for `copies` in `list`'s scratch memory, or `None` if they are
@@ -179,17 +249,19 @@ fn count(dispatched: bool) {
 }
 
 fn make(list: &HostList, copies: &[FedSnapshot]) -> Option<Table> {
-    let runs = plan(copies)?;
+    let plan = plan(copies)?;
     let shader = shader(host()?)?;
     let (gpu, data) = list.scratch(copies.len() as u64 * 16)?;
-    let data = data.cast::<[u32; 4]>();
-    for (i, copy) in copies.iter().enumerate() {
-        let entry = entry(copy).expect("planned snapshot");
+    let mut data = data.cast::<[u32; 4]>();
+    plan.entries(copies, |entry| {
         // SAFETY: the scratch range has 16 bytes a snapshot, on 256 bytes,
-        // is this caller's alone, and is only written.
-        unsafe { data.add(i).write(entry) };
-    }
-    Some(Table { gpu, runs, shader })
+        // is this caller's alone, and entries emits each snapshot once.
+        unsafe {
+            data.write(entry);
+            data = data.add(1);
+        }
+    });
+    Some(Table { gpu, runs: plan.runs, shader })
 }
 
 impl Table {
@@ -225,6 +297,74 @@ mod tests {
         FedSnapshot { src_offset, slab_idx, dst_offset: 256, src_idx, copy_len, pad_len }
     }
 
+    fn alternating(n: u32) -> Vec<FedSnapshot> {
+        (0..n)
+            .map(|i| FedSnapshot {
+                dst_offset: i * 256,
+                ..slot(i % 2, 0, u64::from(i) * 12, 12, 244)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nine_alternating_payloads_use_two_ordered_dispatches() {
+        let copies = alternating(9);
+        let ordered = plan(&copies[..8]).unwrap();
+        assert!(!ordered.paired);
+        let paired = plan(&copies).unwrap();
+        assert_eq!(paired.runs.as_slice(), [
+            Run { src: Some(0), slab: 0, first: 0, count: 5 },
+            Run { src: Some(1), slab: 0, first: 5, count: 4 },
+        ]);
+        let mut table = Vec::new();
+        paired.entries(&copies, |e| table.push(e));
+        assert_eq!(table, [0, 2, 4, 6, 8, 1, 3, 5, 7].map(|i| [i * 12, i * 256, 3, 64]));
+    }
+
+    #[test]
+    fn separate_slabs_can_reuse_offsets_and_include_zero_only_slots() {
+        let mut copies = alternating(10);
+        for (i, copy) in copies.iter_mut().enumerate() {
+            copy.slab_idx = 1 - copy.src_idx;
+            copy.dst_offset = (i / 2) as u32 * 256;
+        }
+        copies[0] = slot(0, 1, u64::MAX, 0, 256);
+        copies[0].dst_offset = 0;
+        copies[3] = slot(0, 0, u64::MAX, 0, 256);
+        let paired = plan(&copies).unwrap();
+        assert_eq!(paired.runs.as_slice(), [
+            Run { src: Some(0), slab: 1, first: 0, count: 5 },
+            Run { src: Some(1), slab: 0, first: 5, count: 5 },
+        ]);
+        let mut table = Vec::new();
+        paired.entries(&copies, |e| table.push(e));
+        assert_eq!(table, [0, 2, 4, 6, 8, 1, 3, 5, 7, 9].map(|i| entry(&copies[i]).unwrap()));
+    }
+
+    #[test]
+    fn retry_rejects_overlapping_tails_extra_pairs_and_invalid_late_entries() {
+        let mut copies = alternating(10);
+        copies[9].dst_offset -= 4;
+        assert_eq!(plan(&copies), None);
+        let mut copies = alternating(10);
+        copies[9].src_idx = 2;
+        assert_eq!(plan(&copies), None);
+        let mut copies = alternating(10);
+        copies[9].dst_offset = u32::MAX - 3;
+        assert_eq!(plan(&copies), None);
+    }
+
+    #[test]
+    fn a_large_bucket_still_splits_at_the_dispatch_limit() {
+        let copies = alternating(2 * MOST_GROUPS + 1);
+        let paired = plan(&copies).unwrap();
+        assert_eq!(paired.runs.as_slice(), [
+            Run { src: Some(0), slab: 0, first: 0, count: MOST_GROUPS },
+            Run { src: Some(0), slab: 0, first: MOST_GROUPS, count: 1 },
+            Run { src: Some(1), slab: 0, first: MOST_GROUPS + 1, count: MOST_GROUPS },
+        ]);
+    }
+
     #[test]
     fn only_whole_dwords_at_32_bit_offsets_go_to_the_shader() {
         assert_eq!(entry(&slot(0, 0, 20, 12, 244)), Some([20, 256, 3, 64]));
@@ -247,13 +387,13 @@ mod tests {
         let read = |src, slab| slot(src, slab, 20, 12, 244);
         // Zeros join any source, and take that of the run behind them.
         let copies = [zeros(0), read(1, 0), zeros(0), read(1, 0), read(2, 0), read(2, 1), zeros(1), read(2, 1)];
-        let runs = plan(&copies).unwrap();
+        let runs = plan(&copies).unwrap().runs;
         let run = |src, slab, first, count| Run { src: Some(src), slab, first, count };
         assert_eq!(runs.as_slice(), [run(1, 0, 0, 4), run(2, 0, 4, 1), run(2, 1, 5, 3)]);
-        assert_eq!(plan(&[zeros(0); LEAST]).unwrap()[0].src, None);
+        assert_eq!(plan(&[zeros(0); LEAST]).unwrap().runs[0].src, None);
         let mixed: Vec<_> = (0..=MOST_RUNS as u32).map(|i| read(i, 0)).collect();
         assert_eq!(plan(&mixed), None);
-        let long = plan(&vec![read(0, 0); MOST_GROUPS as usize + 1]).unwrap();
+        let long = plan(&vec![read(0, 0); MOST_GROUPS as usize + 1]).unwrap().runs;
         assert_eq!(long.as_slice(), [run(0, 0, 0, MOST_GROUPS), run(0, 0, MOST_GROUPS, 1)]);
     }
 }

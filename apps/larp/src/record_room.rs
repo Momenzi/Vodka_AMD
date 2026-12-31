@@ -7,17 +7,23 @@
 //!
 //! The pool lies behind the frame heaps in a memory region the title reserves and commits whole, and the rest of
 //! that region stays unused. Right after the title lays the region out, the pool's size is raised into that rest.
-//! The title makes the pool, its free list and the cards' view of it from this size. No memory is added. Twice the
+//! The title makes the pool, its free list and the cards' view of it from this size. R3 needs no extra memory. Twice the
 //! title's records is the most: those given back in a frame go into a list of 40,000 places that nothing checks.
 //!
 //! When even that is full, the allocator gives the title's own record for none: what each set is created with, and
 //! what the title never gives back. The caller writes to thread-local scratch space. The affected draw may lack
 //! textures until the title rebuilds its record.
+//!
+//! Pool 9 (32-byte GPU records) lives in R4. Its consumers share one lookup,
+//! which reports a larger count only after the extra 4 MiB is backed.
 
-use larp_game::hooks::RecordRoom;
+#[path = "poolfull.rs"]
+mod poolfull;
+
+use larp_game::hooks::{RecordPools, RecordRoom};
 use std::cell::UnsafeCell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Records the pool is made for: twice the title's, and the most ([`RecordRoom::most`]).
 const RECORDS: usize = 40_000;
@@ -25,6 +31,7 @@ const RECORDS: usize = 40_000;
 struct Room {
     base: usize,
     room: RecordRoom,
+    pools: RecordPools,
     records: usize,
 }
 
@@ -67,19 +74,102 @@ fn taken_stub(full: usize, none: usize) -> Vec<u8> {
     stub
 }
 
-/// `LARP_RECORD_POOL`: how many records to make room for; 0 leaves the title's pool as it is.
+/// Both record pools share a ceiling fixed by the deferred-free list.
 fn asked(value: Option<&str>) -> Option<usize> {
-    let Some(text) = value.map(str::trim).filter(|text| !text.is_empty()) else {
-        return Some(RECORDS);
+    let text = value.unwrap_or_default().trim();
+    match text.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => None,
+        "" | "1" | "on" | "true" | "auto" | "yes" => Some(RECORDS),
+        _ => match text.parse::<usize>() {
+            Ok(0) => None,
+            Ok(n) => Some(n.clamp(20_000, RECORDS)),
+            Err(_) => {
+                tracing::warn!("record pool: invalid LARP_RECORD_POOL={text}, using {RECORDS}");
+                Some(RECORDS)
+            }
+        },
+    }
+}
+
+const R4_EXTRA_BYTES: u64 = 4 * 1024 * 1024;
+static R4_GROWN: AtomicBool = AtomicBool::new(false);
+static SLABS: AtomicUsize = AtomicUsize::new(0);
+static LOOKUP: AtomicUsize = AtomicUsize::new(0);
+
+/// The allocator tears down partial slabs on failure. Only AL reports success.
+fn allocate_r4(stock: u64, mut allocate: impl FnMut(u64) -> u64) -> (u64, bool) {
+    if stock != 0 && let Some(larger) = stock.checked_add(R4_EXTRA_BYTES) {
+        let result = allocate(larger);
+        if result as u8 != 0 {
+            return (result, true);
+        }
+        tracing::warn!("record pool: retrying with the original R4 size");
+    }
+    (allocate(stock), false)
+}
+
+extern "system" fn gpu_slabs_init() -> u64 {
+    let t = ROOM.get().unwrap();
+    let size = (t.base + t.pools.r4_slab_size) as *mut u64;
+    R4_GROWN.store(false, Ordering::Release);
+    // SAFETY: the boot thread owns this size global. The trampoline has the original ABI.
+    let (result, grown) = unsafe {
+        let orig: extern "system" fn() -> u64 = std::mem::transmute(SLABS.load(Ordering::Acquire));
+        allocate_r4(size.read(), |bytes| {
+            size.write(bytes);
+            orig()
+        })
     };
-    match text.parse() {
-        Ok(0) => None,
-        Ok(records) => Some(records),
-        Err(_) => {
-            tracing::warn!("record pool: LARP_RECORD_POOL={text} is not a number; using {RECORDS}");
-            Some(RECORDS)
+    R4_GROWN.store(grown, Ordering::Release);
+    result
+}
+
+/// All consumers (layout, pool setup and both shader views) must see the same count.
+fn gpu_count(stock: u32, index: u32, target: u32, records: usize, grown: bool) -> u32 {
+    if grown && index == target && stock != 0 {
+        stock.max(records.clamp(20_000, RECORDS) as u32)
+    } else {
+        stock
+    }
+}
+
+extern "system" fn gpupool_count_lookup(index: u32) -> u32 {
+    let t = ROOM.get().unwrap();
+    // SAFETY: the trampoline is published before any code reaches this detour.
+    let orig: extern "system" fn(u32) -> u32 = unsafe { std::mem::transmute(LOOKUP.load(Ordering::Acquire)) };
+    gpu_count(orig(index), index, t.pools.record32_pool_index, t.records, R4_GROWN.load(Ordering::Acquire))
+}
+
+/// Install the count first. Even if restoring its entry fails it is inert without slab growth.
+///
+/// # Safety
+/// Both functions belong to the mapped image and no title code runs yet.
+unsafe fn install_r4(base: usize, pools: RecordPools, lookup: &AtomicUsize, slabs: &AtomicUsize) -> Result<(), String> {
+    let count = pools.gpupool_count_lookup;
+    let init = pools.gpu_slabs_init;
+    for f in [count, init] {
+        // SAFETY: mapped code for this build.
+        if unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry {
+            return Err(format!("unexpected code at +{:#x}", f.rva));
         }
     }
+    let target = base + count.rva;
+    // SAFETY: verified whole instructions, matching signatures, on the startup thread.
+    unsafe {
+        if let Err(error) = larp_loader::detour(target, count.entry, count.rip_relative, gpupool_count_lookup as *const () as usize, lookup) {
+            // The loader publishes the trampoline before changing the entry's protection.
+            lookup.store(0, Ordering::Release);
+            return Err(error.to_string());
+        }
+        if let Err(error) = larp_loader::detour(base + init.rva, init.entry, init.rip_relative, gpu_slabs_init as *const () as usize, slabs) {
+            slabs.store(0, Ordering::Release);
+            let jump = std::slice::from_raw_parts(target as *const u8, count.entry.len()).to_vec();
+            larp_loader::patch(target, &jump, count.entry).map_err(|why| format!("{error}, lookup rollback failed: {why}"))?;
+            lookup.store(0, Ordering::Release);
+            return Err(error.to_string());
+        }
+    }
+    Ok(())
 }
 
 /// The pool's size in bytes for `records`, from its extent as the title laid it out (address, bytes) and the region
@@ -97,7 +187,7 @@ fn bytes(room: &RecordRoom, records: usize, pool: (usize, usize), region: (usize
 
 /// Right after the title's frame heaps are laid out.
 fn laid_out(_: usize, _: usize) {
-    let Some(Room { base, room, records }) = ROOM.get() else {
+    let Some(Room { base, room, records, .. }) = ROOM.get() else {
         return;
     };
     // SAFETY: globals of the image the table is for, on the thread that has just written them; the pool is made
@@ -116,38 +206,84 @@ fn laid_out(_: usize, _: usize) {
     }
 }
 
-/// Raises the pool of the image at `base` and catches its end, if it is a build there is a table for. Call before
-/// the title runs.
-pub fn install(hash: &str, base: usize) {
+// A failed allocation can leave the original path in place. An unexpected image
+// or a failed rollback cannot safely continue into the game.
+fn check(result: Result<(), larp_loader::DetourError>, fallback: &str) -> Result<(), String> {
+    use larp_loader::DetourError::{Finish, NoRoom, Protect, Reach};
+    match result {
+        Ok(()) => Ok(()),
+        Err(e @ (NoRoom(_) | Reach(_) | Protect(_) | Finish(_))) => {
+            tracing::warn!("record pool: {fallback} ({e})");
+            Ok(())
+        }
+        Err(e) => Err(format!("record pool: {e}")),
+    }
+}
+
+/// Raises the pool and guards exhaustion when requested on a supported build.
+///
+/// # Safety
+/// The verified image with this hash must be mapped at `base` before any title code runs.
+pub unsafe fn install(hash: &str, base: usize) -> Result<(), String> {
+    poolfull::install(hash, base);
     let Some(records) = asked(std::env::var("LARP_RECORD_POOL").ok().as_deref()) else {
-        return;
+        return Ok(());
     };
-    let Some(room) = larp_game::hooks::hooks(hash).and_then(|h| h.record_room) else {
-        return;
+    let Some((room, pools)) = larp_game::hooks::hooks(hash).and_then(|h| h.record_room.zip(h.record_pools)) else {
+        return Ok(());
     };
-    if ROOM.set(Room { base, room, records }).is_err() {
-        return;
+    ROOM.set(Room { base, room, records, pools }).map_err(|_| "record pool already installed")?;
+    // SAFETY: matched build, during startup before the title runs.
+    if let Err(why) = unsafe { install_r4(base, pools, &LOOKUP, &SLABS) } {
+        tracing::warn!("record pool: R4 expansion unavailable ({why})");
     }
     // SAFETY: the table names a call in this exact image, whose bytes are compared; the function it names returns;
     // no title code runs yet.
-    if let Err(e) = unsafe { larp_loader::call_after(base + room.laid_out.rva, &room.laid_out.bytes, laid_out, 0) } {
-        tracing::warn!("record pool: the title's size kept ({e})");
-    }
+    let layout = unsafe { larp_loader::call_after(base + room.laid_out.rva, &room.laid_out.bytes, laid_out, 0) };
+    check(layout, "the title's size kept")?;
     let stub = taken_stub(full as *const () as usize, base + room.none);
     // SAFETY: two whole instructions of this exact image, whose bytes are compared, entered by no branch but at the
     // first; the stub does the same and leaves what the allocator's last lines need (rsi and rdi are its own, and it
     // sets rcx, rdx and xmm0 again or not at all); the stack is aligned there; no title code runs yet.
-    if let Err(e) = unsafe { larp_loader::call_stub(base + room.taken.rva, room.taken.entry, &stub) } {
-        tracing::warn!("record pool: its end not caught ({e})");
+    let guard = unsafe { larp_loader::call_stub(base + room.taken.rva, room.taken.entry, &stub) };
+    check(guard, "its end not caught")
+}
+
+#[cfg(test)]
+mod test_memory {
+    pub const MEM_COMMIT: u32 = 0x1000;
+    pub const MEM_RESERVE: u32 = 0x2000;
+    pub const MEM_RELEASE: u32 = 0x8000;
+    pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn VirtualAlloc(at: *const u8, bytes: usize, how: u32, protect: u32) -> *mut u8;
+        pub fn VirtualFree(at: *mut u8, bytes: usize, how: u32) -> i32;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::test_memory::*;
     use super::*;
 
+    const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+    #[test]
+    fn optional_failures_must_leave_the_original_instructions_intact() {
+        use larp_loader::DetourError::*;
+        assert!(check(Ok(()), "test").is_ok());
+        for e in [NoRoom(1), Reach(2), Protect(3), Finish(4)] {
+            assert!(check(Err(e), "test").is_ok());
+        }
+        for e in [OtherCode(5), Stuck(6), Length(7), Displacement(8)] {
+            assert!(check(Err(e), "test").is_err());
+        }
+    }
+
     fn room() -> RecordRoom {
-        larp_game::hooks::hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").unwrap().record_room.unwrap()
+        larp_game::hooks::hooks(BUILD).unwrap().record_room.unwrap()
     }
 
     // As the title lays it out on the Series X profile.
@@ -185,11 +321,6 @@ mod tests {
 
     /// Run the stub as the title does: rsi points at the caller's index, rdi is the record or null, eax its index.
     fn with_stub(test: impl FnOnce(Allocator)) {
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn VirtualAlloc(at: *const u8, bytes: usize, how: u32, protect: u32) -> *mut u8;
-            fn VirtualFree(at: *mut u8, bytes: usize, how: u32) -> i32;
-        }
         let stub = taken_stub(full as *const () as usize, &raw const NONE as usize);
         assert_eq!(room().taken.entry, &stub[stub.len() - 6..stub.len() - 1]);
         // push rsi; push rdi; sub rsp,28h; mov rsi,rcx; mov rdi,rdx; mov eax,r8d; call behind; add rsp,28h; pop rdi;
@@ -199,11 +330,11 @@ mod tests {
         code.extend(&stub);
         // SAFETY: code of ours in a page of its own, called with the signature it is written for.
         unsafe {
-            let page = VirtualAlloc(std::ptr::null(), 4096, 0x3000, 0x40); // reserve and commit, executable and writable
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
             assert!(!page.is_null());
             std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
             test(std::mem::transmute::<*mut u8, Allocator>(page));
-            assert_ne!(VirtualFree(page, 0, 0x8000), 0); // MEM_RELEASE after all workers join
+            assert_ne!(VirtualFree(page, 0, MEM_RELEASE), 0);
         }
     }
 
@@ -251,7 +382,72 @@ mod tests {
     }
 
     #[test]
+    fn r4_retries_at_stock_and_only_grows_the_backed_gpu_pool() {
+        let stock = 100 << 20;
+        let mut sizes = Vec::new();
+        let retry = allocate_r4(stock, |size| {
+            sizes.push(size);
+            if size == stock { 0x101 } else { 0x100 }
+        });
+        assert_eq!(retry, (0x101, false));
+        assert_eq!(sizes, [104 << 20, stock]);
+        assert_eq!(allocate_r4(stock, |_| 0x101), (0x101, true));
+        for size in [0, u64::MAX] {
+            let unchanged = allocate_r4(size, |n| {
+                assert_eq!(n, size);
+                1
+            });
+            assert_eq!(unchanged, (1, false));
+        }
+        for (index, count, grown, expected) in [
+            (9, 16_384, true, 40_000),
+            (9, 16_384, false, 16_384),
+            (8, 20_000, true, 20_000),
+            (9, 0, true, 0),
+            (9, 50_000, true, 50_000),
+        ] {
+            assert_eq!(gpu_count(count, index, 9, RECORDS, grown), expected);
+        }
+        assert_eq!(gpu_count(20_000, 9, 9, 32_000, true), 32_000);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_second_detour_restores_the_lookup_code_and_slot() {
+        let mut p = larp_game::hooks::hooks(BUILD).unwrap().record_pools.unwrap();
+        p.gpupool_count_lookup.rva = 0;
+        p.gpu_slabs_init.rva = 32;
+        p.gpu_slabs_init.rip_relative = &[99]; // Force refusal after the byte checks.
+        let lookup = AtomicUsize::new(0);
+        let slabs = AtomicUsize::new(0);
+        // SAFETY: an isolated page with both signatures, never executed.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+            assert!(!page.is_null());
+            for f in [p.gpupool_count_lookup, p.gpu_slabs_init] {
+                std::ptr::copy_nonoverlapping(f.entry.as_ptr(), page.add(f.rva), f.entry.len());
+            }
+            let why = install_r4(page as usize, p, &lookup, &slabs).unwrap_err();
+            assert!(why.contains("99"), "{why}");
+            assert_eq!(lookup.load(Ordering::Acquire), 0);
+            assert_eq!(slabs.load(Ordering::Acquire), 0);
+            for f in [p.gpupool_count_lookup, p.gpu_slabs_init] {
+                assert_eq!(std::slice::from_raw_parts(page.add(f.rva), f.entry.len()), f.entry);
+            }
+            assert_ne!(VirtualFree(page, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
     fn the_switch_names_records_or_turns_it_off() {
+        for value in ["off", "NO", " False ", "0"] {
+            assert_eq!(asked(Some(value)), None);
+        }
+        for value in ["1", "ON", "true", " auto ", ""] {
+            assert_eq!(asked(Some(value)), Some(RECORDS));
+        }
+        assert_eq!(asked(Some("2")), Some(20_000));
+        assert_eq!(asked(Some("50000")), Some(40_000));
         assert_eq!(asked(None), Some(RECORDS));
         assert_eq!(asked(Some(" ")), Some(RECORDS));
         assert_eq!(asked(Some("0")), None);

@@ -128,6 +128,9 @@ pub mod root;
 pub mod rootsize;
 mod renderopt;
 mod rt;
+mod full_pt;
+/// The path tracing, for its menu.
+pub use full_pt::menu as path_tracing;
 mod sampler;
 pub use sampler::{
     ask_aniso16, ask_manual_mip_bias, ask_texture_sharpness, parse_texture_sharpness, sampler_options,

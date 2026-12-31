@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-28. Share the F9 samples and memory totals with Native.
 //! F9 performance sampling. Hidden, a present only counts the frame for
 //! the advisor and reads the toggle. While visible, the present records
 //! frame times and stages a snapshot every 250 ms. The worker queries the
@@ -168,14 +169,7 @@ fn vram([budget, used, ..]: [u64; 4]) -> larp_overlay::Vram {
 fn pools(account: &crate::hostmem::Account, used: u64) -> Vec<larp_overlay::Pool> {
     use crate::hostmem::{Place, Pool};
 
-    const LIMIT: usize = 6;
-    const MIN_BYTES: u64 = (1u64 << 30).div_ceil(10);
-    let mut other = used.max(account.total(Place::Card));
-    let mut entries = Vec::with_capacity(LIMIT);
-    for (pool, bytes) in account.largest(Place::Card) {
-        if bytes < MIN_BYTES || entries.len() == LIMIT {
-            break;
-        }
+    let largest = account.largest(Place::Card).into_iter().filter_map(|(pool, bytes)| {
         let name = match pool {
             Pool::Streamed => "Streamed",
             Pool::Textures => "Textures",
@@ -188,106 +182,15 @@ fn pools(account: &crate::hostmem::Account, used: u64) -> Vec<larp_overlay::Pool
             Pool::RayReconstruction => "Ray Reconstruction",
             Pool::Upload => "Upload",
             Pool::ReadBack => "Readback",
-            Pool::FedHeap | Pool::Diagnostics | Pool::AliasPool => continue,
+            Pool::FedHeap | Pool::Diagnostics | Pool::AliasPool => return None,
         };
-        entries.push(larp_overlay::Pool { name: name.into(), bytes });
-        other -= bytes;
-    }
-    if other > 0 {
-        if entries.len() == LIMIT {
-            other += entries.pop().unwrap().bytes;
-        }
-        let at = entries.partition_point(|p| p.bytes >= other);
-        entries.insert(at, larp_overlay::Pool { name: "Other".into(), bytes: other });
-    }
-    entries
+        Some((name, bytes))
+    });
+    larp_overlay::perf::group_pools(used.max(account.total(Place::Card)), largest)
 }
 
-/// Thread IDs and kernel + user times in 100 ns units. Windows can reuse
-/// an ID after a thread exits, including between consecutive samples.
-#[derive(Debug, PartialEq, Eq)]
-struct ThreadTime {
-    id: u32,
-    created: u64,
-    ticks: u64,
-}
-
-#[cfg(any(test, all(windows, target_arch = "x86_64")))]
-fn process_threads(mut buf: &[u8], me: u32) -> Vec<ThreadTime> {
-    const HEADER: usize = 0x100;
-    const THREAD: usize = 0x50;
-    while buf.len() >= HEADER {
-        let next = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
-        let end = if next == 0 { buf.len() } else { next };
-        if !(HEADER..=buf.len()).contains(&end) {
-            break;
-        }
-        // UniqueProcessId is at +0x50. +0x68 is the process key (#315).
-        let pid = u64::from_le_bytes(buf[0x50..0x58].try_into().unwrap());
-        if pid == u64::from(me) {
-            let count = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
-            let mut out = Vec::with_capacity(count.min((end - HEADER) / THREAD));
-            for thread in buf[HEADER..end].chunks_exact(THREAD).take(count) {
-                let tid = u64::from_le_bytes(thread[0x30..0x38].try_into().unwrap()) as u32;
-                if tid != 0 {
-                    let kernel = i64::from_le_bytes(thread[..8].try_into().unwrap()).max(0) as u64;
-                    let user = i64::from_le_bytes(thread[8..16].try_into().unwrap()).max(0) as u64;
-                    let created = u64::from_le_bytes(thread[16..24].try_into().unwrap());
-                    out.push(ThreadTime { id: tid, created, ticks: kernel + user });
-                }
-            }
-            return out;
-        }
-        buf = &buf[end..];
-    }
-    Vec::new()
-}
-
-#[cfg(test)]
-#[test]
-fn thread_sample_matches_the_process_id_and_stays_within_its_record() {
-    let mut buf = [0u8; 0x350];
-    buf[..4].copy_from_slice(&0x100u32.to_le_bytes());
-    buf[0x68..0x70].copy_from_slice(&42u64.to_le_bytes()); // Decoy process key.
-    let process = &mut buf[0x100..];
-    process[..4].copy_from_slice(&0x150u32.to_le_bytes());
-    process[4..8].copy_from_slice(&2u32.to_le_bytes()); // Only one complete thread fits.
-    process[0x50..0x58].copy_from_slice(&42u64.to_le_bytes());
-    process[0x100..0x108].copy_from_slice(&7i64.to_le_bytes());
-    process[0x108..0x110].copy_from_slice(&11i64.to_le_bytes());
-    process[0x110..0x118].copy_from_slice(&23u64.to_le_bytes());
-    process[0x130..0x138].copy_from_slice(&17u64.to_le_bytes());
-    process[0x180..0x188].copy_from_slice(&99u64.to_le_bytes()); // In the next process.
-    assert_eq!(process_threads(&buf, 42), [ThreadTime { id: 17, created: 23, ticks: 18 }]);
-    assert!(process_threads(&buf, 43).is_empty());
-}
-
-// Use the same intervals for the panel and the optional log. Keep the
-// normal panel allocation-free here, including when every thread is busy.
-fn thread_usage(before: &[ThreadTime], now: &[ThreadTime], log: bool) -> (Option<u64>, Vec<(u32, u64)>) {
-    let mut active = Vec::new();
-    let busiest = now.iter().filter_map(|t| {
-        let old = before.iter().find(|p| p.id == t.id && p.created == t.created)?;
-        let ticks = t.ticks.checked_sub(old.ticks)?;
-        if log && ticks > 0 {
-            active.push((t.id, ticks));
-        }
-        Some(ticks)
-    }).max();
-    active.sort_unstable_by_key(|&(id, ticks)| (std::cmp::Reverse(ticks), id));
-    (busiest, active)
-}
-
-#[test]
-fn thread_usage_compares_only_the_same_lifetime_and_orders_active_threads() {
-    let t = |id, created, ticks| ThreadTime { id, created, ticks };
-    let before = [t(1, 2, 10), t(2, 1, 10), t(3, 4, 20), t(4, 3, 0), t(5, 1, 8)];
-    let now = [t(1, 8, 90), t(2, 1, 13), t(3, 4, 20), t(4, 3, 7), t(5, 1, 1), t(6, 1, 99)];
-    assert_eq!(thread_usage(&before, &now, true), (Some(7), vec![(4, 7), (2, 3)]));
-    assert_eq!(thread_usage(&before, &now, false), (Some(7), vec![]));
-    assert_eq!(thread_usage(&before, &now[..1], true), (None, vec![]));
-    assert_eq!(thread_usage(&before, &now[2..3], true), (Some(0), vec![]));
-}
+mod cpu;
+use cpu::{ThreadTime, thread_usage, threads};
 
 // A slow query can finish after F9 hid the panel or opened a new one.
 fn thread_report(sample: u32, current: u32, active: &[(u32, u64)]) -> Option<&[(u32, u64)]> {
@@ -323,63 +226,6 @@ fn cpu_percent(toggles: u32) -> Option<Cpu> {
     /// The last reading, the figures of the last full second, and each
     /// thread's kernel + user time at the last reading.
     static LAST: Mutex<(Option<Reading>, Option<Cpu>, Vec<ThreadTime>)> = Mutex::new((None, None, Vec::new()));
-
-    /// Each thread of this process: its id and kernel + user time (100 ns units).
-    /// Uses `NtQuerySystemInformation(SystemProcessInformation)` directly instead
-    /// of `CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD)` so it avoids mapping and
-    /// unmapping a kernel section (`ZwUnmapViewOfSection`) and ~100 OpenThread
-    /// syscalls every second while the F9 overlay is open.
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    fn threads() -> Vec<ThreadTime> {
-        use std::ffi::c_void;
-        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-
-        #[link(name = "ntdll", kind = "raw-dylib")]
-        unsafe extern "system" {
-            fn NtQuerySystemInformation(
-                class: u32,
-                info: *mut c_void,
-                len: u32,
-                ret_len: *mut u32,
-            ) -> i32;
-        }
-
-        const SYSTEM_PROCESS_INFORMATION: u32 = 5;
-        const STATUS_INFO_LENGTH_MISMATCH: i32 = -1073741820; // 0xC0000004
-        static BUF: Mutex<Vec<u8>> = Mutex::new(Vec::new());
-        let mut buf = BUF.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if buf.len() < 256 * 1024 {
-            buf.resize(256 * 1024, 0);
-        }
-        let mut ret_len = 0u32;
-        for _ in 0..4 {
-            // SAFETY: querying SystemProcessInformation into a reusable buffer.
-            let st = unsafe {
-                NtQuerySystemInformation(
-                    SYSTEM_PROCESS_INFORMATION,
-                    buf.as_mut_ptr().cast(),
-                    buf.len() as u32,
-                    &mut ret_len,
-                )
-            };
-            if st >= 0 {
-                // SAFETY: plain process ID query.
-                let me = unsafe { GetCurrentProcessId() };
-                return process_threads(&buf[..ret_len as usize], me);
-            }
-            if st == STATUS_INFO_LENGTH_MISMATCH {
-                let next_len = (ret_len as usize).max(buf.len() * 2).min(32 * 1024 * 1024);
-                buf.resize(next_len, 0);
-            } else {
-                break;
-            }
-        }
-        Vec::new()
-    }
-    #[cfg(not(all(windows, target_arch = "x86_64")))]
-    fn threads() -> Vec<ThreadTime> {
-        Vec::new()
-    }
 
     #[cfg(windows)]
     fn read(toggles: u32) -> Option<Reading> {
@@ -719,27 +565,6 @@ mod sampler {
         }
     }
 
-    /// The counted ratio under which frame generation counts as paused:
-    /// DLSS-G can stand aside frame by frame (no inputs, no camera, a plain
-    /// frame, no Reflex frame) while its count and generator stay set, and
-    /// then the swap chain shows only the title's own frames. Real ratios
-    /// are 2 or more; a window paused for part of the time still shows its
-    /// share.
-    const FG_PAUSED_BELOW: f64 = 1.1;
-
-    /// Adapted from recompdev/tequila v0.3.0 (49973e7, GPL-3.0).
-    fn frame_generation(backend: &str, presented: f64, title: f64) -> Option<FrameGeneration> {
-        if !(title.is_finite() && presented.is_finite() && title > 0.0 && presented > 0.0) {
-            return None;
-        }
-        let ratio = presented / title;
-        (ratio >= FG_PAUSED_BELOW).then(|| FrameGeneration {
-            backend: backend.into(),
-            ratio: ratio.min(9.9) as f32,
-            fps: presented.min(9999.0) as f32,
-        })
-    }
-
     impl Sampler {
         /// The headline's one-second rate is independent of the graph cap.
         fn rate(&self) -> Option<(f64, f32)> {
@@ -762,7 +587,7 @@ mod sampler {
             // XeSS's proxy presents once per game frame and reports how
             // many pictures it shows. Other backends already count them.
             let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
-            frame_generation(fg.backend(), rate * f64::from(fg.xess.unwrap_or(1)), title)
+            FrameGeneration::from_rates(fg.backend(), rate * f64::from(fg.xess.unwrap_or(1)), title)
         }
 
         fn view(&self) -> PerfView {
@@ -794,6 +619,8 @@ mod sampler {
                 cpu: super::cpu_percent(self.toggles),
                 ram: crate::host::private_resident(),
                 ram_total: physical_ram(),
+                ram_free: None,
+                generated_fps: None,
                 vram: groups.map(|[local, _]| super::vram(local)),
                 shared: groups.and_then(|[_, [budget, used, ..]]| (used >= 1 << 29).then_some((used, budget))),
                 frame_warp: crate::framewarp::overlay_stats().map(frame_warp),
@@ -1013,7 +840,7 @@ mod sampler {
 
         #[test]
         fn generation_omits_paused_and_invalid_windows_and_bounds_outliers() {
-            let estimate = |shown, game| frame_generation("DLSS", shown, game).map(|fg| (fg.ratio, fg.fps));
+            let estimate = |shown, game| FrameGeneration::from_rates("DLSS", shown, game).map(|fg| (fg.ratio, fg.fps));
             for (shown, game) in [(109.0, 100.0), (1.0, 0.0), (0.0, 1.0), (f64::NAN, 1.0), (1.0, f64::INFINITY)] {
                 assert_eq!(estimate(shown, game), None);
             }

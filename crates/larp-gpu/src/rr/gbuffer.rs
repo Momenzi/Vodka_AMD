@@ -37,13 +37,20 @@ struct SizeCache {
 
 impl SizeCache {
     fn record(&mut self, bound: Bound) {
+        // A translator can sample the present counter, then reach the
+        // cache after the next frame. Keep last-bind wins within a frame.
         if let Some(existing) = self.entries.iter_mut().find(|e| e.size == bound.size) {
-            *existing = bound;
+            if bound.frame >= existing.frame {
+                *existing = bound;
+            }
             return;
         }
         if self.entries.len() >= MAX_CACHED_SIZES
-            && let Some((oldest, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.frame)
+            && let Some((oldest, entry)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.frame)
         {
+            if bound.frame < entry.frame {
+                return;
+            }
             self.entries.swap_remove(oldest);
         }
         self.entries.push(bound);
@@ -469,6 +476,122 @@ mod tests {
         cache.record(Bound { frame: 100, slots: smallvec::smallvec![9, 8, 7], size: [1024, 1024] });
         assert!(cache.latest_for([2560, 1440]).is_none());
         assert_eq!(cache.latest().map(|b| b.size), Some([1024, 1024]));
+    }
+
+    #[test]
+    fn late_binding_cannot_replace_a_newer_frame_or_evict_one() {
+        let mut cache = SizeCache::default();
+        let binding = |frame, width, id| Bound { frame, size: [width, 720], slots: smallvec::smallvec![id] };
+        cache.record(binding(101, 1280, 1));
+        cache.record(binding(101, 1280, 2));
+        cache.record(binding(100, 1280, 3));
+        assert_eq!(cache.latest_for([1280, 720]).unwrap().slots.as_slice(), &[2]);
+        for i in 1..MAX_CACHED_SIZES {
+            cache.record(binding(102, 1280 + i as u32, i));
+        }
+        cache.record(binding(100, 960, 4));
+        assert!(cache.latest_for([960, 720]).is_none());
+        assert_eq!(cache.latest_for([1280, 720]).unwrap().frame, 101);
+        cache.record(binding(103, 960, 5));
+        assert!(cache.latest_for([1280, 720]).is_none());
+        assert_eq!(cache.latest_for([960, 720]).unwrap().frame, 103);
+    }
+
+    #[test]
+    #[ignore = "requires hardware D3D12"]
+    fn late_binding_keeps_the_new_render_target_pixel() -> windows::core::Result<()> {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::{Common::*, *};
+
+        // SAFETY: the targets, descriptors and copy locations remain live
+        // until the queue signals completion. The cache holds opaque IDs.
+        unsafe {
+            let factory = CreateDXGIFactory1::<IDXGIFactory6>()?;
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)?;
+            assert_eq!(adapter.GetDesc1()?.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            let device = device.unwrap();
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())?;
+            let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None)?;
+            let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 2, ..Default::default()
+            })?;
+            let mut rtv = heap.GetCPUDescriptorHandleForHeapStart();
+            let mut cache = SizeCache::default();
+            let mut targets = Vec::new();
+            let map = Map::parse("pass:28/28/28,albedo:0,specular:1,normals:2,roughness:2a").unwrap();
+            let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            for (frame, color) in [(101, [0., 1., 0., 1.]), (100, [1., 0., 0., 1.])] {
+                let mut target: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 16, Height: 16,
+                        DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default()
+                    },
+                    rt, None, &mut target,
+                )?;
+                let target = target.unwrap();
+                device.CreateRenderTargetView(&target, None, rtv);
+                list.ClearRenderTargetView(rtv, &color, None);
+                rtv.ptr += device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+                let desc = target.GetDesc();
+                let format = desc.Format.0 as u32;
+                let slot = Slot {
+                    resource: target.as_raw() as usize, view_format: format, format,
+                    width: desc.Width, height: desc.Height,
+                };
+                let size = fits(&[slot; 3], &map, true).unwrap();
+                cache.record(Bound { frame, size, slots: smallvec::smallvec![slot.resource; 3] });
+                targets.push(target);
+            }
+            let id = cache.latest_for([16, 16]).unwrap().slots[0];
+            let selected = targets.iter().find(|r| r.as_raw() as usize == id).unwrap();
+            list.ResourceBarrier(&[crate::host::transition(selected, rt, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut bytes = 0;
+            device.GetCopyableFootprints(&selected.GetDesc(), 0, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes));
+            let mut readback: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..crate::poolheap::buffer_desc(bytes) },
+                D3D12_RESOURCE_STATE_COPY_DEST, None, &mut readback,
+            )?;
+            let readback = readback.unwrap();
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&readback),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(selected),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            list.Close()?;
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            queue.Signal(&fence, 1)?;
+            fence.SetEventOnCompletion(1, Default::default())?;
+            device.GetDeviceRemovedReason()?;
+            assert_eq!(fence.GetCompletedValue(), 1);
+            let mut data = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut data))?;
+            let pixel = *data.cast::<[u8; 4]>();
+            readback.Unmap(0, Some(&D3D12_RANGE::default()));
+            assert_eq!(pixel, [0, 255, 0, 255], "must sample frame 101");
+            Ok(())
+        }
     }
 
     #[test]

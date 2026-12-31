@@ -57,7 +57,9 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, pools: *mut [u64; 2]);
-    fn larp_d3d12ma_trim_empty(heaps: *mut c_void, max_blocks: u64, freed_blocks: *mut u64, freed_bytes: *mut u64);
+    fn larp_d3d12ma_set_drop_empty(heaps: *mut c_void, drop: i32);
+    fn larp_d3d12ma_trim_empty(heaps: *mut c_void) -> u64;
+    fn larp_d3d12ma_trim_empty_bounded(heaps: *mut c_void, max_blocks: u64, freed_blocks: *mut u64, freed_bytes: *mut u64);
     fn larp_d3d12ma_repromote(heaps: *mut c_void, device: *mut c_void) -> u64;
     // LarpCity PR #5691: heap compaction.
     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
@@ -100,15 +102,12 @@ fn allocator_flags() -> u32 {
 
 // Larger blocks amortize driver heap creation, but each size pool can
 // retain an empty block and compaction normally waits for three top blocks of slack.
-// The choice lasts for the run. A 10-12 GiB launch budget can fall below
-// 10 GiB while streaming (#871), and 64 MiB blocks kept a median of 244 MB
-// free there, so it takes the small blocks even with ample room at startup.
-const BLOCK: u64 = 64 << 20;
+// The choice lasts for the run: 16 MiB tight blocks on budgets up to 8 GiB,
+// 32 MiB compact blocks up to 14 GiB (matching `heaps::MID_CARD`), 64 MiB blocks
+// up to 18 GiB or when under 4 GiB of target headroom remains, and 128 MiB above.
+const BLOCK_TIGHT: u64 = 16 << 20;
 const BLOCK_COMPACT: u64 = 32 << 20;
-/// 16 MiB top D3D12MA texture block for 8 GB adapters (DXGI budget < 8 GiB,
-/// typically 6.1-6.9 GiB on Windows) to halve empty-block retention and
-/// compaction slack inside texture pools (`LARP_TEX_BLOCK_MB` overrides).
-const BLOCK_TIGHT_8GB: u64 = 16 << 20;
+const BLOCK: u64 = 64 << 20;
 const BLOCK_STREAMING: u64 = 128 << 20;
 
 fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>) -> u64 {
@@ -119,10 +118,9 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
         return mb << 20;
     }
     match crate::cardmem::pressure_figures(figures) {
-        Some(f) if f.budget < 8 << 30 => BLOCK_TIGHT_8GB,
-        Some(f) if f.budget <= 12 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => {
-            BLOCK_COMPACT
-        }
+        Some(f) if f.budget <= 8 << 30 => BLOCK_TIGHT,
+        Some(f) if f.budget <= 14 << 30 => BLOCK_COMPACT,
+        Some(f) if f.budget <= 18 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => BLOCK,
         Some(_) => BLOCK_STREAMING,
         None => BLOCK,
     }
@@ -165,7 +163,10 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     // Query budget before entering `OnceLock::get_or_init` to avoid any re-entrancy
     // through `cardmem::look() -> texheap::bytes()`.
     let override_mb = std::env::var("LARP_TEX_BLOCK_MB").ok();
-    let block = select_block_size(override_mb.as_deref(), crate::cardmem::figures());
+    let figures = crate::cardmem::figures();
+    let block = select_block_size(override_mb.as_deref(), figures);
+    let initial_drop_empty = crate::cardmem::pressure_figures(figures)
+        .is_some_and(|f| f.budget < crate::cardmem::SHARE_UNDER || f.used.saturating_add(block) > f.target());
     ALLOCATOR
         .get_or_init(|| {
             // SAFETY: plain queries and object creation; the allocator
@@ -176,6 +177,9 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, allocator_flags(), &mut allocator).ok()?;
+                    if initial_drop_empty {
+                        larp_d3d12ma_set_drop_empty(allocator, 1);
+                    }
                     Ok(Allocator { raw: allocator, block })
                 })()
             };
@@ -211,6 +215,8 @@ pub(crate) fn texture(
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(allocator.block);
+    let drop_empty = !grow || crate::cardmem::tight_budget();
+    set_drop_empty_in(allocator, drop_empty);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -226,6 +232,9 @@ pub(crate) fn texture(
             &mut saved,
         )
     };
+    if drop_empty && grow {
+        trim_empty();
+    }
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -278,12 +287,34 @@ pub(crate) fn heap_of(texture: &ID3D12Resource) -> Option<u64> {
     (heap != 0).then_some(heap)
 }
 
+/// Releases any cached empty pool heaps back to the system and returns
+/// their bytes (`0` before the allocator is made or when no empty pool
+/// heap is retained).
+pub(crate) fn trim_empty() -> u64 {
+    ALLOCATOR.get().and_then(Option::as_ref).map_or(0, trim_empty_in)
+}
+
+fn trim_empty_in(allocator: &Allocator) -> u64 {
+    // SAFETY: the allocator and its pools live for the lifetime of `allocator`.
+    unsafe { larp_d3d12ma_trim_empty(allocator.raw) }
+}
+
+fn set_drop_empty_in(allocator: &Allocator, drop_empty: bool) {
+    // SAFETY: the allocator and its pools live for the lifetime of `allocator`.
+    unsafe { larp_d3d12ma_set_drop_empty(allocator.raw, i32::from(drop_empty)) };
+}
+
 /// The heaps of the pools for textures that are no targets that hold at
 /// most `most_milli` thousandths of their size, those that hold least first
 /// (at most `cap`), and the free bytes of the other heaps of those pools.
 /// (LarpCity PR #5691: heap compaction.)
 pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
+    let drop_empty = !crate::cardmem::may_grow(allocator.block) || crate::cardmem::tight_budget();
+    set_drop_empty_in(allocator, drop_empty);
+    if drop_empty {
+        trim_empty();
+    }
     let mut heaps = vec![0u64; cap];
     let (mut count, mut free) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; `heaps` has room for `cap`
@@ -327,13 +358,20 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
 /// Whether the pools' heaps hold enough free space for their textures to be
 /// moved together ([`sparse`], `crate::mips` `compact`): `heaps` bytes of
 /// heaps, `taken` of them in pieces. Past [`COMPACT_SLACK_BLOCKS`] heaps'
-/// worth and a quarter of the heaps, the free space is stranded in heaps
+/// worth and a sixth of the heaps, the free space is stranded in heaps
 /// that hold a few textures each. With the card past its target
-/// (`card_over`), the quarter is not waited for: the streaming pressure
-/// thins textures then. Only past the budget do we accept two blocks
-/// of slack, leaving one spare after reclaiming a whole block.
+/// (`card_over`), the sixth is not waited for: the streaming pressure
+/// thins textures then. Past the budget on 32 MiB and larger blocks we also
+/// accept two blocks of slack, while 16 MiB tight blocks keep the three-block
+/// (48 MiB) floor above the 36 MiB sum of one partial tail block per movable pool.
 /// (LarpCity PR #5691: heap compaction.)
 pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
+    if let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref)
+        && (card_over || crate::cardmem::tight_budget())
+    {
+        set_drop_empty_in(allocator, true);
+        trim_empty();
+    }
     compaction_wanted_with(heaps, taken, block, card_over, || {
         crate::cardmem::figures().is_some_and(|f| f.over_budget())
     })
@@ -351,11 +389,11 @@ fn compaction_wanted_with(
         return false;
     }
     if free >= block * COMPACT_SLACK_BLOCKS {
-        return card_over || free * 4 >= heaps;
+        return card_over || free * 6 >= heaps;
     }
-    // The caller reports crossing the target. Only query the budget in
-    // the narrow range where the answer changes the decision.
-    card_over && over_budget()
+    // Across the four movable non-target pools (block/2 + block/4 + block/2 + block = 9*block/4),
+    // 16 MiB tight blocks can hold 36 MiB in one partial tail block per pool, above 2*block (32 MiB).
+    block >= BLOCK_COMPACT && card_over && over_budget()
 }
 
 /// [`compaction_wanted`]'s free space, in heaps. (LarpCity PR #5691.)
@@ -398,7 +436,7 @@ pub(crate) fn should_trim_heaps(free_card_bytes: u64, card_used: u64, card_targe
 /// Safe by construction: every placed texture's `Piece` is only released after its
 /// GPU retirement fence has signaled, so an empty D3D12MA block has zero live or
 /// in-flight GPU allocations.
-pub(crate) fn trim_empty(max_blocks: usize) -> (u64, u64) {
+pub(crate) fn trim_empty_bounded(max_blocks: usize) -> (u64, u64) {
     if max_blocks == 0 {
         return (0, 0);
     }
@@ -408,7 +446,7 @@ pub(crate) fn trim_empty(max_blocks: usize) -> (u64, u64) {
     let (mut freed_blocks, mut freed_bytes) = (0u64, 0u64);
     // SAFETY: `allocator.raw` is live for the process; out pointers are valid.
     unsafe {
-        larp_d3d12ma_trim_empty(allocator.raw, max_blocks as u64, &mut freed_blocks, &mut freed_bytes);
+        larp_d3d12ma_trim_empty_bounded(allocator.raw, max_blocks as u64, &mut freed_blocks, &mut freed_bytes);
     }
     (freed_blocks, freed_bytes)
 }
@@ -440,6 +478,7 @@ mod tests {
     #[test]
     fn missing_allocator_has_no_pool_sample() {
         assert_eq!(sample_blocks(None), None);
+        assert_eq!(trim_empty(), 0);
     }
 
     /// The cache's key holds every field of a description: two that differ
@@ -495,7 +534,9 @@ mod tests {
         assert!(!super::compaction_wanted(20 * B, 19 * B, B, false));
         // A drive on a 6 GB card: 37 heaps holding 16 heaps' worth.
         assert!(super::compaction_wanted(37 * B, 16 * B, B, false));
-        // Three heaps free of forty: under a quarter.
+        // Three heaps free of eighteen reaches one sixth; nineteen does not.
+        assert!(super::compaction_wanted(18 * B, 15 * B, B, false));
+        assert!(!super::compaction_wanted(19 * B, 16 * B, B, false));
         assert!(!super::compaction_wanted(40 * B, 37 * B, B, false));
         // No heaps, or an allocator not made.
         assert!(!super::compaction_wanted(0, 0, B, false));
@@ -506,24 +547,37 @@ mod tests {
     #[test]
     fn past_the_cards_target_the_slack_alone_decides() {
         const B: u64 = 32 << 20;
-        // 31 heaps with 182 MB free: under a quarter, taken only when the card is over.
-        let (heaps, taken) = (31 * B, 31 * B - (182 << 20));
+        // 31 heaps with 128 MiB free: under a sixth when calm, taken once the card is over.
+        let (heaps, taken) = (31 * B, 31 * B - (128 << 20));
         assert!(!super::compaction_wanted(heaps, taken, B, false));
         assert!(super::compaction_wanted(heaps, taken, B, true));
+        // 31 heaps with 182 MiB free exceeds one sixth even while calm.
+        assert!(super::compaction_wanted(31 * B, 31 * B - (182 << 20), B, false));
         assert!(!super::compaction_wanted(10 * B, 0, 0, true));
     }
 
     #[test]
-    fn two_blocks_of_slack_trigger_compaction_only_past_budget() {
+    fn two_blocks_of_slack_trigger_compaction_only_past_budget_on_compact_or_larger_blocks() {
         const B: u64 = BLOCK_COMPACT;
         let wanted = |free, over_budget| compaction_wanted_with(40 * B, 40 * B - free, B, true, || over_budget);
         assert!(!wanted(2 * B - 1, true));
         assert!(wanted(2 * B, true));
         assert!(!wanted(2 * B, false));
         assert!(!wanted(3 * B - 1, false));
+        assert!(wanted(3 * B - 1, true));
         assert!(wanted(3 * B, false));
         assert!(!compaction_wanted_with(8 * B, 6 * B, B, false, || unreachable!()));
         assert!(compaction_wanted_with(12 * B, 9 * B, B, false, || unreachable!()));
+        assert!(compaction_wanted_with(18 * B, 15 * B, B, false, || unreachable!()));
+        assert!(!compaction_wanted_with(19 * B, 16 * B, B, false, || unreachable!()));
+
+        // 16 MiB tight blocks keep the 3 * block (48 MiB) floor above the 36 MiB 4-pool tail sum.
+        const T: u64 = BLOCK_TIGHT;
+        assert!(!compaction_wanted_with(40 * T, 40 * T - 2 * T, T, true, || true));
+        assert!(!compaction_wanted_with(40 * T, 40 * T - (3 * T - 1), T, true, || true));
+        assert!(compaction_wanted_with(40 * T, 40 * T - 3 * T, T, true, || unreachable!()));
+        assert!(compaction_wanted_with(18 * T, 15 * T, T, false, || unreachable!()));
+        assert!(!compaction_wanted_with(19 * T, 16 * T, T, false, || unreachable!()));
     }
 
     unsafe extern "C" {
@@ -613,25 +667,210 @@ mod tests {
     }
 
     #[test]
+    fn trim_empty_and_no_grow_pressure_release_cached_pool_heaps() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::CreateDXGIFactory1;
+        // SAFETY: plain DXGI and D3D12 calls on a dedicated WARP allocator.
+        unsafe {
+            let Ok(adapter) = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) else {
+                eprintln!("no WARP adapter: skipped");
+                return;
+            };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                eprintln!("no WARP device: skipped");
+                return;
+            }
+            let device = device.expect("device");
+            let mut heaps = std::ptr::null_mut();
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_TIGHT, allocator_flags(), &mut heaps)
+                .ok()
+                .expect("allocator");
+            let allocator = Allocator { raw: heaps, block: BLOCK_TIGHT };
+
+            let make_desc = |width: u64, height: u32, flags: D3D12_RESOURCE_FLAGS| D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: width,
+                Height: height,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: flags,
+                ..Default::default()
+            };
+            let place = |desc: &D3D12_RESOURCE_DESC, grow: bool| -> (ID3D12Resource, u64, u32) {
+                let mut raw = std::ptr::null_mut();
+                let (mut bytes, mut how, mut saved) = (0, 0, 0);
+                larp_d3d12ma_texture(
+                    heaps,
+                    device.as_raw(),
+                    desc,
+                    D3D12_RESOURCE_STATE_COMMON.0,
+                    i32::from(grow),
+                    &mut raw,
+                    &mut bytes,
+                    &mut how,
+                    &mut saved,
+                )
+                .ok()
+                .expect("placed texture");
+                (ID3D12Resource::from_raw(raw), bytes, how)
+            };
+
+            // Populate all five size-segregated pools at 16 MiB tight block granularity:
+            // [0] medium (8 MiB), [1] RT target (16 MiB), [2] tiny 4 KiB (4 MiB),
+            // [3] large (8 MiB), [4] xlarge (16 MiB).
+            let descs = [
+                make_desc(512, 256, D3D12_RESOURCE_FLAG_NONE),
+                make_desc(512, 256, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+                make_desc(64, 64, D3D12_RESOURCE_FLAG_NONE),
+                make_desc(1024, 512, D3D12_RESOURCE_FLAG_NONE),
+                make_desc(2048, 1024, D3D12_RESOURCE_FLAG_NONE),
+            ];
+            let expected_pool_blocks = [8 << 20, 16 << 20, 4 << 20, 8 << 20, 16 << 20];
+            let placed: Vec<_> = descs.iter().map(|d| place(d, true).0).collect();
+            let ([count, pooled, all, taken], pools) = sample_blocks(Some(&allocator)).unwrap();
+            assert_eq!(count, 5);
+            for i in 0..5 {
+                assert_eq!(pools[i][0], expected_pool_blocks[i], "pool {i} block size");
+                assert!(pools[i][1] > 0, "pool {i} allocated bytes");
+            }
+            let total_pool_bytes: u64 = expected_pool_blocks.iter().sum();
+            assert_eq!(pooled, total_pool_bytes);
+            assert_eq!(all, total_pool_bytes);
+            assert!(taken > 0);
+
+            // Under calm pressure, releasing the last texture in each pool caches one empty block per pool.
+            drop(placed);
+            let ([count, pooled, all, taken], pools) = sample_blocks(Some(&allocator)).unwrap();
+            assert_eq!((count, pooled, all, taken), (5, total_pool_bytes, total_pool_bytes, 0));
+            for i in 0..5 {
+                assert_eq!(pools[i], [expected_pool_blocks[i], 0], "pool {i} cached empty block");
+            }
+
+            // Explicit trim releases all five cached empty pool blocks down to zero.
+            assert_eq!(trim_empty_in(&allocator), total_pool_bytes);
+            assert_eq!(trim_empty_in(&allocator), 0);
+            let ([count, pooled, all, taken], pools) = sample_blocks(Some(&allocator)).unwrap();
+            assert_eq!((count, pooled, all, taken), (0, 0, 0, 0));
+            assert_eq!(pools, [[0, 0]; 5]);
+
+            // Above 16 MiB in tight-block mode, non-RT textures take exact-size committed allocations.
+            let (oversized, oversized_bytes, oversized_how) =
+                place(&make_desc(4096, 2048, D3D12_RESOURCE_FLAG_NONE), true);
+            assert_eq!(oversized_how & 3, 2);
+            assert!(oversized_bytes > BLOCK_TIGHT);
+            let ([count, pooled, all, taken], _) = sample_blocks(Some(&allocator)).unwrap();
+            assert_eq!((count, pooled, all, taken), (0, 0, oversized_bytes, oversized_bytes));
+            drop(oversized);
+            assert_eq!(sample_blocks(Some(&allocator)).unwrap().0, [0, 0, 0, 0]);
+
+            // Seed cached empty blocks in medium [0] and tiny [2] while growth is allowed.
+            let (med, _, _) = place(&descs[0], true);
+            let (tiny, _, _) = place(&descs[2], true);
+            drop((med, tiny));
+            assert_eq!(sample_blocks(Some(&allocator)).unwrap().0, [2, (8 + 4) << 20, (8 + 4) << 20, 0]);
+
+            // Placing a tiny texture with `grow == false` reuses tiny pool [2]'s cached empty block,
+            // trims medium pool [0]'s cached empty block, and enables drop-on-free under pressure.
+            let (tiny_under_pressure, tiny_bytes, tiny_how) = place(&descs[2], false);
+            assert_eq!(tiny_how & 3, 0, "reused existing empty block in destination pool");
+            let ([count, pooled, all, taken], pools) = sample_blocks(Some(&allocator)).unwrap();
+            assert_eq!((count, pooled, all, taken), (1, 4 << 20, 4 << 20, tiny_bytes));
+            assert_eq!(pools[0], [0, 0], "other pool empty block trimmed");
+            assert_eq!(pools[2], [4 << 20, tiny_bytes]);
+
+            // Dropping the last texture while pressure drop-empty is active releases the block immediately.
+            drop(tiny_under_pressure);
+            let ([count, pooled, all, taken], pools) = sample_blocks(Some(&allocator)).unwrap();
+            assert_eq!((count, pooled, all, taken), (0, 0, 0, 0));
+            assert_eq!(pools, [[0, 0]; 5]);
+
+            // When destination pool has no block and `!grow` forces a past-target block,
+            // cached empty blocks in other pools are trimmed first.
+            set_drop_empty_in(&allocator, false);
+            let (rt, _, _) = place(&descs[1], true);
+            drop(rt);
+            assert_eq!(sample_blocks(Some(&allocator)).unwrap().0, [1, 16 << 20, 16 << 20, 0]);
+            let (forced_med, forced_bytes, forced_how) = place(&descs[0], false);
+            assert_eq!(forced_how & 3, 1, "past-target block created when destination pool had no room");
+            let ([count, pooled, all, taken], pools) = sample_blocks(Some(&allocator)).unwrap();
+            assert_eq!((count, pooled, all, taken), (1, 8 << 20, 8 << 20, forced_bytes));
+            assert_eq!(pools[1], [0, 0], "RT pool empty block trimmed before forced growth");
+            assert_eq!(pools[0], [8 << 20, forced_bytes]);
+            drop(forced_med);
+            assert_eq!(sample_blocks(Some(&allocator)).unwrap().0, [0, 0, 0, 0]);
+
+            // Restoring calm mode (`drop_empty == false`) brings back single-block hysteresis,
+            // and re-enabling `drop_empty` lets `BlockVector::Free` release both the newly
+            // emptied block and the older cached empty block in one deallocation.
+            set_drop_empty_in(&allocator, false);
+            let (xl_a, _, _) = place(&descs[4], true);
+            let (xl_b, _, _) = place(&descs[4], true);
+            let (xl_c, xl_c_bytes, _) = place(&descs[4], true);
+            assert_eq!(sample_blocks(Some(&allocator)).unwrap().0[0], 2, "three 8 MiB textures span two 16 MiB xlarge blocks");
+            drop((xl_a, xl_b));
+            assert_eq!(
+                sample_blocks(Some(&allocator)).unwrap().0,
+                [2, 32 << 20, 32 << 20, xl_c_bytes],
+                "first emptied xlarge block stays cached while drop_empty is false"
+            );
+            set_drop_empty_in(&allocator, true);
+            drop(xl_c);
+            assert_eq!(
+                sample_blocks(Some(&allocator)).unwrap().0,
+                [0, 0, 0, 0],
+                "both the newly emptied block and the previously cached empty block are released"
+            );
+        }
+    }
+
+    #[test]
     fn streaming_blocks_require_budget_and_headroom() {
+        const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
-        let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 16 * GIB });
+        let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 24 * GIB });
         assert_eq!(select_block_size(None, None), BLOCK);
         assert_eq!(select_block_size(None, card(0, GIB)), BLOCK);
         assert_eq!(select_block_size(Some("32"), card(0, GIB)), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, card(14 * GIB, GIB)), BLOCK_STREAMING);
-        assert_eq!(select_block_size(None, card(7 * GIB, GIB)), BLOCK_TIGHT_8GB);
-        assert_eq!(select_block_size(None, card(8 * GIB - 1, 0)), BLOCK_TIGHT_8GB);
-        assert_eq!(select_block_size(None, card(8 * GIB, 0)), BLOCK_COMPACT);
+
+        // 6 GB and 8 GB tiers (up to 8 GiB budget): 16 MiB tight blocks.
+        assert_eq!(select_block_size(None, card(5226 * MIB, 0)), BLOCK_TIGHT);
+        assert_eq!(select_block_size(None, card(6 * GIB, 0)), BLOCK_TIGHT);
+        assert_eq!(select_block_size(None, card(7300 * MIB, GIB)), BLOCK_TIGHT);
+        assert_eq!(select_block_size(None, card(8 * GIB, 0)), BLOCK_TIGHT);
+        assert_eq!(select_block_size(None, card(8 * GIB, 7 * GIB)), BLOCK_TIGHT);
+
+        // 10 GB and 12 GB tiers (above 8 GiB up to 14 GiB budget): 32 MiB compact blocks.
+        assert_eq!(select_block_size(None, card(8 * GIB + 1, 0)), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(10 * GIB - 1, 0)), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(10 * GIB, 0)), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, card(11175 * MIB, 1295 * MIB)), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(12 * GIB, 0)), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, card(12 * GIB + 1, 0)), BLOCK_STREAMING);
-        for (budget, expected) in [(11 * GIB, BLOCK_COMPACT), (16 * GIB, BLOCK_STREAMING)] {
+        assert_eq!(select_block_size(None, card(14 * GIB, GIB)), BLOCK_COMPACT);
+
+        // 16 GB tier (~14.4 GiB Windows DXGI budget, up to 18 GiB): 64 MiB default blocks.
+        assert_eq!(select_block_size(None, card(14 * GIB + 1, 0)), BLOCK);
+        assert_eq!(select_block_size(None, card(14745 * MIB, GIB)), BLOCK);
+        assert_eq!(select_block_size(None, card(16 * GIB, GIB)), BLOCK);
+        assert_eq!(select_block_size(None, card(18 * GIB, GIB)), BLOCK);
+
+        // 24+ GB tier (above 18 GiB budget): 128 MiB streaming blocks only with >= 4 GiB headroom.
+        assert_eq!(select_block_size(None, card(18 * GIB + 1, 0)), BLOCK_STREAMING);
+        assert_eq!(select_block_size(None, card(24 * GIB, 2 * GIB)), BLOCK_STREAMING);
+        for (budget, ample, tight_headroom) in [
+            (7 * GIB, BLOCK_TIGHT, BLOCK_TIGHT),
+            (11 * GIB, BLOCK_COMPACT, BLOCK_COMPACT),
+            (16 * GIB, BLOCK, BLOCK),
+            (24 * GIB, BLOCK_STREAMING, BLOCK),
+        ] {
             let used = card(budget, 0).unwrap().target() - 4 * GIB;
-            assert_eq!(select_block_size(None, card(budget, used)), expected);
-            assert_eq!(select_block_size(None, card(budget, used + 1)), BLOCK_COMPACT);
-            assert_eq!(select_block_size(None, card(budget, budget + 1)), BLOCK_COMPACT);
+            assert_eq!(select_block_size(None, card(budget, used)), ample);
+            assert_eq!(select_block_size(None, card(budget, used + 1)), tight_headroom);
+            assert_eq!(select_block_size(None, card(budget, budget + 1)), tight_headroom);
         }
     }
 
@@ -654,12 +893,15 @@ mod tests {
     #[test]
     fn explicit_block_size_takes_precedence_over_budget() {
         let small = Some(crate::cardmem::Figures { budget: 5 << 30, used: 0, system: 16 << 30 });
-        let roomy = Some(crate::cardmem::Figures { budget: 16 << 30, used: 0, system: 16 << 30 });
+        let mid = Some(crate::cardmem::Figures { budget: 16 << 30, used: 0, system: 16 << 30 });
+        let roomy = Some(crate::cardmem::Figures { budget: 24 << 30, used: 0, system: 24 << 30 });
         assert_eq!(select_block_size(Some(" 8 "), roomy), 8 << 20);
+        assert_eq!(select_block_size(Some("16"), roomy), BLOCK_TIGHT);
         assert_eq!(select_block_size(Some("256"), small), 256 << 20);
         assert_eq!(select_block_size(Some("128"), None), BLOCK_STREAMING);
         assert_eq!(select_block_size(Some("auto"), None), BLOCK);
-        assert_eq!(select_block_size(Some("7"), small), BLOCK_TIGHT_8GB);
+        assert_eq!(select_block_size(Some("7"), small), BLOCK_TIGHT);
+        assert_eq!(select_block_size(Some("257"), mid), BLOCK);
         assert_eq!(select_block_size(Some("257"), roomy), BLOCK_STREAMING);
     }
 
@@ -736,18 +978,18 @@ mod tests {
             assert!(before_blocks >= 2);
 
             let (mut fb, mut fbytes) = (99, 99);
-            larp_d3d12ma_trim_empty(heaps, 4, &mut fb, &mut fbytes);
+            larp_d3d12ma_trim_empty_bounded(heaps, 4, &mut fb, &mut fbytes);
             assert_eq!((fb, fbytes), (0, 0), "in-use blocks must never be trimmed");
 
             drop(live_b);
-            larp_d3d12ma_trim_empty(heaps, 1, &mut fb, &mut fbytes);
+            larp_d3d12ma_trim_empty_bounded(heaps, 1, &mut fb, &mut fbytes);
             assert_eq!(fb, 1, "empty pool block should be reclaimed");
             assert!(fbytes > 0);
             let (mid_blocks, _) = block_count();
             assert_eq!(mid_blocks, before_blocks - 1, "in-use block for live_a must remain intact");
 
             drop(live_a);
-            larp_d3d12ma_trim_empty(heaps, 2, &mut fb, &mut fbytes);
+            larp_d3d12ma_trim_empty_bounded(heaps, 2, &mut fb, &mut fbytes);
             assert_eq!(fb, 1);
             let (end_blocks, _) = block_count();
             assert_eq!(end_blocks, 0);

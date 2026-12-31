@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-28. Retain optional Native readings inside Normal's F9 rows.
 use super::{Cpu, FrameGeneration, FrameWarp, Full, Lows, PerfView, Pipelines, Vram};
 use crate::text::{self, Face, TextStyle};
 use crate::{Pool, Rect, Size, count};
@@ -37,12 +38,12 @@ pub(super) struct Layout<'a> {
 
 pub(super) enum Block<'a> {
     Header(&'a str),
-    Rate { displayed: f32, real: Option<f32> },
+    Rate { displayed: f32, real: Option<f32>, generated: Option<f32> },
     Resolution(Option<([u32; 2], [u32; 2])>, Option<&'a FrameGeneration>),
     Graph(&'a PerfView),
     Lows(Lows),
     Limiter { heading: Vec<String>, tip: Vec<String>, urgent: bool },
-    Meter { label: &'static str, value: String, fraction: Option<f32>, warn: bool },
+    Meter { label: &'static str, value: String, fraction: Option<f32>, warn: bool, free: Option<u64> },
     Line { label: &'static str, value: String, warn: bool },
     Memory(&'a Vram),
     Divider,
@@ -56,7 +57,8 @@ impl<'a> Layout<'a> {
         layout.push(10.0, ROW, Block::Header(&view.version));
         let fg = view.frame_generation.as_ref();
         if let Some(displayed) = fg.map(|f| f.fps).or(view.fps) {
-            layout.push(16.0, 40.0, Block::Rate { displayed, real: fg.and(view.fps) });
+            let generated = full.and_then(|readings| readings.generated_fps);
+            layout.push(16.0, 40.0, Block::Rate { displayed, real: fg.and(view.fps), generated });
         }
         if view.render.is_some() || fg.is_some() {
             layout.push(9.0, ROW, Block::Resolution(view.render, fg));
@@ -111,24 +113,24 @@ impl<'a> Layout<'a> {
         self.push(gap, ROW, Block::Line { label, value, warn });
     }
 
-    fn meter(&mut self, label: &'static str, value: String, fraction: Option<f32>, warn: bool) {
+    fn meter(&mut self, label: &'static str, value: String, fraction: Option<f32>, warn: bool, free: Option<u64>) {
         let gap = if matches!(self.blocks.last(), Some((_, Block::Meter { .. }))) { 3.0 } else { 11.0 };
-        self.push(gap, ROW, Block::Meter { label, value, fraction, warn });
+        self.push(gap, ROW, Block::Meter { label, value, fraction, warn, free });
     }
 
     fn resources(&mut self, full: &'a Full) {
         if let Some(gpu) = full.gpu_percent {
-            self.meter("GPU", percent(gpu), Some(gpu / 100.0), false);
+            self.meter("GPU", percent(gpu), Some(gpu / 100.0), false, None);
         }
         if let Some(Cpu { own, pc, busiest_thread }) = full.cpu {
-            self.meter("CPU", percent(own), Some(own / 100.0), own >= 90.0);
-            self.meter("Whole PC", percent(pc), Some(pc / 100.0), pc >= 90.0);
+            self.meter("CPU", percent(own), Some(own / 100.0), own >= 90.0, None);
+            self.meter("Whole PC", percent(pc), Some(pc / 100.0), pc >= 90.0, None);
             if let Some(thread) = busiest_thread {
-                self.meter("Busiest thread", percent(thread), Some(thread / 100.0), thread >= 90.0);
+                self.meter("Busiest thread", percent(thread), Some(thread / 100.0), thread >= 90.0, None);
             }
         }
         let ram = (full.ram_total > 0).then(|| full.ram as f32 / full.ram_total as f32);
-        self.meter("RAM", format!("{:.1} GB", gb(full.ram)), ram, ram.is_some_and(|f| f >= 1.0));
+        self.meter("RAM", format!("{:.1} GB", gb(full.ram)), ram, ram.is_some_and(|f| f >= 1.0), full.ram_free);
         if let Some(mb) = full.copied_mb {
             self.line(3.0, "Copied per frame", format!("{mb:.1} MB"), false);
         }

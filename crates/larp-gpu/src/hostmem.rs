@@ -57,7 +57,7 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 pub(crate) enum Pool {
     /// The textures the title places in its memory and streams: pieces of
     /// D3D12 Memory Allocator's heaps (`crate::texheap`), the kept mip
-    /// textures among them (`crate::mips`).
+    /// textures among them (`crate::mips`), plus detiling scratch buffers.
     Streamed = 0,
     /// The title's texture objects (its render targets and the other
     /// textures it makes as objects, `crate::resource` `host_texture`),
@@ -461,6 +461,12 @@ pub(crate) fn pc() -> (u64, u64) {
 /// writes only when it asks the system for the budget; no lock of the
 /// layer's).
 pub(crate) fn now() -> Account {
+    sample().0
+}
+
+/// Keep the texture subtotal from this same allocator sample for the log.
+/// The panel and budget still count the whole streaming pool.
+fn sample() -> (Account, u64) {
     let mut pools = [[0u64; 2]; N];
     for (p, bytes) in pools.iter_mut().zip(&BYTES) {
         *p = [0, 1].map(|i| bytes[i].load(Ordering::Relaxed));
@@ -470,7 +476,7 @@ pub(crate) fn now() -> Account {
     let streamed_free = heaps.saturating_sub(taken);
     pools[Pool::Streamed as usize][Place::Card as usize] += taken;
     free[Place::Card as usize] += streamed_free;
-    Account { pools, free, streamed_free }
+    (Account { pools, free, streamed_free }, taken)
 }
 
 /// The title's write-combined heap's allocator object, 0 until named
@@ -593,19 +599,27 @@ pub(crate) fn second() {
     line(groups, passed, force_info);
 }
 
-/// The account's line. The kept mip textures' bytes in it are read under
-/// the mip handles' lock (`crate::mips::kept_bytes`): once a line, not by
-/// the panel.
+fn streamed_line(total: u64, textures: u64, kept: u64) -> String {
+    let mut line = format!("{} {} (kept mip textures {})", Pool::Streamed.name(), textures >> 20, kept >> 20);
+    // Only detile_gpu charges buffers directly to Streamed. Subtract before rounding.
+    let scratch = total - textures;
+    if scratch != 0 {
+        line.push_str(&format!(", detiling scratch {}", scratch >> 20));
+    }
+    line
+}
+
+/// The account's line, with one reading of the kept mip bytes.
 fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
     let mb = |b: u64| b >> 20;
-    let a = now();
+    let (a, textures) = sample();
     let kept = crate::mips::kept_bytes();
     let list = |place: Place| {
         a.largest(place)
             .iter()
             .map(|&(p, b)| {
-                if p == Pool::Streamed {
-                    format!("{} {} (kept mip textures {})", p.name(), mb(b), mb(kept))
+                if p == Pool::Streamed && place == Place::Card {
+                    streamed_line(b, textures, kept)
                 } else {
                     format!("{} {}", p.name(), mb(b))
                 }
@@ -676,6 +690,48 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
+
+    #[test]
+    fn streamed_line_separates_detiling_scratch_from_kept_and_live_textures() {
+        let mb = 1 << 20;
+        assert_eq!(
+            streamed_line(1176 * mb, 1144 * mb, 287 * mb),
+            "streamed textures 1144 (kept mip textures 287), detiling scratch 32"
+        );
+        assert_eq!(streamed_line(8 * mb, 8 * mb, 0), "streamed textures 8 (kept mip textures 0)");
+    }
+
+    #[test]
+    #[ignore = "run alone on a D3D12 hardware adapter with no concurrent streaming"]
+    fn hardware_streamed_line_tracks_scratch_lifetime() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+        let host = crate::host::offline_host().expect("D3D12 adapter");
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1024,
+            Height: 1024,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let (_texture, bytes) = crate::texheap::texture(host, &desc, D3D12_RESOURCE_STATE_COMMON).expect("texture");
+        let read = || {
+            let (a, textures) = sample();
+            let total = a.pools[Pool::Streamed as usize][Place::Card as usize];
+            (total, streamed_line(total, textures, 0))
+        };
+        let before = read();
+        assert_eq!(before.0, bytes);
+        let scratch = host.uav_buffer(Pool::Streamed, 16 << 20).expect("detiling scratch");
+        let (total, line) = read();
+        assert_eq!(total, bytes + (16 << 20));
+        assert_eq!(line, format!("{}, detiling scratch 16", before.1));
+        drop(scratch);
+        assert_eq!(read(), before);
+    }
 
     #[test]
     fn inspect_only_once_after_ten_seconds_of_retirement() {

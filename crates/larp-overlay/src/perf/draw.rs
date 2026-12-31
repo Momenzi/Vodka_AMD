@@ -1,10 +1,11 @@
+// VODKA Continued, 2026-12-28. Identify Native inside the existing F9 header.
 use super::layout::{Block, HEADER, COLUMN_GAP, LABEL, Layout, PAD, POOL_GAP, POOL_LABEL_X, ROW, TITLE, VALUE, gb, pool_rows};
 use super::{FrameGeneration, Lows, Vram, graph};
 use crate::text::{Face, TextStyle, baseline, fit, measure};
 use crate::{CORNER, Canvas, Picture, Point, Rect, Rgb, Theme, widgets};
 
 impl Layout<'_> {
-    pub fn draw(self, t: &Theme, scale: f32, opacity: u32) -> Picture {
+    pub fn draw(self, t: &Theme, scale: f32, opacity: u32, native: bool) -> Picture {
         let mut canvas = Canvas::panel(self.size, scale, t.bg, opacity);
         canvas.sky(Rect::new(0.0, 0.0, self.size.width, HEADER), t.sky_top, t.sky_mid);
         for (r, block) in self.blocks {
@@ -15,9 +16,22 @@ impl Layout<'_> {
                     let brand = TextStyle::new(Face::Heading, 14.5);
                     let end = left(&mut canvas, r.x + ROW + 7.0, y, "Vodka Continued", brand, t.day);
                     let version = fit(version, VALUE, r.right() - end - 10.0);
-                    right(&mut canvas, r.right(), y, &version, VALUE, t.day);
+                    let start = right(&mut canvas, r.right(), y, &version, VALUE, t.day);
+                    if native {
+                        // A prerelease can fill the version column. Keep all
+                        // the existing text and use the space below the brand.
+                        if start - end >= measure("Native", VALUE) + 10.0 {
+                            right(&mut canvas, start - 5.0, y, "Native", VALUE, t.day);
+                        } else {
+                            let small = TextStyle::new(Face::SemiBold, 9.0);
+                            // Keep the translucent glyph backing inside the sky strip at small scales.
+                            canvas.clipped(Rect::new(r.x, r.bottom(), r.width, HEADER - r.bottom()), |c| {
+                                left(c, r.x + ROW + 10.0, HEADER - 4.5, "Native", small, t.day);
+                            });
+                        }
+                    }
                 }
-                Block::Rate { displayed, real } => rate(&mut canvas, t, r, displayed, real),
+                Block::Rate { displayed, real, generated } => rate(&mut canvas, t, r, displayed, real, generated),
                 Block::Resolution(render, fg) => resolution(&mut canvas, t, r, render, fg),
                 Block::Graph(view) => graph::draw(&mut canvas, t, r, view),
                 Block::Lows(lows) => trio(&mut canvas, t, r, lows),
@@ -33,12 +47,17 @@ impl Layout<'_> {
                         middle += ROW;
                     }
                 }
-                Block::Meter { label, value, fraction, warn } => {
+                Block::Meter { label, value, fraction, warn, free } => {
                     let bar = Rect::new(r.x + 106.0, y - 2.5, r.width - 106.0 - 72.0, 5.0);
                     if let Some(f) = fraction.filter(|f| f.is_finite()) {
                         widgets::meter(&mut canvas, t, bar, f.clamp(0.0, 1.0), false);
                     }
-                    left(&mut canvas, r.x, y, label, LABEL, t.muted);
+                    let end = left(&mut canvas, r.x, y, label, LABEL, t.muted);
+                    if let Some(bytes) = free {
+                        let text = format!("{:.1} GB free", gb(bytes));
+                        let colour = if bytes < 1 << 30 { t.warn } else { t.muted };
+                        extra(&mut canvas, end, bar.x - 5.0, y, &text, colour);
+                    }
                     let colour = if warn { t.warn } else { t.fg };
                     right(&mut canvas, r.right(), y, &fit(&value, VALUE, 62.0), VALUE, colour);
                 }
@@ -72,7 +91,15 @@ pub(super) fn right(c: &mut Canvas, x: f32, y: f32, text: &str, style: TextStyle
     start
 }
 
-fn rate(c: &mut Canvas, t: &Theme, r: Rect, displayed: f32, real: Option<f32>) {
+// VODKA Continued, 2026-12-28. Extra Native readings use only the space
+// between existing labels. Never move the graph, meter or another panel.
+fn extra(c: &mut Canvas, after: f32, end: f32, y: f32, text: &str, colour: Rgb) {
+    let mut style = LABEL;
+    style.size *= ((end - after - 5.0) / measure(text, style)).min(1.0);
+    right(c, end, y, text, style, colour);
+}
+
+fn rate(c: &mut Canvas, t: &Theme, r: Rect, displayed: f32, real: Option<f32>, generated: Option<f32>) {
     let units = TextStyle::new(Face::SemiBold, 16.0);
     let number = TextStyle::new(Face::Bold, 22.0);
     let label = TextStyle::new(Face::Bold, 13.5);
@@ -87,7 +114,10 @@ fn rate(c: &mut Canvas, t: &Theme, r: Rect, displayed: f32, real: Option<f32>) {
     style.size *= (available / measure(&displayed, style)).min(1.0);
     let x = left(c, r.x, r.center().y - 0.5, &displayed, style, t.fg) + 8.0;
     if let Some(value) = real {
-        left(c, x, r.y + 8.5, "FPS", units, t.muted);
+        let end = left(c, x, r.y + 8.5, "FPS", units, t.muted);
+        if let Some(extra_fps) = generated {
+            extra(c, end, r.right(), r.y + 8.5, &format!("{} generated FPS", digits(extra_fps)), t.muted);
+        }
         // Both runs share the baseline of the lower line in the mock.
         let base = r.bottom() - 6.0;
         let advance = c.text(Point::new(x, base), &value, number, t.fg);
@@ -183,7 +213,7 @@ mod tests {
     fn four_digit_rate_keeps_the_side_column_inside_the_padding() {
         let theme = Theme::EMBER;
         let mut canvas = Canvas::new(crate::Size::new(280.0, 40.0), 1.0, theme.bg);
-        rate(&mut canvas, &theme, Rect::new(PAD, 0.0, 280.0 - 2.0 * PAD, 40.0), 1248.0, Some(312.0));
+        rate(&mut canvas, &theme, Rect::new(PAD, 0.0, 280.0 - 2.0 * PAD, 40.0), 1248.0, Some(312.0), None);
         let picture = canvas.finish(0.0);
         let rows = picture.pixels.chunks_exact(280);
         for row in rows {

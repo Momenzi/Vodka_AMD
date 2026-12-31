@@ -27,6 +27,7 @@ use crate::hostmem::Pool;
 mod cardwait;
 mod ending;
 mod hitch_detail;
+mod hitch_log;
 mod sweepfree;
 mod vblanks;
 mod fedscatter;
@@ -3684,6 +3685,11 @@ pub(crate) fn time_hitch<T>(slot: usize, work: impl FnOnce() -> T) -> T {
     result
 }
 
+fn hitch_threshold_set() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| std::env::var("LARP_HITCH_MS").is_ok_and(|v| v.trim().parse::<u64>().is_ok()))
+}
+
 fn hitch_threshold_us() -> u64 {
     static THRESH: OnceLock<u64> = OnceLock::new();
     *THRESH.get_or_init(|| {
@@ -6771,52 +6777,6 @@ fn record_twin_copy(
         list.ResourceBarrier(&[transition(through, source, common)]);
     }
     true
-}
-
-/// Minimum interval between emitted `hitch:` warnings (`LARP_HITCH_COOLDOWN_MS`,
-/// default 3000 ms; `0` logs every hitch without coalescing). Prevents multi-line
-/// console flooding when frame times sit above `LARP_HITCH_MS` during heavy scenes.
-fn hitch_cooldown() -> std::time::Duration {
-    static COOLDOWN: OnceLock<std::time::Duration> = OnceLock::new();
-    *COOLDOWN.get_or_init(|| {
-        let ms = std::env::var("LARP_HITCH_COOLDOWN_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(3000);
-        std::time::Duration::from_millis(ms)
-    })
-}
-
-#[derive(Default)]
-struct HitchGate {
-    last_logged: Option<std::time::Instant>,
-    suppressed: u32,
-    worst_suppressed_us: u32,
-}
-
-impl HitchGate {
-    /// Returns `Some((suppressed_since_last, worst_suppressed_us))` when a
-    /// hitch warning should be emitted, or `None` when coalesced into the
-    /// active cooldown window.
-    fn record(
-        &mut self,
-        now: std::time::Instant,
-        dt_us: u32,
-        cooldown: std::time::Duration,
-    ) -> Option<(u32, u32)> {
-        if !cooldown.is_zero()
-            && let Some(last) = self.last_logged
-            && now.saturating_duration_since(last) < cooldown
-        {
-            self.suppressed = self.suppressed.saturating_add(1);
-            self.worst_suppressed_us = self.worst_suppressed_us.max(dt_us);
-            return None;
-        }
-        let suppressed = std::mem::take(&mut self.suppressed);
-        let worst = std::mem::take(&mut self.worst_suppressed_us);
-        self.last_logged = Some(now);
-        Some((suppressed, worst))
-    }
 }
 
 /// Logs `DXGI_ERROR_DEVICE_REMOVED` (`0x887A0005`) buffer-creation failures at
@@ -23244,9 +23204,9 @@ struct Meter {
     intervals: Vec<u32>,
     gate: crate::frame::GateStats,
     adaptive_wait_us: u64,
+    hitches: hitch_log::HitchLog,
     prep_copies: HitchCopies,
     back_copies: HitchCopies,
-    hitch_gate: HitchGate,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -23275,9 +23235,9 @@ impl Meter {
             intervals: Vec::new(),
             gate: Default::default(),
             adaptive_wait_us: 0,
+            hitches: hitch_log::HitchLog::default(),
             prep_copies: HitchCopies::default(),
             back_copies: HitchCopies::default(),
-            hitch_gate: HitchGate::default(),
             caption: None,
             plots: Plots::new(),
         }
@@ -23353,11 +23313,17 @@ impl Meter {
                 present_us: h_us[HITCH_PRESENT],
                 paced_us,
             });
-            if thresh > 0
-                && u64::from(dt_us) >= thresh
-                && !crate::pipeline::startup_active()
-                && let Some((suppressed, worst_suppressed_us)) =
-                    self.hitch_gate.record(now, dt_us, hitch_cooldown())
+            if let Some(rest) = self.hitches.over(now) {
+                tracing::warn!(
+                    frames = rest.frames,
+                    longest_ms = format_args!("{:.1}", f64::from(rest.longest_us) / 1e3),
+                    average_ms = format_args!("{:.1}", rest.total_us as f64 / f64::from(rest.frames) / 1e3),
+                    "hitches: more slow frames in the last seconds, without a line each (LARP_HITCH_MS=65 writes all)"
+                );
+            }
+            // Someone who set a threshold looks for hitches and wants them all.
+            if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active()
+                && (hitch_threshold_set() || self.hitches.admits(now, dt_us))
             {
                 let (recovers, wait_us) = FRAME_BATCH_STATS.get().map_or((0, 0), |take| take());
                 // Samples overlap across workers and nested waits. They
@@ -23389,8 +23355,6 @@ impl Meter {
                     making = crate::pipeline::making(),
                     batch_recovers = (recovers != 0).then_some(recovers),
                     batch_wait_ms = (wait_us != 0).then_some(wait_us as f64 / 1e3),
-                    suppressed,
-                    worst_suppressed_ms = format_args!("{:.1}", f64::from(worst_suppressed_us) / 1e3),
                     "hitch: frame interval exceeded threshold"
                 );
                 if let Some(sample) = detail {
@@ -23878,6 +23842,9 @@ impl Host {
         // The scene plane sets the presentation size. Overlay planes, including
         // the Series S 4K UI, are sampled at that size when composed.
         let size @ [width, height] = [desc.Width as u32, desc.Height];
+        if width == 0 || height == 0 {
+            return None;
+        }
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
@@ -23890,6 +23857,7 @@ impl Host {
             }
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let _sl_present_thread = crate::streamline::enter_present_thread();
         // Guest order may end before DXGI. Keep Reflex ownership serialized
         // by the presenter itself through every early return.
         let _reflex = crate::reflex::present_prepare();
@@ -24168,11 +24136,13 @@ impl Host {
                 let reflex_frame = crate::reflex::presenting_frame();
                 let present_t0 = std::time::Instant::now();
                 crate::reflex::present_call_begin(reflex_frame);
-                let hr = {
+                let (present_entry, hr) = {
                     let _guard = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    entry = std::time::Instant::now();
-                    p.swap_chain.Present(sync_interval, flags)
+                    crate::streamline::present_sync(|| {
+                        (std::time::Instant::now(), p.swap_chain.Present(sync_interval, flags))
+                    })
                 };
+                entry = present_entry;
                 crate::reflex::present_call_end(reflex_frame);
                 presented(hr);
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
@@ -24452,9 +24422,7 @@ enum WindowCandidate {
     No,
 }
 
-/// The smallest client area a window not made by the title must have to be
-/// presented to.
-pub(crate) const MIN_FOREIGN_WINDOW: (i32, i32) = (320, 200);
+use crate::windowplace::MIN_SIZE as MIN_FOREIGN_WINDOW;
 
 fn window_candidate(hooked: bool, ex_style: u32, width: i32, height: i32) -> WindowCandidate {
     if hooked {
@@ -26615,7 +26583,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
         let (x, y, w, h) =
-            crate::windowplace::restore_own(w, h).unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT, w, h));
+            crate::windowplace::restore_own(w, h, (0, 0)).unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT, w, h));
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
@@ -29435,25 +29403,6 @@ mod fault_address_tests {
         assert!(super::names_on_for(super::dred_setting(Some("1"), true).1, false, false));
         assert!(super::names_on_for(false, true, false));
         assert!(super::names_on_for(false, false, true));
-    }
-
-    #[test]
-    fn hitch_gate_coalesces_within_cooldown_and_reports_worst_suppressed() {
-        let mut gate = super::HitchGate::default();
-        let t0 = std::time::Instant::now();
-        let cooldown = std::time::Duration::from_secs(3);
-
-        assert_eq!(gate.record(t0, 75_000, cooldown), Some((0, 0)));
-        assert_eq!(gate.record(t0 + std::time::Duration::from_millis(200), 90_000, cooldown), None);
-        assert_eq!(gate.record(t0 + std::time::Duration::from_millis(1200), 140_000, cooldown), None);
-        assert_eq!(gate.record(t0 + std::time::Duration::from_millis(2500), 80_000, cooldown), None);
-        assert_eq!(
-            gate.record(t0 + std::time::Duration::from_secs(3), 85_000, cooldown),
-            Some((3, 140_000))
-        );
-        let zero = std::time::Duration::ZERO;
-        assert_eq!(gate.record(t0 + std::time::Duration::from_secs(3), 70_000, zero), Some((0, 0)));
-        assert_eq!(gate.record(t0 + std::time::Duration::from_secs(3), 71_000, zero), Some((0, 0)));
     }
 }
 
