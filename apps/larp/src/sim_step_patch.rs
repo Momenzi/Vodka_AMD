@@ -1,6 +1,6 @@
 //! Optional in-memory simulation-step cap patch (`LARP_SIM_STEP_CAP_MS`).
 //!
-//! GTA VI Xbox Series build `1.0.2.1` clamps its frame simulation step to
+//! The title's Xbox Series build `1.0.2.1` clamps its frame simulation step to
 //! `1/15 s` (`66.67 ms`). Below 15 FPS the game world falls behind real time
 //! (slow motion). Setting `LARP_SIM_STEP_CAP_MS=150` raises that clamp to
 //! `150 ms` (clamped to `66.67..=250.0 ms`).
@@ -74,10 +74,10 @@ pub fn parse_cap_ms(raw: Option<&str>) -> Option<f32> {
 /// `[base, base + image_size)` must be the mapped title image before title code executes.
 pub unsafe fn verify_build(hash: &str, base: usize, image_size: usize) -> Result<f32, &'static str> {
     if hash != IMAGE {
-        return Err("executable hash does not match verified GTA VI Xbox Series 1.0.2.1");
+        return Err("executable hash does not match the verified Xbox Series build 1.0.2.1");
     }
     if image_size != EXPECTED_IMAGE_SIZE {
-        return Err("image size does not match GTA VI Xbox Series 1.0.2.1 (0x0B06D000)");
+        return Err("image size does not match Xbox Series build 1.0.2.1 (0x0B06D000)");
     }
     let read = |rva: usize, len: usize| -> Result<&[u8], &'static str> {
         let end = rva.checked_add(len).ok_or("RVA overflow")?;
