@@ -10,6 +10,13 @@ export const modules = readdirSync(root, { recursive: true })
   .map(path => ts.createSourceFile(path, readFileSync(new URL(path, root), 'utf8'), ts.ScriptTarget.Latest, true))
 export const statements = modules.flatMap(file => [...file.statements])
 
+// The launcher reads SETTINGS. The same file also defines controls used only in F10.
+export function desktopSettings(source) {
+  const catalog = source.match(/^pub const SETTINGS:\s*&\[Setting\]\s*=\s*&\[([\s\S]*?)^\];/m)
+  if (!catalog) throw new Error('Desktop SETTINGS catalog not found')
+  return catalog[1]
+}
+
 // The VM fixtures supply both mutable state and redraw callbacks on their global object.
 export function launcherScript(source) {
   return ts.transpileModule('const state = globalThis, views = globalThis\n' + source, {

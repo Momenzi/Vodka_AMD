@@ -99,12 +99,6 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
-    key: 'perfOverlay',
-    label: 'Performance overlay',
-    description: 'Show the performance overlay when the game starts.',
-    control: 'toggle',
-  },
-  {
     key: 'hidePipelineBanner',
     label: 'Hide shader progress',
     description: 'Hides the on-screen shader loading bar.',
@@ -508,10 +502,14 @@ export const graphicsTabFields: string[] = [
   'frame_rate',
   'frame_pacing',
   'gamma',
-  'perfOverlay',
+  'perf_overlay',
   'panel_scale',
+  'panel_position',
+  'overlay_opacity',
   'panel_key',
   'perf_alerts',
+  'menu_key',
+  'first_person_key',
   'hidePipelineBanner',
 ]
 
@@ -543,7 +541,7 @@ export const postfxFields: string[] = [
 ]
 
 /** World detail & population: lower to cut CPU load in the city (applied live). */
-export const worldFields: string[] = ['texture_detail', 'texture_sharpness', 'anisotropic_filtering', 'full_reflections', 'draw_scale', 'crowd_density', 'traffic_density']
+export const worldFields: string[] = ['texture_detail', 'texture_sharpness', 'anisotropic_filtering', 'full_reflections', 'shadow_smoothing', 'draw_scale', 'crowd_density', 'traffic_density']
 
 export const neuralRenderingFields = [
   'neural_rendering',
@@ -603,8 +601,9 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
+  perf_overlay: 'Show the performance overlay when the game starts.',
   perf_alerts: 'Auto warns when memory or shader compilation slows the game. Always shows what limits FPS. F11 dismisses a warning.',
-  first_person: 'First-person camera on foot and in vehicles. Press F7 to toggle.',
+  first_person: 'Everywhere, or only while you are in a vehicle. Press F7 to toggle.',
   first_person_fov: 'Wider or narrower camera view in first person.',
   rain_fix: 'Overrides Rain Fix live in game (Auto follows launcher).',
   display_mode: 'Press Alt+Enter to switch between windowed and borderless.',
@@ -619,6 +618,7 @@ export const friendlyDescriptions: Record<string, string> = {
   upscaler: '',
   upscaler_mode: 'Higher quality looks sharper. Performance gives more FPS.',
   ray_reconstruction: 'Uses AI to make ray-traced reflections and shadows cleaner.',
+  raw_reflections: 'Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run. If a fault ends them early, most of the FPS cost stays until you restart the game. Restart required.',
   neural_rendering: 'Experimental AI lighting boost for RTX GPUs. Heavy on FPS and VRAM.',
   neural_rendering_scale: 'Lower values boost FPS with softer AI lighting.',
   neural_rendering_passes: 'Stacks multiple DLSS 5 passes per frame. 2× and 3× deepen the look but cost more GPU time and VRAM (capped at 1× on 8 GB GPUs).',
@@ -638,6 +638,7 @@ export const friendlyDescriptions: Record<string, string> = {
   frame_warp_reach: 'Max camera shift per frame. Above 1.9 deg may blur screen edges.',
   texture_detail: 'Lower this if you run out of VRAM.',
   texture_sharpness: 'Sharp keeps fine detail when upscaling. Choose Soft if metal grating or fabric shimmers. Off looks blurrier.',
+  shadow_smoothing: 'Softens the grainy edges of ray-traced lamp shadows. Costs some FPS.',
   anisotropic_filtering: 'Keeps roads, floors and walls sharp when seen at a low angle. Off uses the game’s own, lower levels. After a change, the next start prepares some shaders again.',
   full_reflections: 'Reflections in water and glass look sharper. Costs some FPS.',
   decoration_resolution_shift: 'Controls tattoo and decal sharpness (0 = full, 3 = 1/8). Restart required.',
@@ -651,8 +652,12 @@ export const friendlyDescriptions: Record<string, string> = {
   draw_scale: 'Lower this to show fewer distant objects and improve FPS.',
   crowd_density: 'Fewer pedestrians can improve FPS in busy areas.',
   traffic_density: 'Fewer vehicles can improve FPS in busy areas.',
+  menu_key: 'Open or close settings. Reset to restore F10.',
+  first_person_key: 'Choose Off to free F7 for another action.',
   panel_key: 'Cycle the performance overlay between Off, Simple and Full. Choose Off to disable the shortcut.',
   panel_scale: 'Resize the performance overlay and its text.',
+  panel_position: 'Choose where on the screen to show the performance overlay.',
+  overlay_opacity: 'Lower values show more of the game behind the performance overlay, settings and notices. Text stays solid.',
   left_stick_sensitivity: 'Adjusts left stick speed. Below 100% caps movement speed.',
   left_stick_curve: 'Quadratic gives finer precision on small stick movements.',
   right_stick_sensitivity: 'Adjusts right stick speed. Below 100% caps turn speed.',
@@ -687,8 +692,8 @@ export interface SegmentedOption {
 // Keep their distinct write values. Other off/on definitions also expose Auto.
 export const titleSwitchOff: Partial<Record<string, string>> = {
   hdr: 'default',
-  first_person: 'off',
   ray_reconstruction: 'off',
+  raw_reflections: 'off',
   full_reflections: 'off',
   neural_rendering: 'off',
   frame_warp: 'off',
@@ -706,6 +711,11 @@ const stickCurveOptions: SegmentedOption[] = [
 ]
 
 export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
+  first_person: [
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'Everywhere' },
+    { value: 'vehicles', label: 'In vehicles' },
+  ],
   left_stick_curve: stickCurveOptions,
   right_stick_curve: stickCurveOptions,
   display_mode: [
@@ -715,10 +725,16 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   frame_rate: [
     { value: 'default', label: 'Auto' },
     { value: '20', label: '20' },
+    { value: '25', label: '25' },
     { value: '30', label: '30' },
     { value: '40', label: '40' },
     { value: '60', label: '60' },
     { value: '120', label: '120' },
+  ],
+  perf_overlay: [
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
+    { value: 'simple', label: 'Simple' },
+    { value: 'full', label: 'Full' },
   ],
   perf_alerts: [
     { value: 'auto', label: 'Auto', matches: ['default', 'auto'] },
@@ -820,6 +836,10 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'off', label: 'Off' },
   ],
   anisotropic_filtering: [
+    { value: 'default', label: 'On', matches: ['default', 'on'] },
+    { value: 'off', label: 'Off' },
+  ],
+  shadow_smoothing: [
     { value: 'default', label: 'On', matches: ['default', 'on'] },
     { value: 'off', label: 'Off' },
   ],

@@ -259,6 +259,19 @@ pub struct SettingsProfile {
     pub settings: settings::Values,
 }
 
+impl SettingsProfile {
+    /// The old launch switch meant the full overlay, now `perf_overlay`.
+    pub(crate) fn store_overlay(&mut self) -> bool {
+        if !std::mem::take(&mut self.launch.perf_overlay) {
+            return false;
+        }
+        self.settings
+            .entry("perf_overlay".into())
+            .or_insert_with(|| "full".into());
+        true
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Config {
@@ -331,6 +344,26 @@ impl Config {
         true
     }
 
+    // The runtime lets LARP_PERF_OVERLAY win over settings.ini, so the launcher
+    // no longer sets it and moves an old choice into the file.
+    pub(crate) fn migrate_overlay(&mut self) -> bool {
+        let mut dirty = false;
+        for profile in self.profiles.values_mut() {
+            dirty |= profile.store_overlay();
+        }
+        if self.launch.perf_overlay {
+            match data_dir(&self.paths.data_dir).and_then(|dir| settings::migrate_overlay(&dir)) {
+                Ok(()) => {
+                    self.launch.perf_overlay = false;
+                    dirty = true;
+                }
+                // Keep the old choice for a retry while the data folder is unavailable.
+                Err(error) => eprintln!("Could not migrate the performance overlay: {error:#}"),
+            }
+        }
+        dirty
+    }
+
     pub(crate) fn migrate_profiles(&mut self) -> bool {
         if self.active_profile != "Default" {
             return false;
@@ -339,7 +372,8 @@ impl Config {
         let data = &self.paths.data_dir;
         let customized = self.launch.portable() != LaunchOptions::default()
             || (!data.as_os_str().is_empty()
-                && settings::load(data).map_or(true, |values| !values.is_empty()));
+                && settings::load(data)
+                    .map_or(true, |values| values.keys().any(|key| settings::in_profiles(key))));
         if customized {
             self.active_profile = (1..)
                 .map(|index| format!("Profile {index}"))
@@ -519,8 +553,13 @@ impl Config {
                 }
                 dirty |= config.normalize_memory_budgets();
                 dirty |= config.migrate_rain_fix();
+                dirty |= config.migrate_overlay();
                 dirty |= Self::repair_launch_options(&mut config.launch, "active");
                 for (name, profile) in &mut config.profiles {
+                    // The controller's options are this PC's own.
+                    let before = profile.settings.len();
+                    profile.settings.retain(|key, _| settings::in_profiles(key));
+                    dirty |= profile.settings.len() != before;
                     dirty |= Self::repair_launch_options(&mut profile.launch, name);
                 }
                 let migrated = config.migrate_profiles();
