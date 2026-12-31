@@ -224,3 +224,20 @@ class PackageTests(unittest.TestCase):
         result = self.package(success=False)
         self.assertIn("nonempty regular file", result.stderr)
         self.assertEqual(self.output.read_bytes(), b"previous")
+
+
+class ForkVersion(unittest.TestCase):
+    def test_a_release_of_this_fork_counts_as_a_version(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("package", Path(__file__).parents[1] / "package.py")
+        package = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(package)
+        commit = "a" * 40
+        build = commit[:12] + "-20260101000000"
+        for version, known in (("1.2.3", True), ("0.9.0-amd.3", True), ("1.1.5-amd.0", True),
+                               ("0.9.0-amd.03", False), ("0.9.0-amd.", False), ("0.9.0-rc.1", False),
+                               ("0.9", False)):
+            with self.assertRaises(ValueError) as caught:
+                # No launcher at all: a version that is one fails on the next check instead.
+                package.native_digest(b"", "0" * 64, commit, version, build)
+            self.assertEqual("version" not in str(caught.exception), known, version)
