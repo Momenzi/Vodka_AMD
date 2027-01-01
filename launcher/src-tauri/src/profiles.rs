@@ -123,6 +123,9 @@ fn launch_hint(key: &str, default: &Value) -> String {
         "keptMipsMb" => {
             format!("1–{}, null", config::MAX_BUDGET_MB)
         }
+        "poolFloorTrimMb" => {
+            format!("1–{}, null", config::MAX_POOL_FLOOR_TRIM_MB)
+        }
         "dstorageCacheGb" => format!("0–{}, null", config::MAX_CACHE_GB),
         "mipBias" => format!("{:e} … {:e}, null", f32::MIN, f32::MAX),
         _ if default.is_boolean() => "true, false".into(),
@@ -273,7 +276,10 @@ fn validate_selection(config: &Config) -> Result<()> {
             && LIGHTBAR_MODES.contains(&launch.ds_lightbar.as_str())
             && launch
                 .kept_mips_mb
-                .is_none_or(|amount| (1..=config::MAX_BUDGET_MB).contains(&amount)),
+                .is_none_or(|amount| (1..=config::MAX_BUDGET_MB).contains(&amount))
+            && launch
+                .pool_floor_trim_mb
+                .is_none_or(|amount| (1..=config::MAX_POOL_FLOOR_TRIM_MB).contains(&amount)),
         "invalid-profile"
     );
     Ok(())

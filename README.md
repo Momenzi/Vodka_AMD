@@ -2,13 +2,13 @@
   <img src="docs/screenshots/vodka-amd-banner.jpg" alt="VODKA_AMD - GPU Compatibility Runtime & Shader Layer" width="100%" />
 </p>
 
-# Vodka_AMD — Experimental AMD RDNA 2 Fork of VODKA (`v1.1.5-amd.1` · Early Experimental Build)
+# Vodka_AMD — Experimental AMD RDNA 2 Fork of VODKA (`v1.1.5-amd.2` · Early Experimental Build)
 
-> **⚠️ Early Experimental Build — AnyX Fast O(K) Packing, 8 GB Heap Tuning & Smoother 1% Lows**
+> **⚠️ Early Experimental Build — Vodka Continued 1.1.5 Base, 8 GB Pool Floor Trim in Launcher, AnyX Incremental Delta Merge & 40–42 FPS @ 5.4 GB VRAM**
 >
-> **`v1.1.5-amd.1`** moves the runtime to the **Vodka Continued 1.1.5** base (the version number now follows that base), removes the grain the title's output dither left on flat surfaces, and adds the opt-in `LARP_POOL_FLOOR_TRIM_MB` switch that keeps 8 GB cards under their memory target. See "What's New in `v1.1.5-amd.1`" below.
+> **`v1.1.5-amd.2`** exposes the opt-in **Pool floor trim (8 GB)** (`LARP_POOL_FLOOR_TRIM_MB`) directly in the Launcher under **Settings → Advanced → Memory** (all 13 locales, Auto by default), updates **AnyX** to `v1.1.5`'s 185-file shader pack with fast **incremental delta merge** for `blobs.anyxpso`, compiles `vodka.exe` with the verified **FidelityFX SDK v2.4.0 FSR 3.1 Frame Generation patches**, and adds `scripts/amd-fps-probe.ps1` for A/B FPS/VRAM/GPU-pass profiling. See "What's New in `v1.1.5-amd.2`" below.
 >
-> **`v0.9.0-amd.3`** upgraded the integrated **AnyX** AOT pipeline with fast direct O(K) active PSO packing (`--pack-blobs drawn` + automatic `anyx-used-blobs.txt` tracking), links the new standalone **[Momenzi/AnyX](https://github.com/Momenzi/AnyX)** repository, tightens 8 GB VRAM heap granularity (`16 MiB` D3D12MA texture blocks + `512 KiB` single RT tile heaps by default on 8 GB cards), and enables an adaptive `32 µs` thin-worker spin to trim `thin_wait_ms` wake spikes on 6C/12T CPUs.
+> **`v1.1.5-amd.1`** moved the runtime to the **Vodka Continued 1.1.5** base (the version number now follows that base), removed the grain the title's output dither left on flat surfaces, and introduced `LARP_POOL_FLOOR_TRIM_MB` to keep 8 GB cards under their memory target.
 >
 > **Important:**
 > - **Early build notice:** Expect rough edges while AnyX is still under active development. All AnyX features are **opt-in** and fall back silently to classic VODKA compilation on any miss or AMD driver update.
@@ -29,17 +29,22 @@
 | **OS** | Windows 11 Pro x64 |
 | **Preset / Settings** | `--console series-s`, `1920×1080`, FSR `3.1.6` Quality (`1280×720 → 1920×1080`), Native (`frame_generation = off`) or optional FSR FG `2x`, `rt_local_shadows = low`, `rt_lod_light_shadows = off`, `bvh_quality = low` |
 
-## Current Results (`v0.9.0-amd.2` · Early Build + AnyX, RX 6600 XT 8 GB @ 1080p FSR Quality, Native / Frame Gen OFF)
+## Current Results (`v1.1.5-amd.2` · Early Build + AnyX, RX 6600 XT 8 GB @ 1080p FSR, Native / Frame Gen OFF)
 
-- **AnyX Offline AOT Cache & Packed AMD PSO Store (Experimental):** Packs ~908k individual AMD D3D12 PSO tokens into a single contiguous `blobs.anyxpso` store with an in-RAM sorted index (`~2,800×` faster disk read than NTFS per-file opens — verified **4,996/4,996 hits + 50,412 skipped, 0 misses, 71.8 seconds saved in 2.4 s**), plus driver-independent Layer A DXIL packs (`9,835` drawn shaders) that survive AMD Adrenalin driver updates.
-- **8 GB VRAM Optimization Overhaul (`5.4 / 6.0 GB` VRAM):** Drops dense open-world & interior VRAM well below the `6.3–6.4 GB` Windows DXGI cliff (**`5.4 GB`** used, **`Ray tracing: 0.4 GB`**, **`Geometry: 0.7 GB`**, **`Streamed: 1.1 GB`**, **`RAM: 8.8 GB`**, **`Copied per frame: 0.1 MB`**) via `3/10` (`2,150 MiB` cap) `< 10 GiB` auto streaming, proactive RT slab compaction (`rt.rs`), WDDM residency idle-low & fast post-spill recovery, and optional **8 GB selective mip-cap** (`ANYX_MIP_CAP_8GB=1`).
+- **Measured Live Performance (`v1.1.5-amd.2`, RX 6600 XT 8 GB, Frame Generation OFF, `1120×624 → 1920×1080` FSR):**
+  - **Poolside Mansion (Daytime):** **`40 FPS` native** (`25.1 ms`, **`1% low: 24 FPS`**, `0.1% low: 20 FPS`, **`5.4 / 6.0 GB VRAM`**, `RT 0.4 GB`, `Geometry 0.7 GB`, **`RAM 7.0 GB`**, `0.1 MB/frame` copied, `9,139 pipelines ready`)
+  - **Sunny Park & Coquette (Daytime):** **`42 FPS` native** (`24.0 ms`, **`1% low: 21 FPS`**, `0.1% low: 20 FPS`, **`5.4 / 6.0 GB VRAM`**, `RT 0.5 GB`, `Geometry 0.7 GB`, **`RAM 6.8 GB`**, `0.1 MB/frame` copied, `9,139 pipelines ready`)
+- **8 GB VRAM Headroom (`5.4 / 6.0 GB`):** Keeps dense scenes well under the `6.3 GB` Windows DXGI budget with opt-in **Pool floor trim (8 GB)** in the Launcher (`Settings → Advanced → Memory`), `16 MiB` D3D12MA texture blocks, `512 KiB` RT small-tile heaps, proactive RT compaction, and low residency priority for cold textures.
+- **AnyX Offline AOT Cache & Incremental Delta Merge (Experimental):** Single-file `blobs.anyxpso` with in-RAM sorted index (`~2,800×` faster disk read than NTFS per-file opens — verified **8,902 PSO hits, 129.2 s saved** on live `v1.1.5` gameplay), plus incremental delta merges so subsequent `--pack-blobs drawn` updates read only newly discovered keys.
 - **Stability:** **`0` dropped host pipelines**, zero `0x887A0006` GPU hangs, automatic 16-rejection Layer B circuit-breaker fallback.
-- **Measured Native Performance (Frame Generation OFF, 1080p FSR 3.1.6 Quality):**
-  - **Daytime open-world (`v0.9.0-amd.2` + AnyX):** **`36 FPS` native** (`27.7 ms`, `1% low: 18 FPS`, **`5.4 / 6.0 GB VRAM`**, `RT 0.4 GB`, `Geometry 0.7 GB`, `RAM 8.8 GB`, `5,834 pipelines ready`)
-  - **Night neon streets & depot:** **`35–41 FPS` native** (`24.3–28.8 ms`, `1% low: 19–20 FPS`)
-  - **Optional FSR 3.1.6 Frame Generation `2x`:** scales native `32–41 FPS` smoothly
 
-### Present Performance — `v0.9.0-amd.2` Early Build + AnyX (RX 6600 XT 8 GB, 1080p FSR 3.1.6 Quality, Native / Frame Gen OFF)
+### Present Performance — `v1.1.5-amd.2` (RX 6600 XT 8 GB, 1080p FSR, Native / Frame Gen OFF)
+
+| Poolside Mansion (`40 FPS` · `25.1 ms` · `1% low: 24` · `5.4 / 6.0 GB VRAM` · `RAM 7.0 GB`) | Sunny Park & Coquette (`42 FPS` · `24.0 ms` · `1% low: 21` · `5.4 / 6.0 GB VRAM` · `RAM 6.8 GB`) |
+|---|---|
+| ![Poolside mansion 40 FPS native 5.4 GB VRAM](docs/screenshots/v115-amd2-pool-40fps-54gb.jpg) | ![Sunny park Coquette 42 FPS native 5.4 GB VRAM](docs/screenshots/v115-amd2-coquette-42fps-54gb.jpg) |
+
+### Previous `v0.9.0-amd.2` Screenshot (RX 6600 XT 8 GB, 1080p FSR 3.1.6 Quality, Native / Frame Gen OFF)
 
 | Daytime Open World (`36 FPS` native · `27.7 ms` · `5.4 / 6.0 GB VRAM` · `RT 0.4 GB` · `RAM 8.8 GB`) |
 |---|
@@ -98,6 +103,13 @@
 </p>
 
 *(Generated directly from a real 116-minute continuous gameplay log via [`scripts/telemetry-chart.ps1`](scripts/telemetry-chart.ps1): `1,203` 5-second windows, `29.6 / 30.2 FPS` avg/median, `51.4% ≥ 30 FPS`, `5.95 GB` avg VRAM, `4.73 ms` avg CPU prep, `0` crashes.)*
+
+## What's New in `v1.1.5-amd.2` (Early Experimental Build)
+
+1. **Launcher Control for `Pool floor trim (8 GB)` (`LARP_POOL_FLOOR_TRIM_MB`):** Added under **Settings → Advanced → Memory** across all 13 locales (`1–1024 MiB`, blank = Auto). Setting `512` or `640` on 8 GB Radeon cards keeps VRAM safely below the Windows target (`5.4 / 6.0 GB` observed at **40–42 FPS native**, `1% low: 21–24 FPS`, `RAM: 6.8–7.0 GB`) so ray-traced hit shading stays fast instead of collapsing to 12–22 ms/frame.
+2. **AnyX Updated for `v1.1.5` + Fast Incremental Layer B Delta Merge:** `anyx-aot` now validates the 185-file `v1.1.5` shader pack (`dbd3be96...`) and streams existing blobs directly from `blobs.anyxpso` while reading only newly added keys from `anyx-used-blobs.txt` (0 disk writes when already up to date). Synced to standalone **[Momenzi/AnyX](https://github.com/Momenzi/AnyX)**.
+3. **FidelityFX SDK v2.4.0 FSR 3.1 Frame Generation Patches Compiled In:** Release `vodka.exe` now includes the verified FidelityFX SDK v2.4.0 frame-interpolation shader patches.
+4. **AMD FPS & GPU/CPU Profiler Script (`scripts/amd-fps-probe.ps1`):** Read-only PowerShell log analyzer supporting `LARP_CARD_TIMES=all`, `LARP_LOG_HITCH_DETAIL=1`, VRAM pressure summaries, AnyX hit/miss reports, and `-Compare` A/B diffs.
 
 ## What's New in `v1.1.5-amd.1` (Early Experimental Build)
 

@@ -2412,4 +2412,6 @@ export default {
   "Boats": "Лодки",
   "Drone": "Дрон",
   "Settings menu size": "Размер меню настроек",
+  "Pool floor trim (8 GB)": "Снижение порога пула (8 ГБ)",
+  "Lowers the streamed pool budget by this many MiB (e.g. 512 or 640 on 8 GB GPUs) to keep VRAM under target. Leave blank for Auto.": "Уменьшает бюджет потокового пула на указанное число МиБ (например, 512 или 640 на GPU 8 ГБ), чтобы удерживать VRAM ниже цели. Оставьте пустым для Авто.",
 } satisfies Record<string, string>

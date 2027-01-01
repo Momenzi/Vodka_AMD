@@ -2170,4 +2170,6 @@ export default {
   "Boats": "Tekneler",
   "Drone": "Dron",
   "Settings menu size": "Ayarlar menüsü boyutu",
+  "Pool floor trim (8 GB)": "Havuz taban kırpması (8 GB)",
+  "Lowers the streamed pool budget by this many MiB (e.g. 512 or 640 on 8 GB GPUs) to keep VRAM under target. Leave blank for Auto.": "VRAM kullanımını hedefin altında tutmak için akış havuzu bütçesini bu MiB değeri kadar azaltır (ör. 8 GB GPU için 512 veya 640). Otomatik için boş bırakın.",
 } satisfies Record<string, string>

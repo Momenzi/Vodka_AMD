@@ -2326,4 +2326,6 @@ export default {
   "Boats": "ボート",
   "Drone": "ドローン",
   "Settings menu size": "設定メニューのサイズ",
+  "Pool floor trim (8 GB)": "プール下限トリム (8 GB)",
+  "Lowers the streamed pool budget by this many MiB (e.g. 512 or 640 on 8 GB GPUs) to keep VRAM under target. Leave blank for Auto.": "ストリーミングプールの予算を指定した MiB だけ引き下げ（8 GB GPU では 512 や 640 など）、VRAM を目標値以下に保ちます。空欄で自動。",
 } satisfies Record<string, string>

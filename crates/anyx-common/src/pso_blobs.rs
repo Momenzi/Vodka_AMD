@@ -812,6 +812,239 @@ impl PsoBlobPackReader {
     pub fn contains_hex(&self, hex_key: &str) -> bool {
         parse_hex_16(hex_key).is_some_and(|k| self.contains_key(&k))
     }
+
+    /// Streams every existing `(key, payload)` in payload-offset order into
+    /// `builder` using a single sequential pass (zero NTFS per-file opens).
+    pub fn copy_all_into(&self, builder: &mut PsoBlobPackBuilder) -> Result<usize> {
+        let mut ordered = self.entries.clone();
+        ordered.sort_unstable_by_key(|e| e.rel_offset);
+        let mut buf = Vec::with_capacity(4096);
+        let mut copied = 0usize;
+        for entry in ordered {
+            let abs_offset = self
+                .header
+                .payload_offset
+                .checked_add(entry.rel_offset)
+                .context("overflow computing existing blob offset")?;
+            buf.resize(entry.len as usize, 0);
+            read_exact_at(&self.file, abs_offset, &mut buf)
+                .with_context(|| format!("reading existing blob at offset {abs_offset}"))?;
+            if builder.push(entry.key, &buf)? {
+                copied += 1;
+            }
+        }
+        Ok(copied)
+    }
+}
+
+/// Incremental Layer B delta packer: if `out_path` already holds a valid
+/// `blobs.anyxpso` for the same hardware, AMD driver, policy, and mode,
+/// preserves all existing entries via a single sequential copy and reads ONLY
+/// genuinely new keys in `allowed_keys` from NTFS. If nothing new is missing,
+/// returns immediately without rewriting the file.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_vodka_blobs_incremental(
+    blobs_dir: &Path,
+    out_path: &Path,
+    vendor_id: u32,
+    device_id: u32,
+    driver_version: &str,
+    policy_key: &str,
+    mode: &str,
+    threads: usize,
+    limit: Option<usize>,
+    allowed_keys: &HashSet<[u8; 16]>,
+    on_bucket_done: Option<&(dyn Fn(usize, usize, usize) + Sync)>,
+) -> Result<(PsoBlobPackHeader, PackBlobsStats, usize)> {
+    if out_path.is_file() {
+        if let Ok(existing) = PsoBlobPackReader::open(out_path, false) {
+            let hdr = existing.header();
+            if existing.matches_hardware(vendor_id, device_id, driver_version)
+                && hdr.policy_key == policy_key
+                && hdr.mode == mode
+            {
+                let missing: HashSet<[u8; 16]> = allowed_keys
+                    .iter()
+                    .copied()
+                    .filter(|k| !existing.contains_key(k))
+                    .collect();
+                let reused = existing.len();
+                if missing.is_empty() {
+                    if let Some(cb) = on_bucket_done {
+                        cb(1, 1, reused);
+                    }
+                    let total_file_bytes = fs::metadata(out_path)?.len();
+                    let stats = PackBlobsStats {
+                        files_scanned: 0,
+                        packed_entries: reused,
+                        skipped_damaged: 0,
+                        skipped_duplicate: 0,
+                        payload_bytes: hdr.payload_bytes,
+                        total_file_bytes,
+                    };
+                    return Ok((hdr.clone(), stats, reused));
+                }
+
+                let tmp_path = out_path.with_extension(format!("anyxpso.{}.tmp", std::process::id()));
+                let mut builder = PsoBlobPackBuilder::create(
+                    &tmp_path,
+                    vendor_id,
+                    device_id,
+                    driver_version,
+                    policy_key,
+                    mode,
+                )?;
+                let copied = existing.copy_all_into(&mut builder)?;
+                drop(existing);
+
+                let builder = Mutex::new(builder);
+                let mut by_prefix: Vec<Vec<[u8; 16]>> = vec![Vec::new(); 256];
+                for &key in &missing {
+                    by_prefix[key[0] as usize].push(key);
+                }
+                let active_buckets: Vec<(u8, Vec<[u8; 16]>)> = by_prefix
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, mut keys)| {
+                        if keys.is_empty() {
+                            None
+                        } else {
+                            keys.sort_unstable();
+                            Some((i as u8, keys))
+                        }
+                    })
+                    .collect();
+
+                let next_bucket = AtomicUsize::new(0);
+                let buckets_done = AtomicUsize::new(0);
+                let total_buckets = active_buckets.len().max(1);
+                let scanned = AtomicUsize::new(0);
+                let packed = AtomicUsize::new(copied);
+                let damaged = AtomicUsize::new(0);
+                let duplicates = AtomicUsize::new(0);
+                let worker_count = threads.clamp(1, 8).min(total_buckets);
+                let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+
+                std::thread::scope(|scope| {
+                    for _ in 0..worker_count {
+                        scope.spawn(|| loop {
+                            if first_err.lock().unwrap().is_some() {
+                                break;
+                            }
+                            if let Some(max_n) = limit {
+                                if packed.load(Ordering::Relaxed) >= max_n {
+                                    break;
+                                }
+                            }
+                            let bi = next_bucket.fetch_add(1, Ordering::Relaxed);
+                            let Some((prefix, keys)) = active_buckets.get(bi) else {
+                                break;
+                            };
+                            let bucket_dir = blobs_dir.join(format!("{prefix:02x}"));
+                            let mut batch: Vec<([u8; 16], Vec<u8>)> =
+                                Vec::with_capacity(keys.len().min(256));
+                            let mut local_scanned = 0usize;
+                            let mut local_damaged = 0usize;
+
+                            for &key in keys {
+                                if let Some(max_n) = limit {
+                                    if packed.load(Ordering::Relaxed) + batch.len() >= max_n {
+                                        break;
+                                    }
+                                }
+                                let full_hex = format_hex_16(&key);
+                                let path = bucket_dir.join(&full_hex[2..]);
+                                match fs::read(&path) {
+                                    Ok(raw) => {
+                                        local_scanned += 1;
+                                        if let Some(payload) = extract_vicblob_payload(&raw) {
+                                            batch.push((key, payload.to_vec()));
+                                        } else {
+                                            local_damaged += 1;
+                                        }
+                                    }
+                                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                                    Err(_) => {
+                                        local_scanned += 1;
+                                        local_damaged += 1;
+                                    }
+                                }
+                                if batch.len() >= 256 {
+                                    flush_batch(
+                                        &builder,
+                                        &mut batch,
+                                        limit,
+                                        &packed,
+                                        &duplicates,
+                                        &first_err,
+                                    );
+                                    if first_err.lock().unwrap().is_some() {
+                                        break;
+                                    }
+                                }
+                            }
+                            if !batch.is_empty() && first_err.lock().unwrap().is_none() {
+                                flush_batch(
+                                    &builder,
+                                    &mut batch,
+                                    limit,
+                                    &packed,
+                                    &duplicates,
+                                    &first_err,
+                                );
+                            }
+                            scanned.fetch_add(local_scanned, Ordering::Relaxed);
+                            damaged.fetch_add(local_damaged, Ordering::Relaxed);
+                            let done = buckets_done.fetch_add(1, Ordering::Relaxed) + 1;
+                            if let Some(cb) = on_bucket_done {
+                                cb(done, total_buckets, packed.load(Ordering::Relaxed));
+                            }
+                        });
+                    }
+                });
+
+                if let Some(err) = first_err.into_inner().unwrap() {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+
+                let builder = builder.into_inner().unwrap();
+                let header = builder.finish()?;
+                if let Err(e) = fs::rename(&tmp_path, out_path).or_else(|_| {
+                    let _ = fs::remove_file(out_path);
+                    fs::rename(&tmp_path, out_path)
+                }) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(e.into());
+                }
+                let total_file_bytes = fs::metadata(out_path)?.len();
+                let stats = PackBlobsStats {
+                    files_scanned: scanned.load(Ordering::Relaxed),
+                    packed_entries: header.entry_count as usize,
+                    skipped_damaged: damaged.load(Ordering::Relaxed),
+                    skipped_duplicate: duplicates.load(Ordering::Relaxed),
+                    payload_bytes: header.payload_bytes,
+                    total_file_bytes,
+                };
+                return Ok((header, stats, copied));
+            }
+        }
+    }
+
+    let (hdr, stats) = pack_vodka_blobs_dir_with_progress(
+        blobs_dir,
+        out_path,
+        vendor_id,
+        device_id,
+        driver_version,
+        policy_key,
+        mode,
+        threads,
+        limit,
+        Some(allowed_keys),
+        on_bucket_done,
+    )?;
+    Ok((hdr, stats, 0))
 }
 
 #[cfg(windows)]
@@ -1056,6 +1289,100 @@ mod tests {
         assert_eq!(reader.get_hex("11aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(), p1);
         assert_eq!(reader.get_hex("22cccccccccccccccccccccccccccccc").unwrap(), p3);
         assert!(reader.get_hex("11bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_delta_merge_preserves_existing_and_appends_only_new_keys() {
+        let dir = temp_pack_path("delta-merge").parent().unwrap().to_path_buf();
+        let src_blobs = dir.join("blobs");
+        let b1 = src_blobs.join("aa");
+        let b2 = src_blobs.join("bb");
+        fs::create_dir_all(&b1).unwrap();
+        fs::create_dir_all(&b2).unwrap();
+
+        let make_blob = |fill: u8| {
+            let payload = vec![fill; 954];
+            let mut file = Vec::with_capacity(VICBLOB_HEADER_LEN + payload.len());
+            file.extend_from_slice(VICBLOB_TAG);
+            file.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            file.extend_from_slice(&blake3::hash(&payload).as_bytes()[..16]);
+            file.extend_from_slice(&payload);
+            (file, payload)
+        };
+        let (f1, p1) = make_blob(0x10);
+        let (f2, p2) = make_blob(0x20);
+        fs::write(b1.join("111111111111111111111111111111"), &f1).unwrap();
+        fs::write(b2.join("222222222222222222222222222222"), &f2).unwrap();
+
+        let k1 = parse_hex_16("aa111111111111111111111111111111").unwrap();
+        let k2 = parse_hex_16("bb222222222222222222222222222222").unwrap();
+        let out_path = dir.join(PSO_BLOBS_FILENAME);
+
+        // Initial pack with only k1.
+        let initial: HashSet<[u8; 16]> = [k1].into_iter().collect();
+        let (h1, s1, reused1) = pack_vodka_blobs_incremental(
+            &src_blobs,
+            &out_path,
+            AMD_VENDOR_ID,
+            RX_6600_XT_DEVICE_ID,
+            DEFAULT_AMD_DRIVER_VERSION,
+            "policy-delta",
+            "drawn",
+            2,
+            None,
+            &initial,
+            None,
+        )
+        .unwrap();
+        assert_eq!(h1.entry_count, 1);
+        assert_eq!(s1.files_scanned, 1);
+        assert_eq!(reused1, 0);
+
+        // Second pass with same key: zero NTFS reads, instant reuse.
+        let (h_same, s_same, reused_same) = pack_vodka_blobs_incremental(
+            &src_blobs,
+            &out_path,
+            AMD_VENDOR_ID,
+            RX_6600_XT_DEVICE_ID,
+            DEFAULT_AMD_DRIVER_VERSION,
+            "policy-delta",
+            "drawn",
+            2,
+            None,
+            &initial,
+            None,
+        )
+        .unwrap();
+        assert_eq!(h_same.entry_count, 1);
+        assert_eq!(s_same.files_scanned, 0);
+        assert_eq!(reused_same, 1);
+
+        // Delete k1 from NTFS to prove delta merge streams k1 from existing pack
+        // and only opens k2 from NTFS!
+        fs::remove_file(b1.join("111111111111111111111111111111")).unwrap();
+        let expanded: HashSet<[u8; 16]> = [k1, k2].into_iter().collect();
+        let (h2, s2, reused2) = pack_vodka_blobs_incremental(
+            &src_blobs,
+            &out_path,
+            AMD_VENDOR_ID,
+            RX_6600_XT_DEVICE_ID,
+            DEFAULT_AMD_DRIVER_VERSION,
+            "policy-delta",
+            "drawn",
+            2,
+            None,
+            &expanded,
+            None,
+        )
+        .unwrap();
+        assert_eq!(h2.entry_count, 2);
+        assert_eq!(s2.files_scanned, 1);
+        assert_eq!(reused2, 1);
+
+        let reader = PsoBlobPackReader::open(&out_path, true).unwrap();
+        assert_eq!(reader.get_hex("aa111111111111111111111111111111").unwrap(), p1);
+        assert_eq!(reader.get_hex("bb222222222222222222222222222222").unwrap(), p2);
         let _ = fs::remove_dir_all(&dir);
     }
 }

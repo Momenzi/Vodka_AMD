@@ -85,6 +85,9 @@ pub struct LaunchOptions {
     pub stream_budget: Option<u64>,
     pub card_budget: Option<u64>,
     pub kept_mips_mb: Option<u64>,
+    /// Optional `LARP_POOL_FLOOR_TRIM_MB`: lowers the streamed pool budget by N MiB (1..=1024)
+    /// so 8 GB cards stay under target VRAM and avoid RT hit-shading slowdowns.
+    pub pool_floor_trim_mb: Option<u64>,
     pub ultimate_edition: bool,
     pub vice_city_pack: bool,
     pub dlss_preset: String,
@@ -172,6 +175,7 @@ impl Default for LaunchOptions {
             stream_budget: None,
             card_budget: None,
             kept_mips_mb: None,
+            pool_floor_trim_mb: None,
             ultimate_edition: false,
             vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
@@ -239,6 +243,7 @@ pub(crate) const DLSS_INT8_MODES: &[&str] = &[
 pub(crate) const PREPARE_MODES: &[&str] = &["full", "balanced", "fast"];
 pub(crate) const MIN_MEMORY_BUDGET_MB: u64 = 512;
 pub(crate) const MAX_BUDGET_MB: u64 = u64::MAX >> 20;
+pub(crate) const MAX_POOL_FLOOR_TRIM_MB: u64 = 1024;
 pub(crate) const MAX_CACHE_GB: u64 = u64::MAX >> 30;
 
 pub const SUPPORTED_LANGUAGES: &[&str] = &[
@@ -530,6 +535,17 @@ impl Config {
             launch.kept_mips_mb = None;
             dirty = true;
         }
+        if launch
+            .pool_floor_trim_mb
+            .is_some_and(|amount| !(1..=MAX_POOL_FLOOR_TRIM_MB).contains(&amount))
+        {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): pool_floor_trim_mb {:?} -> None",
+                launch.pool_floor_trim_mb
+            );
+            launch.pool_floor_trim_mb = None;
+            dirty = true;
+        }
         dirty
     }
 
@@ -660,6 +676,12 @@ impl Config {
                 "{label} must be at least {MIN_MEMORY_BUDGET_MB} MB (in megabytes, e.g. 6144 for 6 GB)"
             );
         }
+        ensure!(
+            options
+                .pool_floor_trim_mb
+                .is_none_or(|amount| (1..=MAX_POOL_FLOOR_TRIM_MB).contains(&amount)),
+            "Pool floor trim must be between 1 and {MAX_POOL_FLOOR_TRIM_MB} MiB"
+        );
         ensure!(
             dstorage_supported(options.dstorage_cache_gb),
             "DirectStorage cache cap is too large"

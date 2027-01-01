@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.1.5-amd.2 - Launcher Pool Floor Trim (8 GB), AnyX v1.1.5 Incremental Delta Merge & FSR 3.1 FG SDK Fixes
+
+**Upgrade from v1.1.5-amd.1.** Keeps the exact same `v1.1.5-amd.1` replacement shader pack (`dbd3be9689e84d6d625f31a98903659233c18b1975d076ce70726ae90ceb1c9a`, 185 active files) and `larp-shader` translation digest, so your existing `v1.1.5-amd.1` shader and pipeline cache stays 100% warm.
+
+### What is new
+- **Launcher UI for `Pool floor trim (8 GB)` (`LARP_POOL_FLOOR_TRIM_MB`):** Added a clean opt-in integer control (`1–1024 MiB`, default blank / Auto) under **Settings → Advanced → Memory** across all 13 launcher locales, giving 8 GB Radeon users one-click access to the pool-floor trim (e.g. `512` or `640`) that keeps VRAM under the Windows target (`5.4 / 6.0 GB` observed on RX 6600 XT at 40–42 FPS, `1% low: 21–24 FPS`, `RAM: 6.8–7.0 GB`) without touching 12–24 GB cards or default Auto behavior.
+- **AnyX AOT updated for `v1.1.5-amd.1+` + incremental Layer B delta merge (`blobs.anyxpso`):**
+  - Updated `anyx-common` and `anyx-aot` to validate the 185-file `v1.1.5` `SHADER_PACK_SHA256` (`dbd3be96...`) while preserving `v0.9.0` compatibility.
+  - Added `pack_vodka_blobs_incremental`: when rebuilding `--pack-blobs drawn` against an existing `blobs.anyxpso` for the same GPU/driver/policy, `anyx-aot` now streams already-packed blobs sequentially from the single pack file (0 NTFS opens for existing keys) and reads only newly discovered keys from `anyx-used-blobs.txt` (or exits in < 1 s with zero writes when already up to date).
+- **FidelityFX SDK v2.4.0 FSR 3.1 Frame Generation patches included:** Built with the verified FidelityFX SDK v2.4.0 shader sources (`scripts/fetch-ffx.ps1`), enabling the patched FSR 3.1.6 frame-interpolation passes in `vodka.exe`.
+- **Read-only AMD FPS & GPU/CPU log profiler (`scripts/amd-fps-probe.ps1`):** Added a PowerShell analyzer for `launcher.log` that summarizes gameplay FPS, VRAM headroom & `over_target_samples`, hitch causes, `LARP_LOG_HITCH_DETAIL=1` sub-phases, `LARP_CARD_TIMES=all` top GPU passes, AnyX AOT stats, and A/B diffs (`-Compare`).
+
 ## 1.1.5-amd.1 - Vodka Continued 1.1.5 base, cleaner picture and steadier memory on 8 GB Radeon cards
 
 **Upgrade from v0.9.0-amd.3.** From this release the version follows the Vodka Continued base (1.1.5) plus this fork's own counter. The replacement shader pack changes by three shaders, so the launcher installs the new pack on first start. An upgrade over a v0.9.0-amd.3 shader cache was not tested; the runs below used a cache built on this base.

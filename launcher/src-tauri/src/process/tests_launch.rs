@@ -933,6 +933,7 @@ fn every_key_prepare_command_sets_is_managed() {
     launch.ds_lightbar = "off".into();
     launch.mip_bias = Some(-0.5);
     launch.kept_mips_mb = Some(1024);
+    launch.pool_floor_trim_mb = Some(640);
     launch.dstorage_cache_gb = Some(4);
     launch.gpu_crash_diagnostics = true;
     let child = prepare_command(&config, &root, Kind::Play).unwrap();
@@ -948,6 +949,7 @@ fn every_key_prepare_command_sets_is_managed() {
         "LARP_NO_LETTERBOX",
         "LARP_MIP_BIAS",
         "LARP_KEPT_MIPS_MB",
+        "LARP_POOL_FLOOR_TRIM_MB",
         "LARP_DSTORAGE_CACHE_GB",
         "LARP_D3D12_DRED",
         "LARP_DUALSENSE",

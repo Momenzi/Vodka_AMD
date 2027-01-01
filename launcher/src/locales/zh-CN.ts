@@ -2359,4 +2359,6 @@ export default {
   "Boats": "船只",
   "Drone": "无人机",
   "Settings menu size": "设置菜单大小",
+  "Pool floor trim (8 GB)": "流式池下限缩减 (8 GB)",
+  "Lowers the streamed pool budget by this many MiB (e.g. 512 or 640 on 8 GB GPUs) to keep VRAM under target. Leave blank for Auto.": "将流式池预算降低指定的 MiB（例如 8 GB 显卡可设为 512 或 640），以将显存控制在目标以内。留空为自动。",
 } satisfies Record<string, string>

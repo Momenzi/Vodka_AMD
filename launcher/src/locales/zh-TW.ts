@@ -2399,4 +2399,6 @@ export default {
   "Boats": "船隻",
   "Drone": "無人機",
   "Settings menu size": "設定選單大小",
+  "Pool floor trim (8 GB)": "串流池下限縮減 (8 GB)",
+  "Lowers the streamed pool budget by this many MiB (e.g. 512 or 640 on 8 GB GPUs) to keep VRAM under target. Leave blank for Auto.": "將串流池預算降低指定的 MiB（例如 8 GB 顯示卡可設為 512 或 640），以將視訊記憶體控制在目標以內。留空為自動。",
 } satisfies Record<string, string>

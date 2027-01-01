@@ -312,8 +312,11 @@ mod tests {
         assert!(!is_newer("0.9.0-amd.1", "0.9.0-amd.1"));
         // The fork's version follows its Vodka Continued base from 1.1.5 on.
         assert!(stable("v1.1.5-amd.1").is_some());
+        assert!(stable("v1.1.5-amd.2").is_some());
         assert!(is_newer("0.9.0-amd.3", "1.1.5-amd.1"));
+        assert!(is_newer("1.1.5-amd.1", "1.1.5-amd.2"));
         assert!(!is_newer("1.1.5-amd.1", "0.9.0-amd.3"));
+        assert!(rollback_version("v1.1.5-amd.1").is_ok());
         assert!(rollback_version("v0.9.0-amd.3").is_ok());
         assert!(rollback_version("v0.8.1-amd.5").is_ok());
         assert!(rollback_version("v0.9.0-amd.1").is_ok());

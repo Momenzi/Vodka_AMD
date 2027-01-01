@@ -2374,4 +2374,6 @@ export default {
   "Boats": "보트",
   "Drone": "드론",
   "Settings menu size": "설정 메뉴 크기",
+  "Pool floor trim (8 GB)": "풀 하한 절감 (8 GB)",
+  "Lowers the streamed pool budget by this many MiB (e.g. 512 or 640 on 8 GB GPUs) to keep VRAM under target. Leave blank for Auto.": "스트리밍 풀 예산을 지정한 MiB만큼 낮춰(8 GB GPU에서는 512 또는 640 등) VRAM을 목표치 아래로 유지합니다. 비워 두면 자동입니다.",
 } satisfies Record<string, string>

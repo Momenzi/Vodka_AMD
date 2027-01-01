@@ -355,6 +355,10 @@ export const settingCopy: Record<string, SettingCopy> = {
     label: 'Texture streaming budget',
     description: 'Caps texture streaming memory in MB (minimum 512, e.g. 4096 for 4 GB). Leave blank for best quality.',
   },
+  poolFloorTrimMb: {
+    label: 'Pool floor trim (8 GB)',
+    description: 'Lowers the streamed pool budget by this many MiB (e.g. 512 or 640 on 8 GB GPUs) to keep VRAM under target. Leave blank for Auto.',
+  },
   keptMipsMb: { label: 'Texture cache', description: 'Extra VRAM reserved for textures.' },
   mipBias: {
     label: 'Texture LOD bias',

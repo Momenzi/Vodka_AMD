@@ -11,8 +11,13 @@ use serde::{Deserialize, Serialize};
 
 include!("../../larp-gpu/src/retired_shaders.rs");
 
-/// Pinned `Vodka_AMD v0.9.0-amd.1` release shader-replace pack fingerprint
-/// (matches `launcher/src-tauri/src/pcsetup.rs::SHADER_PACK_SHA256`).
+/// Pinned `Vodka_AMD v1.1.5-amd.1` release shader-replace pack fingerprint
+/// (matches `launcher/src-tauri/src/pcsetup.rs::SHADER_PACK_SHA256`, 185 files).
+pub const V115_SHADER_PACK_SHA256: &str =
+    "dbd3be9689e84d6d625f31a98903659233c18b1975d076ce70726ae90ceb1c9a";
+/// Active release shader-replace pack fingerprint.
+pub const RELEASE_SHADER_PACK_SHA256: &str = V115_SHADER_PACK_SHA256;
+/// Legacy `v0.9.0-amd.1` shader-replace pack fingerprint (kept for reference).
 pub const V090_SHADER_PACK_SHA256: &str =
     "03e8773e743584e3a0e762ad6f9ba4a841188eb80fc4dfc84c0a62004b7a8744";
 
@@ -156,8 +161,13 @@ impl ShaderReplacePack {
         })
     }
 
+    pub fn matches_release_pack(&self) -> bool {
+        self.pack_sha256.eq_ignore_ascii_case(RELEASE_SHADER_PACK_SHA256)
+    }
+
     pub fn matches_v090_pack(&self) -> bool {
-        self.pack_sha256.eq_ignore_ascii_case(V090_SHADER_PACK_SHA256)
+        self.matches_release_pack()
+            || self.pack_sha256.eq_ignore_ascii_case(V090_SHADER_PACK_SHA256)
     }
 
     /// Returns the per-shader replacement digest for `(shader_hash, stage)` if
@@ -177,8 +187,8 @@ impl ShaderReplacePack {
         ShaderReplaceSummary {
             root: self.root.display().to_string(),
             pack_sha256: self.pack_sha256.clone(),
-            expected_v090_sha256: V090_SHADER_PACK_SHA256.to_owned(),
-            matches_v090_pack: self.matches_v090_pack(),
+            expected_v090_sha256: RELEASE_SHADER_PACK_SHA256.to_owned(),
+            matches_v090_pack: self.matches_release_pack(),
             total_files: self.files.len(),
             active_files: self.active_files,
             retired_files: self.retired_files,

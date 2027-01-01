@@ -2170,4 +2170,6 @@ export default {
   "Boats": "Barche",
   "Drone": "Drone",
   "Settings menu size": "Dimensione del menu impostazioni",
+  "Pool floor trim (8 GB)": "Riduzione base del pool (8 GB)",
+  "Lowers the streamed pool budget by this many MiB (e.g. 512 or 640 on 8 GB GPUs) to keep VRAM under target. Leave blank for Auto.": "Riduce il budget del pool di streaming di questo valore in MiB (es. 512 o 640 su GPU da 8 GB) per mantenere la VRAM sotto la soglia. Lascia vuoto per Auto.",
 } satisfies Record<string, string>

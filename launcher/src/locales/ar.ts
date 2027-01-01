@@ -2170,4 +2170,6 @@ export default {
   "Boats": "القوارب",
   "Drone": "الطائرة المسيّرة",
   "Settings menu size": "حجم قائمة الإعدادات",
+  "Pool floor trim (8 GB)": "تقليص حد مجمع البث (8 GB)",
+  "Lowers the streamed pool budget by this many MiB (e.g. 512 or 640 on 8 GB GPUs) to keep VRAM under target. Leave blank for Auto.": "يقلل ميزانية مجمع البث بهذا القدر بوحدة MiB (مثلاً 512 أو 640 على بطاقات 8 GB) لإبقاء VRAM تحت الحد المستهدف. اتركه فارغاً للوضع التلقائي.",
 } satisfies Record<string, string>

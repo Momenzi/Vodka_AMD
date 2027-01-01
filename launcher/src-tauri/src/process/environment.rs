@@ -105,6 +105,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DS_LIGHTBAR",
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
+    "LARP_POOL_FLOOR_TRIM_MB",
     "LARP_DSTORAGE_CACHE_GB",
     "ANYX_AOT_DIR",
     "ANYX_MIP_CAP_8GB",
@@ -538,6 +539,9 @@ fn build_for_adapter(
         child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
     }
     if kind == Kind::Play {
+        if let Some(mb) = launch.pool_floor_trim_mb {
+            child.env("LARP_POOL_FLOOR_TRIM_MB", mb.to_string());
+        }
         if launch.anyx_aot {
             let aot_dir = crate::anyx::aot_dir(&paths.cache_dir);
             if aot_dir.is_dir() {

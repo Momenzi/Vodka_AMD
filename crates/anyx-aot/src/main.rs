@@ -21,8 +21,9 @@ use anyx_common::policy::{
 };
 use anyx_common::pso_blobs::{
     PSO_BLOBS_FILENAME, PsoBlobPackReader, pack_vodka_blobs_dir_with_progress,
+    pack_vodka_blobs_incremental,
 };
-use anyx_common::replace::{ShaderReplacePack, V090_SHADER_PACK_SHA256};
+use anyx_common::replace::{RELEASE_SHADER_PACK_SHA256, ShaderReplacePack};
 use anyx_common::store::{
     AotStore, DxilArtifactMeta, DxilSourceKind, FailedShaderEntry, LayerAManifest,
     LayerAManifestEntry, LayerBEntry, LayerBManifest, MANIFEST_SCHEMA_VERSION,
@@ -35,7 +36,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use larp_shader::emit;
 use serde::Serialize;
 
-const UPSTREAM_VERSION: &str = "Vodka_AMD v0.9.0-amd.1 (ac5c016)";
+const UPSTREAM_VERSION: &str = "Vodka_AMD v1.1.5-amd.2";
 const MAX_SAFE_THREADS: usize = 8;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -434,9 +435,9 @@ fn cmd_scan(cache_dir: &Path, replace_dir: &Path, json: bool) -> Result<()> {
         "  Pack SHA-256    : {} ({})",
         report.shader_replace.pack_sha256,
         if report.shader_replace.matches_v090_pack {
-            "MATCHES v0.9.0-amd.1"
+            "MATCHES v1.1.5-amd.1"
         } else {
-            "DIFFERS from v0.9.0-amd.1 pinned digest"
+            "DIFFERS from v1.1.5-amd.1 pinned digest"
         }
     );
     println!();
@@ -787,22 +788,41 @@ fn cmd_build(
         let progress_cb = |done: usize, total: usize, packed: usize| {
             println!("ANYX_PROGRESS layer_b {done}/{total} packed={packed}");
         };
-        let (hdr, stats) = pack_vodka_blobs_dir_with_progress(
-            &blobs_src_dir,
-            &blobs_out_path,
-            adapter.vendor_id,
-            adapter.device_id,
-            &adapter.driver_version,
-            &policy_fp,
-            mode.as_str(),
-            worker_count,
-            blob_limit,
-            allowed_filter.as_ref(),
-            Some(&progress_cb),
-        )?;
+        let (hdr, stats, reused_existing) = if let Some(ref filter) = allowed_filter {
+            pack_vodka_blobs_incremental(
+                &blobs_src_dir,
+                &blobs_out_path,
+                adapter.vendor_id,
+                adapter.device_id,
+                &adapter.driver_version,
+                &policy_fp,
+                mode.as_str(),
+                worker_count,
+                blob_limit,
+                filter,
+                Some(&progress_cb),
+            )?
+        } else {
+            let (hdr, stats) = pack_vodka_blobs_dir_with_progress(
+                &blobs_src_dir,
+                &blobs_out_path,
+                adapter.vendor_id,
+                adapter.device_id,
+                &adapter.driver_version,
+                &policy_fp,
+                mode.as_str(),
+                worker_count,
+                blob_limit,
+                None,
+                Some(&progress_cb),
+            )?;
+            (hdr, stats, 0)
+        };
         println!(
-            "Layer B blobs     : packed {} AMD tokens ({:.2} MiB, {} damaged skipped) into {} in {:.2}s",
+            "Layer B blobs     : packed {} AMD tokens ({} reused + {} new, {:.2} MiB, {} damaged skipped) into {} in {:.2}s",
             stats.packed_entries,
+            reused_existing,
+            stats.packed_entries.saturating_sub(reused_existing),
             stats.total_file_bytes as f64 / (1024.0 * 1024.0),
             stats.skipped_damaged,
             blobs_out_path.display(),
@@ -1184,8 +1204,8 @@ fn cmd_verify(out_dir: &Path, replace_dir: Option<&Path>) -> Result<()> {
     println!(
         "SHADER_PACK_SHA256: {} ({})",
         manifest_a.shader_pack_sha256,
-        if manifest_a.shader_pack_sha256 == V090_SHADER_PACK_SHA256 {
-            "matches v0.9.0-amd.1"
+        if manifest_a.shader_pack_sha256 == RELEASE_SHADER_PACK_SHA256 {
+            "matches v1.1.5-amd.1"
         } else {
             "custom shader-replace pack"
         }
