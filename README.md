@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/screenshots/vodka-amd-banner.jpg" alt="VODKA_AMD - GPU Compatibility Runtime & Shader Layer" width="100%" />
+  <img src="docs/screenshots/1798809583672.jpg" alt="VODKA_AMD - GPU Compatibility Runtime & Shader Layer" width="100%" />
 </p>
 
 # Vodka_AMD — Experimental AMD RDNA 2 Fork of VODKA (`v1.1.5-amd.2` · Early Experimental Build)
