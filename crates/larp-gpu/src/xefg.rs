@@ -179,6 +179,12 @@ fn asked() -> u32 {
     })
 }
 
+/// The generated frames to raise the libraries' ceiling to: only for 3x and 4x, and only where
+/// `LARP_XESS_FG_UNLOCK` is set to 1.
+fn unlock_asked(multiplier: u32, unlock: Option<&str>) -> Option<u8> {
+    (unlock.map(str::trim) == Some("1") && (3..=4).contains(&multiplier)).then(|| (multiplier - 1) as u8)
+}
+
 /// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
 pub(crate) fn on() -> bool {
     asked() > 0
@@ -308,6 +314,20 @@ fn load() -> Result<Api, String> {
     };
     let xell = open("libxell.dll")?;
     let fg = open("libxess_fg.dll")?;
+    // More than 2x on a card that is not Intel's, where it is asked for (see `xefg_unlock`). Before any context.
+    if let Some(generated) = unlock_asked(asked(), std::env::var("LARP_XESS_FG_UNLOCK").ok().as_deref()) {
+        match crate::xefg_unlock::lift(fg, xell, generated) {
+            Ok(changed) => tracing::info!(
+                generated,
+                changed,
+                "XeSS frame generation: the libraries' ceiling on generated frames is raised (LARP_XESS_FG_UNLOCK)"
+            ),
+            Err(why) => tracing::warn!(
+                why,
+                "XeSS frame generation: the ceiling on generated frames stays the libraries' own (LARP_XESS_FG_UNLOCK)"
+            ),
+        }
+    }
     let find = |m, name: &CStr| -> Result<usize, String> {
         // SAFETY: a loaded module and a terminated name.
         unsafe { GetProcAddress(m, name.as_ptr().cast()) }.map(|f| f as usize).ok_or_else(|| format!("no {}", name.to_string_lossy()))
@@ -813,6 +833,15 @@ pub(crate) fn after_present() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ceiling_is_raised_only_for_three_and_four_times_and_only_when_asked() {
+        assert_eq!(unlock_asked(4, Some("1")), Some(3));
+        assert_eq!(unlock_asked(3, Some(" 1 ")), Some(2));
+        assert_eq!(unlock_asked(2, Some("1")), None);
+        assert_eq!(unlock_asked(4, None), None);
+        assert_eq!(unlock_asked(4, Some("0")), None);
+    }
 
     #[test]
     fn menu_off_pauses_and_on_resumes() {
