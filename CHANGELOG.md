@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### What is new
+- **XeSS frame generation 3x and 4x on cards that are not Intel's, opt-in (`LARP_XESS_FG_UNLOCK=1`)** ([#11](https://github.com/Momenzi/Vodka_AMD/issues/11)). Intel's library answers one generated frame (2x) on AMD and NVIDIA cards. With the switch set and 3x or 4x asked for (`LARP_XESS_FG=3|4`, or the XeSS generator with that multiplier), the runtime raises that limit in the two loaded libraries (`libxess_fg.dll`, `libxell.dll`) before the first context is made; nothing on disk changes. It applies only to the library pair of XeSS SDK 3.0.2 (XeSS frame generation 1.3.1): every place is compared byte for byte first, and any other build is left as it is, at the library's own limit. The method is the host unlock of [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) (MIT). This is outside what Intel supports. Off by default. Runtime-only: the pipeline cache key does not change.
+  - Measured on one PC (RX 6600 XT 8 GB, 2560x1080 output, FSR 4 quality, ray tracing, HDR), at equal scene load (8,000 draws): 2x 24.3 real fps with 46 to 60 pictures shown, 3x 21.0 to 22.4 with 63 to 76, 4x 18.6 with 69 to 73. Each further generated frame costs about 2.5 real fps there; 4x shows almost nothing more than 3x.
+
 ## 1.1.5-amd.2 - Launcher Pool Floor Trim (8 GB), AnyX v1.1.5 Incremental Delta Merge & FSR 3.1 FG SDK Fixes
 
 **Upgrade from v1.1.5-amd.1.** Keeps the exact same `v1.1.5-amd.1` replacement shader pack (`dbd3be9689e84d6d625f31a98903659233c18b1975d076ce70726ae90ceb1c9a`, 185 active files) and `larp-shader` translation digest, so your existing `v1.1.5-amd.1` shader and pipeline cache stays 100% warm.
