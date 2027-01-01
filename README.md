@@ -2,11 +2,13 @@
   <img src="docs/screenshots/vodka-amd-banner.jpg" alt="VODKA_AMD - GPU Compatibility Runtime & Shader Layer" width="100%" />
 </p>
 
-# Vodka_AMD — Experimental AMD RDNA 2 Fork of VODKA (`v0.9.0-amd.3` · Early Experimental Build)
+# Vodka_AMD — Experimental AMD RDNA 2 Fork of VODKA (`v1.1.5-amd.1` · Early Experimental Build)
 
 > **⚠️ Early Experimental Build — AnyX Fast O(K) Packing, 8 GB Heap Tuning & Smoother 1% Lows**
 >
-> **`v0.9.0-amd.3`** upgrades the integrated **AnyX** AOT pipeline with fast direct O(K) active PSO packing (`--pack-blobs drawn` + automatic `anyx-used-blobs.txt` tracking), links the new standalone **[Momenzi/AnyX](https://github.com/Momenzi/AnyX)** repository, tightens 8 GB VRAM heap granularity (`16 MiB` D3D12MA texture blocks + `512 KiB` single RT tile heaps by default on 8 GB cards), and enables an adaptive `32 µs` thin-worker spin to trim `thin_wait_ms` wake spikes on 6C/12T CPUs.
+> **`v1.1.5-amd.1`** moves the runtime to the **Vodka Continued 1.1.5** base (the version number now follows that base), removes the grain the title's output dither left on flat surfaces, and adds the opt-in `LARP_POOL_FLOOR_TRIM_MB` switch that keeps 8 GB cards under their memory target. See "What's New in `v1.1.5-amd.1`" below.
+>
+> **`v0.9.0-amd.3`** upgraded the integrated **AnyX** AOT pipeline with fast direct O(K) active PSO packing (`--pack-blobs drawn` + automatic `anyx-used-blobs.txt` tracking), links the new standalone **[Momenzi/AnyX](https://github.com/Momenzi/AnyX)** repository, tightens 8 GB VRAM heap granularity (`16 MiB` D3D12MA texture blocks + `512 KiB` single RT tile heaps by default on 8 GB cards), and enables an adaptive `32 µs` thin-worker spin to trim `thin_wait_ms` wake spikes on 6C/12T CPUs.
 >
 > **Important:**
 > - **Early build notice:** Expect rough edges while AnyX is still under active development. All AnyX features are **opt-in** and fall back silently to classic VODKA compilation on any miss or AMD driver update.
@@ -96,6 +98,15 @@
 </p>
 
 *(Generated directly from a real 116-minute continuous gameplay log via [`scripts/telemetry-chart.ps1`](scripts/telemetry-chart.ps1): `1,203` 5-second windows, `29.6 / 30.2 FPS` avg/median, `51.4% ≥ 30 FPS`, `5.95 GB` avg VRAM, `4.73 ms` avg CPU prep, `0` crashes.)*
+
+## What's New in `v1.1.5-amd.1` (Early Experimental Build)
+
+Measured on one PC: RX 6600 XT 8 GB, Core i9-10900K, Normal renderer, ray tracing on, 2560x1080 output with FSR quality. Full notes: [CHANGELOG.md](CHANGELOG.md).
+
+1. **Vodka Continued 1.1.5 base.** The runtime moves from the 0.9.0 base to 1.1.5 with this fork's RDNA 2 changes on top, and the version number follows that base from now on. The launcher shows the 1.1.5 settings in all 13 locales.
+2. **Picture.** The grain on flat surfaces is gone: the title added its output dither twice, and both passes are now clamped by replacement shaders. Dots on hair and cloth in motion come from XeSS upscaling on RDNA 2; use FSR upscaling, which was clean by day and at night. Signs next to the player can stay soft on 8 GB cards while frame generation is on.
+3. **Frame rate and memory.** `LARP_POOL_FLOOR_TRIM_MB=640` (opt-in) keeps an 8 GB card under its memory target: a night street with fog went from 17.6 to 22.4 real fps without frame generation. A mod can no longer switch DRED back on (list translation wait 14.3 ms down to between 10.5 and 12.3 ms). The busiest daytime streets stay at 24 to 25 real fps; they are limited by the title's own code on the CPU.
+4. **Issues.** For the frame rate collapse on 8 GB cards ([#5](https://github.com/Momenzi/Vodka_AMD/issues/5), [#1](https://github.com/Momenzi/Vodka_AMD/issues/1)) the frame generation reserve is 128 MiB instead of 384 MiB on cards under 10 GiB, and the pool switch above prevents the over-target state. XeSS 3x and 4x ([#11](https://github.com/Momenzi/Vodka_AMD/issues/11)) is not in this release.
 
 ## What's New in `v0.9.0-amd.3` (Early Experimental Build)
 
@@ -190,7 +201,7 @@
 ### Option A: `VODKA - AMD` Launcher (Recommended)
 1. Extract the full **`vodka-win64.zip`** release archive into one folder (e.g. `G:\VODKA-AMD\`). Keep `vodka-launcher.exe`, `vodka.exe`, and the `shader-replace/` folder together.
 2. Run **`vodka-launcher.exe`**, select your game folder (`game_scarlett_master.exe`), install recommended runtimes (`D3D12`, `FSR`, `SDL3`) in **System → Runtimes**, and click **Play**.
-3. The launcher automatically records session logs (accessible in **System → Logs**), checks `Momenzi/Vodka_AMD` for new `v0.9.0-amd.*` updates, and lets you configure graphics/controls without editing `.ini` files by hand.
+3. The launcher automatically records session logs (accessible in **System → Logs**), checks `Momenzi/Vodka_AMD` for new `v*-amd.*` updates, and lets you configure graphics/controls without editing `.ini` files by hand.
 
 ### Option B: Direct PowerShell CLI
 1. Download required runtimes (no NVIDIA SDKs needed):

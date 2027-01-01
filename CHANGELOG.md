@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.1.5-amd.1 - Vodka Continued 1.1.5 base, cleaner picture and steadier memory on 8 GB Radeon cards
+
+**Upgrade from v0.9.0-amd.3.** From this release the version follows the Vodka Continued base (1.1.5) plus this fork's own counter. The replacement shader pack changes by three shaders, so the launcher installs the new pack on first start. An upgrade over a v0.9.0-amd.3 shader cache was not tested; the runs below used a cache built on this base.
+
+⚠️ Measured on one PC only: Radeon RX 6600 XT 8 GB, Core i9-10900K, Normal renderer, ray tracing on, 2560x1080 output with FSR quality.
+
+### What is new
+- **Runtime moved from the 0.9.0 base to Vodka Continued 1.1.5** with this fork's RDNA 2 changes kept on top. From the base: 16 MiB texture blocks and returned empty blocks ([#738](https://git.gtahub.st/ClemEsBot1/vodka-continued/pulls/738)), the 8 GB start-up streaming plan ([#740](https://git.gtahub.st/ClemEsBot1/vodka-continued/pulls/740)), low residency priority for cold textures ([#741](https://git.gtahub.st/ClemEsBot1/vodka-continued/pulls/741)), faster idle sweep and capped slab growth under pressure ([#742](https://git.gtahub.st/ClemEsBot1/vodka-continued/pulls/742), [#743](https://git.gtahub.st/ClemEsBot1/vodka-continued/pulls/743)) and a fix for a crash in dense crowds and traffic ([#465](https://git.gtahub.st/ClemEsBot1/vodka-continued/pulls/465)).
+- **The launcher follows the 1.1.5 settings** in all 13 locales: frame rate choice 25, the performance overlay as a setting, controller settings in their own section, and rows for panel position, overlay opacity, menu and first-person keys, shadow smoothing and raw reflections.
+
+### Picture
+- **Grain on flat surfaces.** The title adds its blue-noise dither twice on the way to the 8-bit output. Both passes are now clamped by replacement shaders (`7c649c422f6208e4`, new `b30b0ce52e51bc0c`).
+- **Dots on hair and cloth while the camera moves.** This comes from XeSS upscaling on RDNA 2 and is not fixed in the runtime. FSR upscaling does not show it: hair, skin, cloth and shadows were clean by day and at night, standing still and in a 16 s camera pan.
+- **Still soft with frame generation on:** signs and posters next to the player on an 8 GB card. The title's streamed pool has no room for their finest levels. They are sharp with frame generation off.
+
+### Frame rate and memory
+- **`LARP_POOL_FLOOR_TRIM_MB=<MiB>` (opt-in)** holds the streamed pool that far under the title's own budget so the card stays under the layer's target. On an 8 GB card, ray-traced hit shading costs 12 to 22 ms a frame over the target and about 2 ms under it. With `640`, a night street with fog went from 17.6 to 22.4 real fps without frame generation, and held 25.7 real fps with FSR frame generation (13.6 before, in an earlier session with the card over its target). Unset, nothing changes.
+- **A mod can no longer turn DRED back on.** One car texture mod set `LARP_D3D12_DRED=1` at load, which kept per-draw markers on in every session. The launch's value now wins; the wait for list translation went from 14.3 to between 10.5 and 12.3 ms a frame.
+- **`LARP_SIM_STEP_CAP_MS` (opt-in)** by @calmdown244 ([#8](https://github.com/Momenzi/Vodka_AMD/pull/8)) raises the title's simulation step cap; it only matters under 15 fps.
+- **No gain at the busiest streets from the base alone.** A daytime street with about 9,000 draws holds 24 to 25 real fps as before. That place is limited by the title's own code on the CPU.
+
+### Reported issues
+- **[#5](https://github.com/Momenzi/Vodka_AMD/issues/5) and [#1](https://github.com/Momenzi/Vodka_AMD/issues/1), frame rate collapse after a transition on 8 GB cards.** The frame generation reserve on cards under 10 GiB is 128 MiB instead of 384 MiB, and `LARP_POOL_FLOOR_TRIM_MB` keeps the card under its target. Both prevent the state; neither repairs a session already in it. The reporters' own steps were not run here. A log with `LARP_CARD_TIMES=all` shows which pass is slow.
+- **[#11](https://github.com/Momenzi/Vodka_AMD/issues/11), XeSS 3x and 4x frame generation.** Not in this release. The runtime already asks the XeSS library for the multiplier; the library answers 2x on a non-Intel card.
+- **Checks.** All five CI jobs pass on a pull request for the first time, and the release scripts accept this fork's version form.
+
+### Not tested
+- Any other graphics card or CPU, and NVIDIA.
+- The Windows installer and the launcher window on Windows. The launcher's own tests pass.
+
 ## 0.9.0 - Smooth frame pacing, streaming improvements, live DLSS 5 controls and lighting fixes
 
 **Upgrade from v0.8.1.** Keep your existing shader cache and let the one-time shader update finish on first launch. Unchanged translations and driver pipelines stay warm. Compared with v0.8.1, the verified shader table has updated entries for **10,906 of 25,904 programs on NVIDIA** and **35 of 25,904 per AMD profile**. Both vendors receive road-headlight and ultrawide lighting fixes. The NVIDIA total includes 10,872 programs updated for clothing flicker. Three replacement shaders also change for specular color and local shadows.
